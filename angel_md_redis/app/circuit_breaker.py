@@ -433,6 +433,18 @@ def order_violations(cfg: CircuitConfig, qty: float, price: float, lots: float =
     return out
 
 
+def order_lots_cap(cfg: CircuitConfig, price: float, lot: int) -> Optional[int]:
+    """Most lots one entry order may carry under the hard limits (None = no limit). Pre-trade slice clip."""
+    caps = []
+    if cfg.max_order_lots > 0:
+        caps.append(int(cfg.max_order_lots))
+    if lot > 0 and cfg.max_order_qty > 0:
+        caps.append(int(cfg.max_order_qty // lot))
+    if lot > 0 and price > 0 and cfg.max_order_value > 0:
+        caps.append(int(cfg.max_order_value // (price * lot)))
+    return min(caps) if caps else None
+
+
 def check_orders(cfg: CircuitConfig, entry_orders: List[dict]) -> List[Finding]:
     """entry_orders: md:exec ORDER_PLACED events {trade_id, qty, price, lots}. A placed order over a hard limit = limits failing."""
     out: List[Finding] = []

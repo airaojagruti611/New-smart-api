@@ -26,6 +26,7 @@ from .command import Context, ExecCommand, validate
 from .config import ExecConfig
 from .fills import avg_price, continue_decision, fill_delta
 from .funds_guard import presend_lots
+from ..circuit_breaker import CircuitConfig, order_lots_cap
 from .market import Quote
 from .broker import place_failure_kind
 from .pricing import ceil_tick, floor_tick, ladder_step, next_price, price_cap, start_price
@@ -33,6 +34,16 @@ from .quantity import executable_lots, slice_lots
 
 CANCEL_RESEND_MS = 5000
 PRICE_BAND_MAX_REJECTS = 2
+
+_CB_CFG: Optional[CircuitConfig] = None
+
+
+def _cb_cfg() -> CircuitConfig:
+    global _CB_CFG
+    if _CB_CFG is None:
+        _CB_CFG = CircuitConfig.from_env()
+    return _CB_CFG
+
 
 _QUOTE_WAIT_REASONS = frozenset({"STALE_QUOTE", "NO_QUOTE"})
 
@@ -254,6 +265,15 @@ def _drive(st: S.ExecState, q: Optional[Quote], ctx: Context, now_ms: int, cfg: 
                                  price=price))
         st.block_reason = fund_why
         return
+    # circuit breaker hard limits (qty / lots / value per order) are clipped BEFORE placing, not caught after
+    cb_cap = order_lots_cap(_cb_cfg(), price, lot)
+    if cb_cap is not None and size > cb_cap:
+        if cb_cap < 1:
+            if st.block_reason != "ORDER_LIMIT":
+                events.append(_event("ORDER_LIMIT", now_ms, lots=size, price=price, lot=lot))
+            st.block_reason = "ORDER_LIMIT"
+            return
+        size = cb_cap
     order_id = f"{st.trade_id}-{len(st.orders) + 1}"
     qty = size * lot
     actions.append({"type": "PLACE", "order_id": order_id, "tradingsymbol": cmd.tradingsymbol,

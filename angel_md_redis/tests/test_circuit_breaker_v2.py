@@ -607,3 +607,45 @@ class RunnerV2(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OrderLotsCapTest(unittest.TestCase):
+    def test_tightest_limit_wins_and_zero_means_off(self):
+        from dataclasses import replace as _r
+        from app.circuit_breaker import CircuitConfig, order_lots_cap
+        cfg = _r(CircuitConfig(), max_order_lots=10, max_order_qty=0.0, max_order_value=100000.0)
+        self.assertEqual(order_lots_cap(cfg, 100.0, 250), 4)        # 100000 // 25000
+        self.assertEqual(order_lots_cap(_r(cfg, max_order_value=0.0), 100.0, 250), 10)
+        self.assertEqual(order_lots_cap(_r(cfg, max_order_qty=500.0), 10.0, 250), 2)
+        self.assertEqual(order_lots_cap(cfg, 500.0, 250), 0)         # one lot already over value -> block
+        self.assertIsNone(order_lots_cap(_r(cfg, max_order_lots=0, max_order_value=0.0), 100.0, 250))
+
+
+class EngineOrderCapTest(unittest.TestCase):
+    """The executor clips each slice to the breaker's per-order caps BEFORE placing (not caught afterwards)."""
+
+    def _run(self, cap_cfg):
+        from dataclasses import replace as _r
+        from app.circuit_breaker import CircuitConfig
+        from app.order_executor import engine
+        from app.order_executor.command import Context
+        from tests.test_order_executor import LOT, cmd, q, simulate
+        old = engine._CB_CFG
+        engine._CB_CFG = _r(CircuitConfig(), **cap_cfg)
+        try:
+            book = [(0, lambda now: q(now, 100.45, 100.50, levels=[(100.50, 4 * LOT)]))]
+            rich = Context(hhmm="10:15", available_margin=10_000_000.0)
+            st, actions = simulate(engine.new_state(cmd(), 0), book, ctx_at=lambda now: rich, until_ms=300)
+        finally:
+            engine._CB_CFG = old
+        return st, [a["lots"] for a in actions if a["type"] == "PLACE"]
+
+    def test_slice_clipped_to_lot_cap(self):
+        _st, places = self._run(dict(max_order_lots=1, max_order_qty=0.0, max_order_value=0.0))
+        self.assertTrue(places)
+        self.assertTrue(all(n == 1 for n in places))
+
+    def test_one_lot_over_value_cap_blocks(self):
+        st, places = self._run(dict(max_order_lots=0, max_order_qty=0.0, max_order_value=1.0))
+        self.assertEqual(places, [])
+        self.assertEqual(st.block_reason, "ORDER_LIMIT")
