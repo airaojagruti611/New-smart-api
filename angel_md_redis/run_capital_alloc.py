@@ -25,6 +25,7 @@ from app.capital_alloc import (
 )
 from app.config import load_symbols
 from app.logging_setup import setup_logger
+from app.risk_management import risk_lot_from_env
 
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
@@ -59,6 +60,8 @@ CFG = CapitalConfig(
     high_vol_factor=_ef("CAPITAL_HIGH_VOL_FACTOR", 0.7),
     poor_liq_factor=_ef("CAPITAL_POOR_LIQ_FACTOR", 0.7),
     poor_liq_below=_ef("CAPITAL_POOR_LIQ_BELOW", 40.0),
+    risk_lot=risk_lot_from_env(),                                   # spec §18.6 charges + slippage in R_lot
+    low_capital_mode=os.getenv("CAPITAL_LOW_CAPITAL_MODE", "1") == "1",   # spec §18.5 minimum affordable lot
     rates=ChargeRates(
         brokerage_per_order=_ef("CHG_BROKERAGE_PER_ORDER", 20.0),
         stt_sell_pct=_ef("CHG_STT_SELL_PCT", 0.15),
@@ -163,6 +166,9 @@ def _payload(now_ms: int, fields: dict, sym: str, legacy, a, c_avail: float) -> 
             "binding_limit": a.binding_limit,
             "weight": str(a.weight),
             "reason": a.reason,
+            "risk_per_lot": str(a.risk_per_lot),
+            "min_lot_cost": "" if a.min_lot_cost is None else str(a.min_lot_cost),
+            "capital_shortfall": "" if a.capital_shortfall is None else str(a.capital_shortfall),
         }
     )
     if a.status == "OK":  # chosen contract may be a fallback from top3

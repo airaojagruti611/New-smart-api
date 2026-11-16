@@ -17,9 +17,13 @@ from app.icare import (
     stop_loss_points,
     trade_quality,
 )
+from app.risk_management import RiskLotConfig
 from run_icare import build_inputs, liquidity_max_lots, portfolio_state
 
-CFG = ICAREConfig(margin_buffer_pct=0.0, max_lots_per_trade=5)
+# The design-document examples size risk on the bare (E - SL) x Q; spec §18.6 adds
+# charges + a slippage buffer by default (covered in tests/test_risk_management.py).
+BARE_RISK = RiskLotConfig(include_charges=False, stop_slippage_pct=0.0, include_entry_spread=False)
+CFG = ICAREConfig(margin_buffer_pct=0.0, max_lots_per_trade=5, risk_lot=BARE_RISK)
 
 
 def _inp(**over) -> ICAREInputs:

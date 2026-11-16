@@ -46,6 +46,21 @@ WHETHER to trade, HOW MUCH, and whether it is worth the capital at risk.
      A stock in NSE's F&O ban period (md:fo:ban) is rejected (`fo_ban_period`).
   8. Module 13 (DECISION.md §6 R16): a Trade Ranking CONDITIONAL candidate
      (aggressive profile only) is capped at class C's 3%, like SMALL_POSITION.
+  9. Spec §18 Risk Management (app/risk_management.py, app/correlation_risk.py):
+       R_trade  = min(R_base x M_vol x M_time, daily-loss room, portfolio room)
+                  M_vol  LOW 0.8 | NORMAL 1.0 | HIGH 0.7 | EXTREME 0-0.4 (0 = reject
+                         `vol_regime_extreme`); regime = most severe of the label /
+                         India VIX / |expected move| %; unknown -> NORMAL (flagged)
+                  M_time expiry day 0.5 | 1-2 days 0.75; theta >= 4 %/day 0.75, >= 8 % 0.5
+                  (the old Module 17 baseline factor still multiplies when enabled)
+       R_lot    = (E - SL) x Q + entry/exit charges + slippage buffer
+                  (risk_per_lot; `price_risk_per_lot` keeps the bare (E - SL) x Q)
+       capital  = max_capital / (E x Q + entry charges)   (L_budget)
+       correlation = (capital x max correlated % - correlated premium) / cost per lot
+       Pending approvals still being executed reserve their margin and stop risk
+       (PortfolioState.reserved_capital / reserved_risk), so funds are never used twice.
+       Low-capital mode: when no whole lot fits the money, `capital_shortfall` reports
+       the amount missing for one lot (flag LOW_CAPITAL) — the trade is never forced.
 
 Confidence never lifts risk above the per-trade / daily / portfolio caps
 (design's closing rule): every cap is inside the MIN() or a hard reject.
@@ -61,8 +76,14 @@ import math
 from dataclasses import asdict, dataclass, field
 from typing import Dict, List, Optional
 
+from app.correlation_risk import CorrelationConfig, correlation_room
 from app.order_executor.charges import ChargeRates, load_rates
 from app.order_executor.charges import charges as leg_charges
+from app.risk_management import (
+    RiskLotConfig, VolSizingConfig, capital_shortfall, classify_vol_regime, entry_exit_charges_per_lot,
+    time_multiplier, trade_risk_budget, vol_multiplier,
+)
+from app.risk_management import risk_per_lot as spec_risk_per_lot
 
 QUALITY_WEIGHTS = {
     "trend": 0.20,
@@ -100,6 +121,11 @@ class ICAREConfig:
     vol_risk_min_factor: float = 0.5
     vol_risk_max_factor: float = 1.0
     charge_rates: ChargeRates = field(default_factory=load_rates)
+    # Spec §18: volatility-regime / time-to-expiry multipliers, charges + slippage in R_lot,
+    # correlated-exposure cap (app/risk_management.py, app/correlation_risk.py)
+    vol_sizing: VolSizingConfig = field(default_factory=VolSizingConfig)
+    risk_lot: RiskLotConfig = field(default_factory=RiskLotConfig)
+    correlation: CorrelationConfig = field(default_factory=CorrelationConfig)
 
 
 @dataclass(frozen=True)
@@ -140,6 +166,13 @@ class ICAREInputs:
     rank_conditional: bool = False
     # Module 17: |expected move| as % of spot (volatility proxy); None = unknown (factor 1.0)
     expected_move_pct: Optional[float] = None
+    # Spec §18 inputs (all optional; unknown -> neutral 1.0 multipliers, flagged)
+    vol_regime: str = ""                         # upstream label LOW / NORMAL / HIGH / EXTREME
+    vix: Optional[float] = None                  # India VIX
+    days_to_expiry: Optional[int] = None
+    theta_per_day: Optional[float] = None        # Rs per unit per day (sign ignored)
+    spread_pct: Optional[float] = None           # entry half-spread joins the slippage buffer
+    correlated_exposure: Optional[float] = None  # premium in positions aligned with this one (None = unchecked)
 
 
 @dataclass(frozen=True)
@@ -154,6 +187,8 @@ class PortfolioState:
     open_symbols: frozenset = frozenset()                               # underlyings with an open position
     day_pnl_known: bool = True          # False -> realized PnL unknown: fail closed (daily_loss_unknown)
     kill_switch: bool = False           # md:control:kill_switch == "1"
+    reserved_capital: float = 0.0       # margin promised to approvals still being executed
+    reserved_risk: float = 0.0          # their stop-loss risk
 
 
 @dataclass(frozen=True)
@@ -199,6 +234,22 @@ class ICAREResult:
     lots_by_daily_loss: Optional[int] = None
     daily_loss_room: Optional[float] = None
     vol_risk_factor: float = 1.0                # Module 17 multiplier applied to max_risk_allowed
+    vol_regime: str = "UNKNOWN"                 # spec §18.7
+    vol_regime_sources: Dict[str, str] = field(default_factory=dict)
+    vol_multiplier: float = 1.0
+    time_multiplier: float = 1.0
+    time_detail: Dict[str, object] = field(default_factory=dict)
+    risk_factor: float = 1.0                    # vol_risk_factor x vol_multiplier x time_multiplier
+    trade_risk_budget: Optional[float] = None   # min(R_base x M, daily room, portfolio room)
+    price_risk_per_lot: Optional[float] = None  # (E - SL) x Q only
+    risk_charges_per_lot: Optional[float] = None
+    risk_slippage_per_lot: Optional[float] = None
+    cost_per_lot: Optional[float] = None        # E x Q + entry charges
+    lots_by_correlation: Optional[int] = None
+    correlated_exposure: Optional[float] = None
+    reserved_capital: float = 0.0
+    reserved_risk: float = 0.0
+    capital_shortfall: Optional[float] = None   # low-capital mode: money missing for ONE lot
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -362,15 +413,17 @@ def presize_lots(
     (DECISION.md §6 R10). ICARE's evaluate() applies the same formulas plus
     the capital-allocation and portfolio limits.
     """
+    # R_lot = (E - SL) x Q + charges + slippage buffer (spec §18.6), same as evaluate()
+    r_lot = spec_risk_per_lot(premium, premium - sl_pts, lot, cfg.charge_rates, cfg.risk_lot)["risk_per_lot"]
     limits = {
         "margin": _floor_lots(available_margin, margin_per_lot(premium, lot, cfg)),
-        "risk": _floor_lots(max_risk_allowed(capital, cfg), round(sl_pts * lot, 2)),
+        "risk": _floor_lots(max_risk_allowed(capital, cfg), r_lot),
         "max_lots_per_trade": cfg.max_lots_per_trade,
     }
     if liquidity_max_lots is not None:
         limits["liquidity"] = max(int(math.floor(liquidity_max_lots)), 0)
     if risk_room is not None:
-        limits["daily_loss_room"] = _floor_lots(risk_room, round(sl_pts * lot, 2))
+        limits["daily_loss_room"] = _floor_lots(risk_room, r_lot)
     return limits
 
 
@@ -402,9 +455,28 @@ def evaluate(inp: ICAREInputs, pf: PortfolioState, cfg: Optional[ICAREConfig] = 
     capital = max(_finite(pf.total_capital) or 0.0, 0.0)
     max_capital = round(capital * alloc_pct / 100.0, 2)
     vol_factor = vol_risk_factor(_finite(inp.expected_move_pct), cfg)
-    max_risk = max_risk_allowed(capital, cfg, vol_factor)
     if vol_factor != 1.0:
         flags.append("VOL_RISK_SCALED")
+    regime, regime_src = classify_vol_regime(inp.vol_regime, _finite(inp.vix), _finite(inp.expected_move_pct),
+                                             cfg.vol_sizing)
+    m_vol = vol_multiplier(regime, cfg.vol_sizing)
+    m_time, time_detail = time_multiplier(inp.days_to_expiry, _finite(inp.theta_per_day), _finite(inp.premium),
+                                          cfg.vol_sizing)
+    if cfg.vol_sizing.enabled:
+        if regime == "UNKNOWN":
+            flags.append("VOL_REGIME_UNKNOWN")
+        if m_vol != 1.0:
+            flags.append(f"VOL_REGIME_{regime}")
+        if m_time != 1.0:
+            flags.append("TIME_DECAY_SCALED")
+    risk_factor = round(vol_factor * m_vol * m_time, 4)
+    max_risk = max_risk_allowed(capital, cfg, risk_factor)
+    reserved_cap = max(_finite(pf.reserved_capital) or 0.0, 0.0)
+    reserved_risk = max(_finite(pf.reserved_risk) or 0.0, 0.0)
+    avail_margin = max((_finite(pf.available_margin) or 0.0) - reserved_cap, 0.0)
+    open_risk = (_finite(pf.open_risk) or 0.0) + reserved_risk
+    if reserved_cap > 0 or reserved_risk > 0:
+        flags.append("PENDING_RESERVED")
 
     # ── Gates that need no sizing ──
     if decision not in ALLOWED_PROB_DECISIONS:
@@ -412,6 +484,8 @@ def evaluate(inp: ICAREInputs, pf: PortfolioState, cfg: Optional[ICAREConfig] = 
         reasons.extend(f"prob:{r}" for r in inp.probability_reject_reasons)
     if risk_class == "REJECT":
         reasons.append("trade_quality_below_70")
+    if cfg.vol_sizing.enabled and regime == "EXTREME" and m_vol <= 0:
+        reasons.append("vol_regime_extreme")
 
     premium, lot = _finite(inp.premium), _finite(inp.lot_size)
     if not premium or premium <= 0:
@@ -433,7 +507,7 @@ def evaluate(inp: ICAREInputs, pf: PortfolioState, cfg: Optional[ICAREConfig] = 
     elif capital > 0 and day_room <= 0:          # day_pnl <= -limit (same boundary as Trade Ranking)
         reasons.append("daily_loss_limit_hit")
     portfolio_risk_cap = capital * cfg.max_portfolio_risk_pct / 100.0
-    if pf.open_risk >= portfolio_risk_cap:
+    if open_risk >= portfolio_risk_cap:
         reasons.append("portfolio_risk_exceeded")
     if pf.open_positions >= cfg.max_open_trades:
         reasons.append("max_open_trades")
@@ -448,22 +522,29 @@ def evaluate(inp: ICAREInputs, pf: PortfolioState, cfg: Optional[ICAREConfig] = 
 
     sl_pts = stop = target = margin_lot = risk_per_lot = ev = p_win = None
     gross_ev = charges_total = charges_lot = None
+    price_risk = risk_ch = risk_slip = cost_per_lot = lots_corr = shortfall = None
     ev_source = "none"
     lots_margin = lots_risk = lots_capital = lots_portfolio = lots_liq = lots_sector = lots_daily = None
     final = 0
     limiting = ""
+    portfolio_room = max(portfolio_risk_cap - open_risk, 0.0)
+    risk_budget = trade_risk_budget(max_risk, 1.0, 1.0, day_room if capital > 0 else None, portfolio_room)
 
     if premium and premium > 0 and lot and lot > 0:
         sl_pts = stop_loss_points(premium, _finite(inp.adverse_change), cfg)
         stop = round(premium - sl_pts, 4)
-        cost_per_lot = premium * lot
+        entry_ch = (entry_exit_charges_per_lot(premium, stop, lot, cfg.charge_rates)[0]
+                    if cfg.risk_lot.include_charges else 0.0)
+        cost_per_lot = round(premium * lot + entry_ch, 2)          # L_budget denominator: E x Q + C_entry
         margin_lot = margin_per_lot(premium, lot, cfg)
-        risk_per_lot = round(sl_pts * lot, 2)
+        rl = spec_risk_per_lot(premium, stop, lot, cfg.charge_rates, cfg.risk_lot, _finite(inp.spread_pct))
+        risk_per_lot, price_risk = rl["risk_per_lot"], rl["price_risk"]
+        risk_ch, risk_slip = rl["charges"], rl["slippage_buffer"]
 
-        lots_margin = _floor_lots(pf.available_margin, margin_lot)
+        lots_margin = _floor_lots(avail_margin, margin_lot)
         lots_risk = _floor_lots(max_risk, risk_per_lot)
         lots_capital = _floor_lots(max_capital, cost_per_lot)
-        budget = max(portfolio_risk_cap - pf.open_risk, 0.0)
+        budget = portfolio_room
         lots_portfolio = 0 if pf.open_positions >= cfg.max_open_trades else min(
             cfg.max_lots_per_trade, _floor_lots(budget, risk_per_lot)
         )
@@ -487,17 +568,35 @@ def evaluate(inp: ICAREInputs, pf: PortfolioState, cfg: Optional[ICAREConfig] = 
         if inp.sector:
             if capital > 0:
                 room = capital * cfg.max_sector_exposure_pct / 100.0 - pf.sector_exposure.get(inp.sector, 0.0)
-                lots_sector = _floor_lots(max(room, 0.0), cost_per_lot)
+                lots_sector = _floor_lots(max(room, 0.0), premium * lot)   # premium deployed (exposure measure)
                 limits["sector_exposure"] = lots_sector
                 if lots_sector <= 0:
                     reasons.append("sector_exposure_exceeded")
         else:
             flags.append("SECTOR_UNCHECKED")
 
+        # Correlated exposure (spec §18.8): premium already deployed in aligned positions.
+        corr_exp = _finite(inp.correlated_exposure)
+        if corr_exp is not None and capital > 0:
+            lots_corr = _floor_lots(correlation_room(capital, corr_exp, cfg.correlation), premium * lot)
+            limits["correlation"] = lots_corr
+            if lots_corr <= 0:
+                reasons.append("correlated_exposure_exceeded")
+        elif corr_exp is None:
+            flags.append("CORRELATION_UNCHECKED")
+
         limiting = min(limits, key=lambda k: limits[k])
         final = limits[limiting]
-        if final <= 0 and not (limiting == "sector_exposure" or (limiting == "daily_loss_room" and day_room <= 0)):
+        if final <= 0 and not (limiting in ("sector_exposure", "correlation")
+                               or (limiting == "daily_loss_room" and day_room <= 0)):
             reasons.append(f"zero_lots_by_{limiting}")
+        # Low-capital mode (§18.5): not one whole lot fits the money -> report what is missing.
+        short = [capital_shortfall(per, have) or 0.0
+                 for have, per in ((avail_margin, margin_lot), (max_capital, cost_per_lot))
+                 if _floor_lots(have, per) <= 0]
+        if short and max_capital > 0:
+            shortfall = round(max(short), 2)
+            flags.append("LOW_CAPITAL")
 
         if gain is not None and gain > 0:
             target = round(premium + gain, 4)
@@ -555,4 +654,20 @@ def evaluate(inp: ICAREInputs, pf: PortfolioState, cfg: Optional[ICAREConfig] = 
         lots_by_daily_loss=lots_daily,
         daily_loss_room=day_room,
         vol_risk_factor=vol_factor,
+        vol_regime=regime,
+        vol_regime_sources=regime_src,
+        vol_multiplier=m_vol,
+        time_multiplier=m_time,
+        time_detail=time_detail,
+        risk_factor=risk_factor,
+        trade_risk_budget=risk_budget,
+        price_risk_per_lot=price_risk,
+        risk_charges_per_lot=risk_ch,
+        risk_slippage_per_lot=risk_slip,
+        cost_per_lot=cost_per_lot,
+        lots_by_correlation=lots_corr,
+        correlated_exposure=_finite(inp.correlated_exposure),
+        reserved_capital=round(reserved_cap, 2),
+        reserved_risk=round(reserved_risk, 2),
+        capital_shortfall=shortfall,
     )

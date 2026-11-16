@@ -25,6 +25,7 @@ from .charges import ChargeRates, charges, per_order_cost
 from .command import Context, ExecCommand, validate
 from .config import ExecConfig
 from .fills import avg_price, continue_decision, fill_delta
+from .funds_guard import presend_lots
 from .market import Quote
 from .broker import place_failure_kind
 from .pricing import ceil_tick, floor_tick, ladder_step, next_price, price_cap, start_price
@@ -245,6 +246,14 @@ def _drive(st: S.ExecState, q: Optional[Quote], ctx: Context, now_ms: int, cfg: 
         events.append(_event("PRICE_BELOW_STOP", now_ms, price=price, sl=cmd.sl_premium))
         _wind_down(st, now_ms, actions, events)
         return
+    # spec §18.9: fresh funds + margin re-check right before EVERY order / slice
+    size, fund_why = presend_lots(size, price, lot, ctx.available_margin, ctx.funds_stale, cfg.margin_buffer_pct)
+    if size < 1:
+        if st.block_reason != fund_why:
+            events.append(_event("FUNDS_RECHECK", now_ms, reason=fund_why, available_margin=ctx.available_margin,
+                                 price=price))
+        st.block_reason = fund_why
+        return
     order_id = f"{st.trade_id}-{len(st.orders) + 1}"
     qty = size * lot
     actions.append({"type": "PLACE", "order_id": order_id, "tradingsymbol": cmd.tradingsymbol,
@@ -395,6 +404,7 @@ def build_report(st: S.ExecState, rates: ChargeRates, mode: str) -> dict:
     ch = charges("BUY", turnover, executed_orders, rates) if units > 0 else charges("BUY", 0.0, 0, rates)
     rep = {
         "trade_id": st.trade_id,
+        "source_id": cmd.source_id,         # md:icare message id (slippage estimate <-> fill join)
         "symbol": cmd.symbol,
         "option_symbol": cmd.tradingsymbol,
         "side": cmd.side,

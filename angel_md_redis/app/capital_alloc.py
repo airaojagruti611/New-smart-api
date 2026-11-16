@@ -5,6 +5,9 @@ import math
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
+from app.risk_management import RiskLotConfig, min_capital_shortfall
+from app.risk_management import risk_per_lot as spec_risk_per_lot
+
 
 @dataclass(frozen=True)
 class CapitalAllocResult:
@@ -181,6 +184,11 @@ class CapitalConfig:
     poor_liq_factor: float = 0.7       # weight scale when liquidity_score < poor_liq_below
     poor_liq_below: float = 40.0
     rates: ChargeRates = ChargeRates()
+    # spec §18.6: R_lot = (E - SL) x Q + charges + slippage buffer (stop-out % of the stop premium)
+    risk_lot: RiskLotConfig = RiskLotConfig()
+    # spec §18.5 Minimum Affordable Lot: a top-ranked candidate whose weighted share cannot buy one
+    # lot may take ONE lot from the unallocated budget (still inside every other limit)
+    low_capital_mode: bool = True
 
 
 @dataclass(frozen=True)
@@ -231,6 +239,9 @@ class Allocation:
     strike: float = 0.0
     premium: float = 0.0
     lot_size: int = 0
+    risk_per_lot: float = 0.0          # (E - SL) x Q + charges + slippage buffer
+    min_lot_cost: Optional[float] = None       # cheapest priced lot among the candidate's options
+    capital_shortfall: Optional[float] = None  # low-capital mode: money missing for that one lot
 
 
 def deployable_budget(c_available: float, cfg: CapitalConfig = CapitalConfig()) -> Tuple[float, float, float]:
@@ -254,6 +265,13 @@ def _floor(x: Optional[float]) -> int:
     return int(math.floor(x + 1e-9))
 
 
+def option_risk_per_lot(opt: StrikeOption, cfg: CapitalConfig = CapitalConfig()) -> float:
+    """Spec §18.6 R_lot at the configured SL %: price risk + round-trip charges + slippage buffer."""
+    stop = opt.premium * (1.0 - cfg.sl_pct / 100.0)
+    ch = estimate_charges(opt.premium, opt.lot_size, cfg.rates) if cfg.risk_lot.include_charges else 0.0
+    return spec_risk_per_lot(opt.premium, stop, opt.lot_size, None, cfg.risk_lot, charges_override=ch)["risk_per_lot"]
+
+
 def lot_limits(
     opt: StrikeOption,
     cost_per_lot: float,
@@ -265,7 +283,7 @@ def lot_limits(
     """Whole-lot limits (each rounded DOWN). L_margin == L_budget for long options."""
     out: Dict[str, int] = {}
     out["L_budget"] = _floor(allocated_budget / cost_per_lot) if cost_per_lot > 0 else 0
-    risk_per_lot = opt.premium * cfg.sl_pct / 100.0 * opt.lot_size
+    risk_per_lot = option_risk_per_lot(opt, cfg)
     max_loss = c_available * cfg.max_loss_pct / 100.0
     out["L_risk"] = _floor(max_loss / risk_per_lot) if risk_per_lot > 0 else 0
     liq = 10**9
@@ -314,6 +332,7 @@ def allocate(candidates: List[Candidate], c_available: float, cfg: CapitalConfig
 
     res: Dict[int, Allocation] = {}
     order = sorted(range(len(candidates)), key=lambda i: -scaled[i])
+    budget_left = b_new           # unallocated new-entry budget (best-ranked candidates first)
     for i in order:
         c = candidates[i]
         w = scaled[i] / total
@@ -323,13 +342,20 @@ def allocate(candidates: List[Candidate], c_available: float, cfg: CapitalConfig
             continue
         fail = "no_priced_option"
         chosen: Optional[Allocation] = None
+        costs: List[float] = []
         for opt in c.options:
             if opt.premium <= 0 or opt.lot_size <= 0:
                 continue
             cpl = opt.premium * opt.lot_size + estimate_charges(opt.premium, opt.lot_size, cfg.rates)
+            costs.append(cpl)
             lim = lot_limits(opt, cpl, a_i, c_available, cfg, side_left.get(c.side))
             binder = min(lim, key=lambda k: lim[k])
             lots = lim[binder]
+            if (lots <= 0 and binder == "L_budget" and cfg.low_capital_mode and budget_left >= cpl
+                    and min(v for k, v in lim.items() if k != "L_budget") >= 1):
+                # §18.5: the weighted share cannot buy a lot but the unallocated budget can:
+                # one whole lot, every other limit still respected (never rounded up past them)
+                lots, binder = 1, "min_affordable_lot"
             if lots <= 0:
                 fail = f"zero_lots_{binder}"
                 continue
@@ -341,12 +367,20 @@ def allocate(candidates: List[Candidate], c_available: float, cfg: CapitalConfig
                 cost_per_lot=round(cpl, 2), est_charges=round(est, 2),
                 allocated=round(amt, 2), binding_limit=binder, weight=round(w, 6),
                 tradingsymbol=opt.tradingsymbol, token=opt.token, strike=opt.strike,
-                premium=opt.premium, lot_size=opt.lot_size, **base,
+                premium=opt.premium, lot_size=opt.lot_size, risk_per_lot=round(option_risk_per_lot(opt, cfg), 2),
+                min_lot_cost=round(min(costs), 2), capital_shortfall=0.0, **base,
             )
             if c.side in side_left:
                 side_left[c.side] = max(0.0, side_left[c.side] - amt)
+            budget_left = max(0.0, budget_left - amt)
             break
-        res[i] = chosen or Allocation(c.symbol, c.side, "SKIP", fail, weight=round(w, 6), **base)
+        if chosen is None:
+            # Low-capital mode: never force a trade — report what one lot of the cheapest
+            # priced contract costs and how much of the unallocated budget is missing for it.
+            chosen = Allocation(c.symbol, c.side, "SKIP", fail, weight=round(w, 6),
+                                min_lot_cost=round(min(costs), 2) if costs else None,
+                                capital_shortfall=min_capital_shortfall(costs, budget_left), **base)
+        res[i] = chosen
     return [res[i] for i in range(len(candidates))]
 
 
