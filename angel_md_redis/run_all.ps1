@@ -139,6 +139,7 @@ Start-Worker "adaptive_tsl" "run_adaptive_tsl.py"
 Start-Worker "circuit_breaker" "run_circuit_breaker.py"
 Start-Worker "slippage" "run_slippage_estimator.py"
 Start-Worker "exposure" "run_portfolio_exposure.py"
+Start-Worker "portfolio_intel" "run_portfolio_intel.py"
 Start-Worker "capital_alloc" "run_capital_alloc.py"
 
 # --- Adaptive Learning (record mode): paper trades -> outcomes -> bucket stats ---

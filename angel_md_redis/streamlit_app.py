@@ -485,6 +485,7 @@ TAB_NAMES = [
     "Raw Redis explorer",
     "Raw payloads",
 ]
+TAB_NAMES.insert(TAB_NAMES.index("Positions & journal") + 1, "Portfolio Intelligence")
 T = dict(zip(TAB_NAMES, st.tabs(TAB_NAMES)))
 
 # Decision
@@ -974,6 +975,12 @@ with T["Positions & journal"]:
         show_table(jo["stats"], empty="No md:journal:stats yet.")
     with jj[3]:
         show_table(jo["daily"], empty="No md:journal:daily:* keys.")
+
+# ── Portfolio Intelligence (app/portfolio_intel/panel.py) ────────────
+with T["Portfolio Intelligence"]:
+    from app.portfolio_intel.panel import render_portfolio_intelligence
+
+    render_portfolio_intelligence(st, r)
 
 # ── Streams ──────────────────────────────────────────────────────────
 with T["Streams"]:
