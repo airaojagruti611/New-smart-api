@@ -42,15 +42,17 @@ Module 23 (Accumulation Phase Detector) was dropped from the `-3.docx` spec.
 ## ❌ Spec gaps (from the -3.docx audit, 2026-11-13)
 
 ### A. Exit Order Module (doc ~4380–4716) — highest priority, it protects money
-- [ ] Exit cond. 2: Fibonacci 0.236 retracement exit `H − (H − E) × 0.236` — not used for exits (M)
-- [ ] Exit cond. 3: spread-deterioration exit — `md:optexit` signal exists but does not close positions (S–M)
-- [ ] Exit cond. 4: selling pressure + adverse OI at the held strike (option OI vs futures short build-up) (M)
-- [ ] Exit cond. 5: trend-exhaustion exit (multi-signal, configurable) (M)
-- [ ] Exit cond. 6: Greeks exit incl. theta burden `|θ/day| × days / premium`; disable when Greeks are stale (M)
-- [ ] Exit aggregator + priority (SL > TSL > Fib > spread > flow > Greeks > exhaustion); one `EXIT_POSITION` command with `primary_reason`, `triggered_reasons`, TSL / Fib prices, urgency (M)
-- [ ] Exit policy config (Fib level, spread limit, confirmation count, intraday/overnight) (S)
-- [ ] Exit record: secondary triggers + market / Greeks snapshot at exit (S)
-- [ ] **Decision needed:** cond. 1 says a TSL hit exits without confirmation; TSL step 5 says confirm first. Code confirms (can delay the exit) (S)
+Done in `app/exit_decision.py` (pure, `tests/test_exit_decision.py`) + worker `run_exit_engine.py`
+(`EXIT_ENGINE_MODE=shadow` default; `active` = the journal closes on its decision).
+- [x] Exit cond. 2: Fibonacci 0.236 retracement exit `H − (H − E) × 0.236` — `fibonacci()`, bid-based, `EXIT_FIB_LEVEL`, armed at `EXIT_FIB_MIN_GAIN_PCT` (5 %), `EXIT_FIB_CONFIRM_TICKS` (2) against bad ticks
+- [x] Exit cond. 3: spread-deterioration exit — `spread()` on the held contract (limit + widening vs entry, persistence, bid qty vs position, `md:optexit` EXIT_NOW / bids vanished → `execution_policy=EMERGENCY`); closes via the journal in active mode
+- [x] Exit cond. 4: selling pressure + adverse OI at the held strike — `flow_oi()`; strike OI (`md:oi:latest:{TSYM}`) and underlying build-up (`md:oi:futures:latest:{SYM}` when published, else the option-chain vote, labelled) kept as separate evidence
+- [x] Exit cond. 5: trend-exhaustion exit (multi-signal, `EXIT_EXHAUSTION_SIGNALS`, default 3) — `exhaustion()`
+- [x] Exit cond. 6: Greeks exit incl. theta burden `|θ/day| × days / premium` — `greeks()`; DISABLED on stale Greeks, theta alone only warns, exit needs flow / trend corroboration
+- [x] Exit aggregator + priority (SL > TSL > Fib > spread > flow > Greeks > exhaustion); one `EXIT_POSITION` on `md:exit:command` with `primary_reason`, `triggered_reasons`, TSL / Fib prices, urgency — `aggregate()` / `build_command()`, dedup per trade
+- [x] Exit policy config (Fib level, spread limit, confirmation count, intraday/overnight) — `ExitPolicy.from_env()` (`EXIT_*`)
+- [x] Exit record: secondary triggers + market / Greeks snapshot at exit — `exit_*` fields on `md:journal` records; reasons also on `md:exec:exit_request` and the executor's exit report
+- [x] **Decided:** a TSL hit exits immediately (spec cond. 1). Module 18 confirmation is opt-in: `TSL_CONFIRM_EXIT=1`
 
 ### B. Circuit Breaker (doc ~4717–4950)
 - [ ] Prototype caps: ₹4,500 daily, ₹1,500 per trade, max 5 entries/day, halt after 3 consecutive losses (code: ₹25,000 / ₹10,000, no entry or loss-streak count) (S)

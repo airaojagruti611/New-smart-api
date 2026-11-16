@@ -398,8 +398,18 @@ LAYERS = [
                 "streams": ["md:tsl", "md:tsl:reentry"],
                 "latest_prefix": "md:tsl:latest:*",
                 "latest_key": None,
-                "description": "Volatility + trend → dynamic TSL % (ratchet), confirmed exits, swing-break re-entry (TSL_MODE shadow/active)",
+                "description": "Volatility + trend → dynamic TSL % (ratchet), immediate exits (TSL_CONFIRM_EXIT=1 to confirm), swing-break re-entry (TSL_MODE shadow/active)",
                 "sample_fields": ["status", "current_trailing_stop", "trailing_percentage", "tsl_rule", "reentry_state", "event"],
+            },
+            {
+                "name": "Exit Order Module",
+                "worker": "run_exit_engine.py",
+                "streams": ["md:exit", "md:exit:command"],
+                "latest_prefix": "md:exit:latest:*",
+                "latest_key": None,
+                "description": "7 exit detectors (SL, TSL, Fib 0.236, spread, flow+OI, Greeks/theta, exhaustion) -> "
+                               "one EXIT_POSITION per position (EXIT_ENGINE_MODE shadow/active)",
+                "sample_fields": ["should_exit", "primary_reason", "triggered_reasons", "warnings", "urgency", "fib_price"],
             },
             {
                 "name": "Module 19: Slippage Estimator",
@@ -534,6 +544,7 @@ MAX_AGE_SEC_BY_WORKER = {
     "run_trade_ranking.py": 600,
     "run_order_executor.py": None,
     "run_adaptive_tsl.py": None,
+    "run_exit_engine.py": None,               # only writes while positions are open
     "run_trade_journal.py": None,
     "run_circuit_breaker.py": 60,
     "run_portfolio_exposure.py": 60,

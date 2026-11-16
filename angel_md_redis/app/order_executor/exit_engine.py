@@ -1,8 +1,10 @@
 """
 Exit execution — the SELL path required before live (DECISION.md §7 E17).
 
-The journal (Exit Engine) decides an exit (SL / TARGET / TIME / EOD / TRAILING_STOP) and
-publishes md:exec:exit_request {trade_id, tradingsymbol, qty, reason, limit_floor, ...}. The
+The journal decides an exit (SL / TARGET / TIME / EOD / TRAILING_STOP, plus the Exit Order
+Module's reasons — app/exit_decision.py) and publishes md:exec:exit_request {trade_id,
+tradingsymbol, qty, reason, limit_floor, [primary_reason, triggered_reasons, urgency,
+execution_policy]}; the bracketed fields are carried onto the exit report. The
 executor turns it into SELL LIMIT orders (never a market order, E14):
 
   * reference = bid at the first fresh quote; the ladder starts AT the bid and steps DOWN
@@ -52,7 +54,7 @@ class ExitState:
     position_trade_id: str          # the journal's position trade_id
     tradingsymbol: str
     symbol: str
-    reason: str                     # SL / TARGET / TIME / EOD / TRAILING_STOP
+    reason: str                     # SL / TARGET / TIME / EOD / TRAILING_STOP / exit-module reasons
     qty: float                      # units to sell
     lot_size: float
     tick: float = 0.05
@@ -79,6 +81,11 @@ class ExitState:
     block_reason: str = ""
     finished_ms: int = 0
     report: dict = field(default_factory=dict)
+    # Exit Order Module context (spec 16 EXIT_POSITION), "" when the journal sent none
+    primary_reason: str = ""
+    triggered_reasons: str = ""     # JSON list as received
+    urgency: str = ""
+    execution_policy: str = ""
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -166,6 +173,10 @@ def new_exit_state(exit_id: str, req: dict, now_ms: int, spec: Optional[dict] = 
         signal_ts_ms=int(f("ts_ms", 0) or 0),
         last_bid=f("bid"),
         received_ms=now_ms,
+        primary_reason=str(req.get("primary_reason") or ""),
+        triggered_reasons=str(req.get("triggered_reasons") or ""),
+        urgency=str(req.get("urgency") or ""),
+        execution_policy=str(req.get("execution_policy") or ""),
     )
 
 
@@ -312,6 +323,10 @@ def exit_report(st: ExitState, rates: ChargeRates, mode: str) -> dict:
         "tradingsymbol": st.tradingsymbol,
         "symbol": st.symbol,
         "reason": st.reason,
+        "primary_reason": st.primary_reason,
+        "triggered_reasons": st.triggered_reasons,
+        "urgency": st.urgency,
+        "execution_policy": st.execution_policy,
         "status": st.status,
         "requested_qty": st.qty,
         "filled_qty": units,

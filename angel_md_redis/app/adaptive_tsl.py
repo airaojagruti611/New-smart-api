@@ -15,9 +15,12 @@ only a signal that goes back through ICARE (T10).
                                trail would reach breakeven (T7); ICARE SL until then.
                                The stop distance is tsl_pct of the HIGHEST bid, never of
                                the entry: entry 10, high 100, 10 % -> stop 90 (T14)
-  Step 5  validate_exit()      bid <= stop AND bid-ask bearish AND direction weak AND
-                               EMA weak, OR bid <= stop AND distribution; safety valves:
-                               hard breach (3 % below stop) and breach timeout (60 s) (T8)
+  Step 5  validate_exit()      default (spec 16 cond. 1): bid <= stop exits AT ONCE
+                               (trigger IMMEDIATE) — a hard stop never waits.
+                               confirm_exit=True (TSL_CONFIRM_EXIT=1, opt-in): bid <= stop
+                               AND bid-ask bearish AND direction weak AND EMA weak, OR
+                               bid <= stop AND distribution; safety valves: hard breach
+                               (3 % below stop) and breach timeout (60 s) (T8)
   Step 6  exit context         stored on the exit (basis for re-entry)
   Step 7  Chain                re-entry watch state machine
   Step 8  evaluate_reentry()   all 7 mandatory checks; missing data = fail (T9)
@@ -92,6 +95,7 @@ class TSLConfig:
     dir_weak: float = 0.0                 # side-aligned direction score below this = weak
     dir_drop: float = 0.3                 # or dropped this much since entry
     ema_weak_bars: int = 3                # gap shrinking over this many bars
+    confirm_exit: bool = False            # spec 16 cond. 1: a TSL hit exits without confirmation
     hard_breach_pct: float = 3.0
     confirm_max_sec: float = 60.0
     # Step 7/8
@@ -400,10 +404,13 @@ def exit_checks(st: TradeState, snap: Snapshot, cfg: TSLConfig) -> Dict[str, boo
 def validate_exit(st: TradeState, snap: Snapshot, cfg: TSLConfig) -> Tuple[Optional[str], Dict[str, bool], Optional[int]]:
     """
     Called only when bid <= stop. Returns (trigger or None, checks, breach_since_ms).
-    Triggers: HARD_BREACH, BREACH_TIMEOUT, CONFIRMED, DISTRIBUTION.
+    Triggers: IMMEDIATE (default, confirm_exit off), else HARD_BREACH, BREACH_TIMEOUT,
+    CONFIRMED, DISTRIBUTION.
     """
     checks = exit_checks(st, snap, cfg)
     since = st.breach_since_ms if st.breach_since_ms is not None else snap.now_ms
+    if not cfg.confirm_exit:
+        return "IMMEDIATE", checks, since
     bid, stop = snap.bid, st.stop
     if bid is not None and stop is not None and bid <= stop * (1.0 - cfg.hard_breach_pct / 100.0):
         return "HARD_BREACH", checks, since

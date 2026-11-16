@@ -33,6 +33,7 @@ from app.adaptive_tsl import (
 )
 
 CFG5 = TSLConfig(range_strong_low_vol=(5.0, 5.0))   # pin the brief's 5 % example
+CFG5C = replace(CFG5, confirm_exit=True)              # Module 18 step 5 confirmation (opt-in)
 
 # Strong bullish trend, low volatility (spot 2000).
 STRONG = dict(
@@ -162,18 +163,36 @@ class TrailTest(unittest.TestCase):
         self.assertEqual(r.state.stop, 100.0)
 
 
+class ImmediateExitTest(unittest.TestCase):
+    """Spec 16 cond. 1 (default): a TSL hit exits at once — no Greeks / OI / trend confirmation."""
+
+    def setUp(self):
+        self.st = run(trade(), CFG5, snap(1000, 125)).state     # stop 118.75
+
+    def test_touch_exits_immediately_by_default(self):
+        self.assertFalse(TSLConfig().confirm_exit)
+        r = manage(self.st, snap(2000, 118.5), CFG5)            # trend still strong
+        self.assertEqual((r.output["status"], r.output["exit_trigger"]), ("EXIT", "IMMEDIATE"))
+        self.assertEqual(r.exit_context["exit_price"], 118.5)
+
+    def test_above_stop_holds(self):
+        self.assertEqual(manage(self.st, snap(2000, 119.0), CFG5).output["status"], "ACTIVE")
+
+
 class ExitValidationTest(unittest.TestCase):
+    """TSL_CONFIRM_EXIT=1: the Module 18 step-5 confirmation path."""
+
     def setUp(self):
         self.st = run(trade(), CFG5, snap(1000, 125)).state     # stop 118.75
 
     def test_touch_without_confirmation_holds(self):
-        r = manage(self.st, snap(2000, 118.5), CFG5)
+        r = manage(self.st, snap(2000, 118.5), CFG5C)
         self.assertEqual(r.output["status"], "ACTIVE")
         self.assertTrue(r.output["stop_breached"])
         self.assertIsNone(r.exit_context)
 
     def test_confirmed_exit(self):
-        r = manage(self.st, snap(2000, 118.5, **WEAK), CFG5)
+        r = manage(self.st, snap(2000, 118.5, **WEAK), CFG5C)
         self.assertEqual((r.output["status"], r.output["exit_trigger"]), ("EXIT", "CONFIRMED"))
         self.assertTrue(r.output["exit_signal"])
         ctx = r.exit_context
@@ -183,35 +202,35 @@ class ExitValidationTest(unittest.TestCase):
         self.assertEqual(ctx["underlying_break_level"], 2008.0)
 
     def test_distribution_alone_exits(self):
-        r = manage(self.st, snap(2000, 118.5, amd_phase="DISTRIBUTION"), CFG5)
+        r = manage(self.st, snap(2000, 118.5, amd_phase="DISTRIBUTION"), CFG5C)
         self.assertEqual(r.output["exit_trigger"], "DISTRIBUTION")
 
     def test_hard_breach(self):
-        r = manage(self.st, snap(2000, 115.0), CFG5)       # <= 118.75 x 0.97
+        r = manage(self.st, snap(2000, 115.0), CFG5C)       # <= 118.75 x 0.97
         self.assertEqual(r.output["exit_trigger"], "HARD_BREACH")
 
     def test_breach_timeout(self):
-        r = manage(self.st, snap(2000, 118.5), CFG5)
-        r = manage(r.state, snap(30_000, 118.6), CFG5)
+        r = manage(self.st, snap(2000, 118.5), CFG5C)
+        r = manage(r.state, snap(30_000, 118.6), CFG5C)
         self.assertEqual(r.output["status"], "ACTIVE")
-        r = manage(r.state, snap(62_000, 118.6), CFG5)
+        r = manage(r.state, snap(62_000, 118.6), CFG5C)
         self.assertEqual(r.output["exit_trigger"], "BREACH_TIMEOUT")
 
     def test_breach_timer_resets_on_recovery(self):
-        r = manage(self.st, snap(2000, 118.5), CFG5)
-        r = manage(r.state, snap(30_000, 119.5), CFG5)
+        r = manage(self.st, snap(2000, 118.5), CFG5C)
+        r = manage(r.state, snap(30_000, 119.5), CFG5C)
         self.assertIsNone(r.state.breach_since_ms)
-        r = manage(r.state, snap(70_000, 118.6), CFG5)
+        r = manage(r.state, snap(70_000, 118.6), CFG5C)
         self.assertEqual(r.output["status"], "ACTIVE")
 
     def test_missing_inputs_confirm_exit(self):
         bare = Snapshot(now_ms=2000, bid=118.5)
-        r = manage(self.st, bare, CFG5)
+        r = manage(self.st, bare, CFG5C)
         self.assertEqual(r.output["exit_trigger"], "CONFIRMED")
 
     def test_exit_state_is_terminal(self):
-        r = manage(self.st, snap(2000, 118.5, **WEAK), CFG5)
-        r2 = manage(r.state, snap(3000, 130), CFG5)
+        r = manage(self.st, snap(2000, 118.5, **WEAK), CFG5C)
+        r2 = manage(r.state, snap(3000, 130), CFG5C)
         self.assertEqual(r2.state, r.state)
 
 
@@ -222,10 +241,10 @@ class PutSideTest(unittest.TestCase):
         st = trade(side="PE")
         r = run(st, CFG5, snap(1000, 120, **bear), snap(2000, 125, **bear))
         self.assertEqual(r.state.stop, 118.75)
-        r = manage(r.state, snap(3000, 118.5, **bear), CFG5)     # trend still bearish: hold
+        r = manage(r.state, snap(3000, 118.5, **bear), CFG5C)     # trend still bearish: hold
         self.assertEqual(r.output["status"], "ACTIVE")
         r = manage(r.state, snap(4000, 118.5, **dict(bear, contract_imbalance="BEARISH", direction_score=0.1,
-                                                      ema9=2001.0)), CFG5)
+                                                      ema9=2001.0)), CFG5C)
         self.assertEqual(r.output["status"], "EXIT")
         self.assertEqual(r.exit_context["underlying_break_level"], 1990.0)
 

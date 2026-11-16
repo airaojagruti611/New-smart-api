@@ -134,6 +134,7 @@ CFG = TSLConfig(
     range_strong_high_vol=_env_range("TSL_RANGE_STRONG_HIGH_VOL", _D.range_strong_high_vol),
     range_moderate=_env_range("TSL_RANGE_MODERATE", _D.range_moderate),
     range_weak=_env_range("TSL_RANGE_WEAK", _D.range_weak),
+    confirm_exit=os.getenv("TSL_CONFIRM_EXIT", "0").strip() == "1",
     hard_breach_pct=float(os.getenv("TSL_HARD_BREACH_PCT", str(_D.hard_breach_pct))),
     confirm_max_sec=float(os.getenv("TSL_CONFIRM_MAX_SEC", str(_D.confirm_max_sec))),
     min_liquidity=float(os.getenv("SIE_MIN_LIQUIDITY", str(_D.min_liquidity))),

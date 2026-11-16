@@ -35,6 +35,14 @@ Exits (E17):
           broker-confirmed SELL arrives on md:exec:exit_fill; re-requests every
           JOURNAL_EXIT_RETRY_SEC (the executor never sells more than the position held)
 
+Exit Order Module (spec 16, run_exit_engine.py -> md:exit:decision:{trade_id}):
+  EXIT_ENGINE_MODE=active  the engine's decision closes the position (SL / TRAILING_STOP
+                           keep their codes; FIBONACCI_0236_BREACH, SPREAD_DETERIORATION,
+                           SELLING_PRESSURE_ADVERSE_OI, GREEKS_DETERIORATION, TREND_EXHAUSTION)
+  either mode              the closed-trade record carries exit_primary_reason, the secondary
+                           triggers, warnings, TSL / Fib prices and the market + Greeks snapshot;
+                           md:exec:exit_request carries primary_reason / urgency / execution_policy
+
 Restart-safe: open positions live in Redis, not in process memory.
 """
 
@@ -49,6 +57,8 @@ from typing import Optional
 
 import redis
 
+from app.exit_decision import DATA_STALE, exit_request_fields, journal_exit_decision
+from app.exit_decision import journal_fields as exit_journal_fields
 from app.freshness import env_ms, is_fresh_ts, is_stale_message
 from app.logging_setup import setup_logger
 from app.option_pricing import IST
@@ -102,6 +112,9 @@ MAX_QUOTE_AGE_MS = env_ms("JOURNAL_MAX_QUOTE_AGE_SEC", 30)
 EXIT_REQ_STREAM = os.getenv("STREAM_EXEC_EXIT_REQUEST", "md:exec:exit_request")
 EXIT_FILL_STREAM = os.getenv("STREAM_EXEC_EXIT_FILL", "md:exec:exit_fill")
 EXIT_RETRY_MS = env_ms("JOURNAL_EXIT_RETRY_SEC", 60)
+EXIT_ENGINE_MODE = os.getenv("EXIT_ENGINE_MODE", "shadow").strip().lower()
+EXIT_DECISION_PREFIX = os.getenv("EXIT_DECISION_PREFIX", "md:exit:decision:")
+EXIT_ENGINE_MAX_AGE_MS = env_ms("JOURNAL_EXIT_ENGINE_MAX_AGE_SEC", 15)
 
 log = setup_logger("trade_journal")
 
@@ -271,17 +284,20 @@ def shadow_exec_fields(r: redis.Redis, pos: PaperPosition, rec: dict) -> dict:
 
 
 def request_exit(r: redis.Redis, pos: PaperPosition, reason: str, now_ms: int, mode: str,
-                 bid: Optional[float]) -> PaperPosition:
-    r.xadd(EXIT_REQ_STREAM, exit_request(pos, reason, now_ms, mode, bid=bid), maxlen=OUT_MAXLEN, approximate=True)
+                 bid: Optional[float], xd: Optional[dict] = None) -> PaperPosition:
+    payload = exit_request(pos, reason, now_ms, mode, bid=bid)
+    payload.update(exit_request_fields(xd or {}, pos.trade_id))     # additive: primary_reason / urgency
+    r.xadd(EXIT_REQ_STREAM, payload, maxlen=OUT_MAXLEN, approximate=True)
     log.info("EXIT_REQUEST %s trade=%s qty=%s reason=%s mode=%s bid=%s", pos.tradingsymbol, pos.trade_id,
              pos.qty, reason, mode, bid)
     return replace(pos, exit_pending=reason, exit_requested_ms=now_ms)
 
 
 def _close(r: redis.Redis, key: str, pos: PaperPosition, exit_px: float, now_ms: int, reason: str, tsl: dict,
-           exit_ch: float, entry_ch: float, mode: str, delete: bool = True) -> dict:
+           exit_ch: float, entry_ch: float, mode: str, delete: bool = True, xd: Optional[dict] = None) -> dict:
     rec = close_position(pos, exit_px, now_ms, reason, mode="live" if mode == "live" else "paper")
     rec.update(tsl_journal_fields(tsl, pos))
+    rec.update(exit_journal_fields(xd or {}, pos, reason))
     rec.update(shadow_exec_fields(r, pos, rec))
     rec = apply_charges(rec, entry_ch, exit_ch)
     record_close(r, rec, dt.datetime.fromtimestamp(now_ms / 1000, IST).date().isoformat())
@@ -301,33 +317,39 @@ def mark_all(r: redis.Redis, now_ms: int, mode: Optional[str] = None) -> None:
         pos = PaperPosition.from_dict(doc)
         bid = _f(fresh_quote(r, pos.tradingsymbol, now_ms).get("bid"))     # stale bid = no mark / no SL test
         pos = mark(pos, bid)
+        xd = _load_json(r, f"{EXIT_DECISION_PREFIX}{pos.trade_id}")
         if mode == "live" and pos.exit_pending:
             # SELL working at the broker: the position stays open until md:exec:exit_fill confirms it
             if now_ms - pos.exit_requested_ms >= EXIT_RETRY_MS:
-                pos = request_exit(r, pos, pos.exit_pending, now_ms, mode, bid)
+                pos = request_exit(r, pos, pos.exit_pending, now_ms, mode, bid, xd)
             save_position(r, pos)
             continue
         tsl = _load_json(r, f"{TSL_STATE_PREFIX}{pos.trade_id}")
         force, use_target = tsl_exit_decision(tsl, pos.trade_id, now_ms, TSL_MODE, TSL_MAX_AGE_MS)
+        if force is None:
+            # Exit Order Module (EXIT_ENGINE_MODE=active only); SL is still checked first
+            force = journal_exit_decision(xd, pos.trade_id, now_ms, EXIT_ENGINE_MODE, EXIT_ENGINE_MAX_AGE_MS)
         reason = exit_reason(pos, bid, now_ms, eod, use_target=use_target, force=force)
+        if reason is None and force == DATA_STALE:
+            reason = force          # EXIT_STALE_EXIT_SEC policy: no fresh bid by definition
         if reason is None:
             save_position(r, pos)
             continue
-        execute_exit(r, key, pos, reason, bid, now_ms, mode, tsl)
+        execute_exit(r, key, pos, reason, bid, now_ms, mode, tsl, xd)
 
 
 def execute_exit(r: redis.Redis, key: str, pos: PaperPosition, reason: str, bid: Optional[float], now_ms: int,
-                 mode: str, tsl: dict) -> Optional[dict]:
+                 mode: str, tsl: dict, xd: Optional[dict] = None) -> Optional[dict]:
     """live: SELL request, position stays open until confirmed. paper: request (simulated) + close at bid.
     shadow: close at bid."""
     if mode == "live":
-        save_position(r, request_exit(r, pos, reason, now_ms, mode, bid))
+        save_position(r, request_exit(r, pos, reason, now_ms, mode, bid, xd))
         return None
     if mode == "paper":
-        request_exit(r, pos, reason, now_ms, mode, bid)     # executor simulates the SELL (audit)
+        request_exit(r, pos, reason, now_ms, mode, bid, xd)     # executor simulates the SELL (audit)
     exit_px = bid if bid and bid > 0 else (pos.last_premium or pos.entry_premium)
     rec = _close(r, key, pos, exit_px, now_ms, reason, tsl,
-                 charges("SELL", exit_px * pos.qty, 1, RATES)["total"], entry_charges(pos), mode)
+                 charges("SELL", exit_px * pos.qty, 1, RATES)["total"], entry_charges(pos), mode, xd=xd)
     log.info("PAPER_CLOSE %s reason=%s entry=%s exit=%s pnl=%s mfe=%s mae=%s hold_min=%s",
              pos.tradingsymbol, reason, pos.entry_premium, exit_px, rec["pnl"], rec["mfe"], rec["mae"],
              rec["holding_minutes"])
@@ -360,8 +382,9 @@ def handle_exit_fill(r: redis.Redis, fields: dict, now_ms: int, mode: Optional[s
         else:
             sell_ch *= closed.qty / max(_f(fields.get("filled_qty")) or closed.qty, closed.qty)
         tsl = _load_json(r, f"{TSL_STATE_PREFIX}{pos.trade_id}")
+        xd = _load_json(r, f"{EXIT_DECISION_PREFIX}{pos.trade_id}")
         rec = _close(r, key, closed, px, now_ms, pos.exit_pending or str(fields.get("reason") or "EXIT"), tsl,
-                     sell_ch, entry_charges(pos) * share, mode, delete=remaining is None)
+                     sell_ch, entry_charges(pos) * share, mode, delete=remaining is None, xd=xd)
         log.info("LIVE_CLOSE %s reason=%s qty=%s exit=%s pnl=%s", tsym, rec["exit_reason"], closed.qty, px, rec["pnl"])
     if remaining is not None:
         save_position(r, remaining)

@@ -158,6 +158,8 @@ start "order_executor" python3 run_order_executor.py
 start "trade_journal" python3 run_trade_journal.py
 # Module 18 Adaptive Trailing SL & Re-entry (TSL_MODE=shadow by default: observes only)
 start "adaptive_tsl" python3 run_adaptive_tsl.py
+# Exit Order Module (spec 16; EXIT_ENGINE_MODE=shadow by default: decides + records only)
+start "exit_engine" python3 run_exit_engine.py
 # Module 16 Circuit Breaker (trips md:control:kill_switch; emergency exits only with CB_EMERGENCY_EXIT=1)
 start "circuit_breaker" python3 run_circuit_breaker.py
 # Module 19 Slippage Estimator (advisory) + Module 21 Portfolio Exposure Monitor
