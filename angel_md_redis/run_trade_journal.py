@@ -316,7 +316,7 @@ def mark_all(r: redis.Redis, now_ms: int, mode: Optional[str] = None) -> None:
             continue  # not a paper position (e.g. manual entry for liquidity module)
         pos = PaperPosition.from_dict(doc)
         bid = _f(fresh_quote(r, pos.tradingsymbol, now_ms).get("bid"))     # stale bid = no mark / no SL test
-        pos = mark(pos, bid)
+        pos = mark(pos, bid, now_ms)
         xd = _load_json(r, f"{EXIT_DECISION_PREFIX}{pos.trade_id}")
         if mode == "live" and pos.exit_pending:
             # SELL working at the broker: the position stays open until md:exec:exit_fill confirms it

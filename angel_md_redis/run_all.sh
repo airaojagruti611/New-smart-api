@@ -156,6 +156,8 @@ start "icare" python3 run_icare.py
 # live is refused without EXEC_LIVE_ENABLED=1 + a registered static IP — DECISION.md §7)
 start "order_executor" python3 run_order_executor.py
 start "trade_journal" python3 run_trade_journal.py
+# Module 20 AI Trade Journal Engine (observes only: SQLite journal, replay, recommendations)
+start "journal_engine" python3 run_journal_engine.py
 # Module 18 Adaptive Trailing SL & Re-entry (TSL_MODE=shadow by default: observes only)
 start "adaptive_tsl" python3 run_adaptive_tsl.py
 # Exit Order Module (spec 16; EXIT_ENGINE_MODE=shadow by default: decides + records only)

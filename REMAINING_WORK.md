@@ -89,12 +89,13 @@ Done in `app/exit_decision.py` (pure, `tests/test_exit_decision.py`) + worker `r
 - [x] Historical intelligence: analogues, walk-forward validation, calibration, drift monitor (L) — `app/portfolio_intel/historical.py`, `scripts/portfolio_intel_report.py` → `md:portfolio:intel:model` (gives real answers only once closed trades and archived intel snapshots build up; India VIX is not subscribed yet, so VIX is optional)
 
 ### F. AI Trade Journal (doc ~5723–5989)
-- [ ] Record premium path with timestamps of max/min, bid/ask/depth snapshots, indicator context, post-exit observation window (M–L)
-- [ ] Event log + database tables (trades, trade_events, snapshots, parameters, outcomes, counterfactual exits, predictions, model versions, data quality) (L)
-- [ ] Counterfactual exit replay (A/B trail settings on identical paths) with expectancy, drawdown, MFE capture, cut-short winners (L)
-- [ ] Exit probabilities P(+20/40/60/100 % before stop) and expected net P&L per exit rule (L)
-- [ ] Parameter recommendation → validation → approval flow; per-trade learning report (M–L)
-- [ ] (Spec calls it future) profit-lock + runner two-layer exit (M)
+- [x] Record premium path with timestamps of max/min, bid/ask/depth snapshots, indicator context, post-exit observation window (M–L)
+- [x] Event log + database tables (trades, trade_events, snapshots, parameters, outcomes, counterfactual exits, predictions, model versions, data quality) (L)
+- [x] Counterfactual exit replay (A/B trail settings on identical paths) with expectancy, drawdown, MFE capture, cut-short winners (L)
+- [x] Exit probabilities P(+20/40/60/100 % before stop) and expected net P&L per exit rule (L)
+- [x] Parameter recommendation → validation → approval flow; per-trade learning report (M–L)
+- [x] (Spec calls it future) profit-lock + runner two-layer exit (M)
+  - Done in `app/journal_engine/` + `run_journal_engine.py` (SQLite `JE_DB_PATH`; profit-lock is replay-only, `JE_PROFIT_LOCK_ENABLED=0` by default; approvals via `--paper/--approve/--reject`, never auto-applied)
 
 ---
 

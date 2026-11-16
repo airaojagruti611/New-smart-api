@@ -89,6 +89,9 @@ class PaperPosition:
     exit_pending: str = ""          # exit reason while the SELL is working
     exit_requested_ms: int = 0      # last md:exec:exit_request (0 = request again now)
     opened_forced: str = ""         # a real fill opened despite a rule ("OPENED_FORCED:<reasons>")
+    # Module 20 journal engine: when the highest / lowest mark was seen (0 = unknown)
+    max_premium_ts_ms: int = 0
+    min_premium_ts_ms: int = 0
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -153,6 +156,8 @@ def open_position(icare: dict, entry_premium: float, now_ms: int, exec_mode: str
         last_premium=entry_premium,
         max_premium=entry_premium,
         min_premium=entry_premium,
+        max_premium_ts_ms=now_ms,
+        min_premium_ts_ms=now_ms,
         orig_qty=lots * lot_size,
         exec_mode=exec_mode,
         opened_forced=("OPENED_FORCED:" + ",".join(forced)) if forced else "",
@@ -185,15 +190,20 @@ def merge_fill(pos: PaperPosition, add: PaperPosition) -> PaperPosition:
     return with_forced(merged, forced_reasons(add))
 
 
-def mark(pos: PaperPosition, premium: Optional[float]) -> PaperPosition:
+def mark(pos: PaperPosition, premium: Optional[float], now_ms: Optional[int] = None) -> PaperPosition:
+    """Mark at `premium`; with now_ms the time of a new high / low is kept too (Module 20)."""
     if premium is None or premium <= 0:
         return pos
-    return replace(
-        pos,
-        last_premium=premium,
-        max_premium=max(pos.max_premium or premium, premium),
-        min_premium=min(pos.min_premium or premium, premium),
-    )
+    hi = max(pos.max_premium or premium, premium)
+    lo = min(pos.min_premium or premium, premium)
+    hi_ts, lo_ts = pos.max_premium_ts_ms, pos.min_premium_ts_ms
+    if now_ms is not None:
+        if pos.max_premium is None or premium > pos.max_premium:
+            hi_ts = now_ms
+        if pos.min_premium is None or premium < pos.min_premium:
+            lo_ts = now_ms
+    return replace(pos, last_premium=premium, max_premium=hi, min_premium=lo,
+                   max_premium_ts_ms=hi_ts, min_premium_ts_ms=lo_ts)
 
 
 def exit_reason(
@@ -245,6 +255,10 @@ def close_position(pos: PaperPosition, exit_premium: float, now_ms: int, reason:
         "win": 1 if pnl > 0 else 0,
         "entry_spot": pos.entry_spot,
         "opened_forced": pos.opened_forced,
+        "max_premium": pos.max_premium,
+        "min_premium": pos.min_premium,
+        "max_premium_ts_ms": pos.max_premium_ts_ms,
+        "min_premium_ts_ms": pos.min_premium_ts_ms,
     }
     rec.update(pos.context)
     return rec
