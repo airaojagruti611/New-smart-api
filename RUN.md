@@ -466,6 +466,56 @@ All optional; defaults shown. Set in `.env` before `run_all`. Workers: `run_stri
 
 ---
 
+## Spec-completion workers and settings (2026-11-17)
+
+Added to close the `-3.docx` gaps (see `REMAINING_WORK.md`). All are started by `run_all.sh` / `run_all.ps1`,
+stopped by `stop_all.*` and checked by `pipeline_health.py`. Run them in **shadow** first where a mode exists.
+
+| Command | What it does → output |
+|---|---|
+| `python run_exit_engine.py` | Exit Order Module: SL > TSL > Fib 0.236 > spread > flow/OI > Greeks > exhaustion, one `EXIT_POSITION` per position → `md:exit:decision:{trade_id}`, `md:exit:command`, `md:exit`. `EXIT_ENGINE_MODE=shadow` (default) records only; `active` lets the journal close on it |
+| `python run_greeks_regime.py` | Greeks phases (Accumulation / Markup / Distribution / Markdown) + Greeks Participation Score → `md:greeks:regime:latest:{SYM}` |
+| `python run_vacuum_zone.py` | Low-volume / thin-OI zones for the Expected Move ×0.4 input → `md:vacuum:latest:{SYM}` |
+| `python run_correlation.py` | 1-minute return correlation (ICARE fallback when daily history is short) → `md:correlation:matrix:latest` |
+| `python run_portfolio_intel.py` | Breadth, volatility regime, APPROVE / REDUCE_SIZE / WAIT / REJECT recommender → `md:portfolio:intel:latest`, `md:vol:regime:latest` |
+| `python run_journal_engine.py` | AI Trade Journal: SQLite event log, counterfactual exit replay, exit probabilities, parameter recommendations (never auto-applied). Operator: `--list`, `--paper ID --by NAME`, `--approve ID --by NAME`, `--reject ID --by NAME`, `--report TRADE_ID`, `--export DIR` |
+| `python run_derivs_poller.py` | REST poll every 60 s (one request, no WS tokens): near+next-month futures OI build-up → `md:oi:futures:latest:{SYM}`; India VIX (token 99926017) → `md:vix:latest` |
+
+Offline: `python scripts/portfolio_intel_report.py [--publish] [--backfill-vol-history]` (analogues, walk-forward,
+calibration, drift). Circuit breaker operator commands: `python run_circuit_breaker.py --status | --kill --who NAME --why TEXT | --reset --who NAME --why TEXT`.
+
+Key settings (defaults shown). **Bold = changes live behaviour by default.**
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `EXIT_ENGINE_MODE` | shadow | `active` = journal closes on the exit engine's decision |
+| **`TSL_CONFIRM_EXIT`** | **0** | TSL hit exits immediately; `1` = old confirmation step |
+| `EXIT_FIB_LEVEL` / `EXIT_FIB_MIN_GAIN_PCT` | 0.236 / 5 | Fib exit level; arms once the high is this % above entry |
+| `EXIT_EXHAUSTION_SIGNALS` | 3 | Exhaustion signals needed to exit (2 = warning) |
+| **`CB_DAILY_LOSS_CAP` / `CB_MAX_LOSS_PER_TRADE`** | **4500 / 1500** | Circuit breaker caps (net of charges) |
+| **`CB_MAX_ENTRIES_PER_DAY` / `CB_MAX_CONSECUTIVE_LOSSES`** | **5 / 3** | Entry count / loss-streak halt |
+| **`CB_MAX_ORDER_LOTS` / `CB_MAX_ORDER_VALUE` / `CB_MAX_ORDER_QTY`** | **10 / 100000 / 0** | Per-order caps; the executor clips each slice to these before placing (0 = off) |
+| `CB_PNL_BASIS` / `CB_CRITICAL_FAULT_RESPONSE` | total / exit | `realized` only; `alert` instead of exit on critical faults |
+| `CB_EMERGENCY_EXIT` | 0 | Real breaker-triggered exits (else logged as shadow) |
+| `CB_FEED_STREAMS` / `CB_EXIT_ENGINE_PREFIX` | (set) | Set to empty to disable the stale-feed / missing-TSL-state checks |
+| `CB_OPERATORS` / `CB_RESET_PIN` | (empty) | Who may reset; dashboard PIN (never stored in Redis) |
+| **`RISK_VOL_REGIME_SIZING`** | **1** | Spec volatility table LOW 0.8 / NORMAL 1.0 / HIGH 0.7 / EXTREME block, plus expiry/theta factor |
+| `RISK_VOL_REGIME_KEY` | md:vol:regime:latest | Market volatility regime source |
+| `RISK_CORRELATION_ENABLED` / `RISK_CORR_INTRADAY` | 1 / 1 | Correlated-exposure cap (daily → intraday → sector 0.6 floor) |
+| `EXEC_FUNDS_MAX_AGE_SEC` | account max age | Live: block orders when the funds snapshot is older |
+| **`PI_GATE_MODE`** | **enforce** | Portfolio Intelligence at entry (ICARE): REJECT/WAIT block, REDUCE_SIZE cuts lots. Use `shadow` while rolling out — if `run_portfolio_exposure` or `run_account` is down, WAIT holds all entries |
+| `PI_GATE_ON_STALE` / `PI_GATE_MAX_AGE_SEC` / `PI_GATE_REDUCE_FACTOR` | pass / 120 / 0.75 | Stale intel docs pass (flagged) or `block` |
+| `PI_UNIVERSE` | (symbols.txt) | `fo` = whole F&O list (will show LOW_COVERAGE) |
+| **`TRADE_STRUCT_MODE`** | **enforce** | Reject confidence < 60, EM < 0.5 %, delta > 0.85, IV > `TRADE_STRUCT_MAX_IV` (75); stale EM rejects |
+| **`ENTRY_BREADTH_GATE`** | **oppose** | Block CE in bearish / PE in bullish breadth; `strict` / `off` |
+| `RANK_VETO_WEAK_HIGH_VOL` | 1 | Trade Ranking NO_TRADE on weak trend + high volatility |
+| `JE_DB_PATH` / `JE_POLICIES` / `JE_PROFIT_LOCK_ENABLED` | data_lake/journal/trade_journal.sqlite3 / A_SL10_TSL8…;B_SL10_TSL12… / 0 | Journal DB, replay policies, profit-lock (replay only) |
+| `SLIPPAGE_EXIT_URGENT_LEVELS` | (empty) | Also bucket `urgency=HIGH` exits separately in slippage calibration |
+| `DERIVS_POLL_SEC` / `DERIVS_WINDOW_SEC` | 60 / 300 | Futures/VIX poll cadence and build-up window |
+| `DERIVS_OI_CHG_PCT_MIN` / `DERIVS_PRICE_CHG_PCT_MIN` | 0.5 / 0.05 | Build-up thresholds (tune on live data) |
+
+---
+
 ## Pipeline order (dependency map)
 
 ```
