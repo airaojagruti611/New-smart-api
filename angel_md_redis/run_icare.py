@@ -26,7 +26,7 @@ md:tsl:reentry (Module 18 re-entry signals, same message shape), and reads:
                                      (EXEC_MODE=paper|live): count as open exposure and
                                      RESERVE their approved margin + stop risk
                                      (md:exec:icare:{trade_id} copy of the approval) — spec §18.8
-  md:risk:vol_regime                 optional {"regime", "vix", "ts_ms"} market volatility regime
+  md:vol:regime:latest               optional {"regime", "ts_ms"} market volatility regime (run_portfolio_intel)
   md:vix:latest                      optional {"vix"|"ltp", "ts_ms"} India VIX (both ignored when
                                      older than RISK_MARKET_VOL_MAX_AGE_SEC, default 900)
   md:candles:1d                      daily closes -> return correlation between underlyings
@@ -128,7 +128,7 @@ CFG = ICAREConfig(
 
 # Spec §18 market-wide volatility inputs (optional; missing / stale -> per-trade expected move only)
 EXEC_ICARE_COPY_PREFIX = os.getenv("EXEC_ICARE_COPY_PREFIX", "md:exec:icare:")
-VOL_REGIME_KEY = os.getenv("RISK_VOL_REGIME_KEY", "md:risk:vol_regime")     # {"regime": .., "ts_ms": ..}
+VOL_REGIME_KEY = os.getenv("RISK_VOL_REGIME_KEY", "md:vol:regime:latest")   # {"regime": .., "ts_ms": ..} from run_portfolio_intel
 VIX_KEY = os.getenv("RISK_VIX_KEY", "md:vix:latest")                        # {"vix"|"ltp"|"value": .., "ts_ms": ..}
 MARKET_VOL_MAX_AGE_MS = env_ms("RISK_MARKET_VOL_MAX_AGE_SEC", 900)
 CANDLES_1D_STREAM = os.getenv("STREAM_CANDLES_1D", "md:candles:1d")

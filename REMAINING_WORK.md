@@ -65,14 +65,14 @@ Done in `app/exit_decision.py` (pure, `tests/test_exit_decision.py`) + worker `r
 - [ ] Three-way broker reconciliation + cancel verification (L, live-blocked)
 
 ### C. Risk Management + Slippage (doc ~4950–5460)
-- [x] Volatility multiplier table: Low 0.8 / Normal 1.0 / High 0.7 / Extreme 0–0.4 or block, plus time-to-expiry / theta sizing — `app/risk_management.py`, on by default in ICARE (`RISK_VOL_REGIME_SIZING`); regime = most severe of `md:risk:vol_regime` / `md:vix:latest` / expected move %. Old Module 17 factor still opt-in (M)
+- [x] Volatility multiplier table: Low 0.8 / Normal 1.0 / High 0.7 / Extreme 0–0.4 or block, plus time-to-expiry / theta sizing — `app/risk_management.py`, on by default in ICARE (`RISK_VOL_REGIME_SIZING`); regime = most severe of `md:vol:regime:latest` / `md:vix:latest` / expected move %. Old Module 17 factor still opt-in (M)
 - [x] Risk per lot includes charges + slippage buffer — `risk_management.risk_per_lot` used by ICARE, presize and capital_alloc (S)
 - [x] Correlation engine; reserve capital for pending orders — `app/correlation_risk.py` (daily-return ρ from `md:candles:1d`, sector fallback) caps correlated premium; executing approvals reserve margin + stop risk in ICARE (M)
 - [x] Fresh funds + margin re-check right before each order / slice — `app/order_executor/funds_guard.py` hooked before every PLACE; live needs a fresh, error-free broker snapshot (S)
 - [x] Low-capital mode: report the capital shortfall — ICARE `capital_shortfall` + LOW_CAPITAL flag; capital_alloc minimum-affordable-lot fallback + shortfall (S)
 - [x] Slippage: dynamic limit `min(policy, trade economics, liquidity)`, reject stale quotes, slice recommendation — `slippage_estimator.evaluate_execution` (M)
 - [x] Slippage: join estimate to actual fill → estimation error + recalibration — `app/slippage_calibration.py`, `md:slippage:fill_error`, `md:slippage:calib:{bucket}` (M)
-- [ ] Needs data: publisher for `md:risk:vol_regime` / `md:vix:latest` (section E classifier) — until then the regime comes from each signal's expected move
+- [x] ICARE reads the section E classifier `md:vol:regime:latest` (`RISK_VOL_REGIME_KEY`); India VIX (`md:vix:latest`) still needs a feed subscription
 
 ### D. Greeks regime, trade structuring, signals (doc ~1046–2675)
 - [x] Greeks Phase 4 **Markdown** (put delta ↑, call delta collapse, put OI ↑) (M) — `app/greeks_regime.py` (`markdown_rule`, MARKDOWN regime), `run_greeks_regime.py` → `md:greeks:regime:latest:{SYM}`
