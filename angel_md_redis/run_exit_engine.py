@@ -137,6 +137,12 @@ def _flag(v) -> Optional[bool]:
     return None if v in (None, "") else str(v) == "1"
 
 
+def futures_warmed(doc: dict) -> bool:
+    """md:oi:futures doc whose build-up window covers at least half its target span (docs without the field pass)."""
+    span, win = _f(doc.get("window_span_sec")), _f(doc.get("window_sec"))
+    return span is None or not win or span >= 0.5 * win
+
+
 def fresh(doc: dict, now_ms: int, max_age_ms: int = INPUT_MAX_AGE_MS, field: str = "ts_ms") -> dict:
     """The doc when its timestamp is recent, else {} (treated as missing)."""
     ts = _f((doc or {}).get(field))
@@ -211,6 +217,8 @@ def build_inputs(r: redis.Redis, pos: PaperPosition, now_ms: int) -> ExitInputs:
     vol = fresh(vol, now_ms)
     oi_c = fresh(_load_json(r, f"{OI_PREFIX}{tsym}"), now_ms)
     fut = fresh(_load_json(r, f"{OI_FUT_PREFIX}{sym}"), now_ms)
+    if fut and not futures_warmed(fut):
+        fut = {}                      # derivs poller still filling its window: use the option-chain vote
     if fut:
         und_b, und_src = _s(fut.get("buildup_type") or fut.get("dominant_buildup")), "FUTURES"
     else:

@@ -490,3 +490,10 @@ class RunnerIntegrationTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FuturesWarmupTest(unittest.TestCase):
+    def test_half_filled_window_required(self):
+        self.assertFalse(rxe.futures_warmed({"window_sec": 300, "window_span_sec": 60.0}))
+        self.assertTrue(rxe.futures_warmed({"window_sec": 300, "window_span_sec": 150.0}))
+        self.assertTrue(rxe.futures_warmed({"buildup_type": "LONG_BUILDUP"}))
