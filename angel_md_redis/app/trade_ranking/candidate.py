@@ -101,6 +101,9 @@ class Context:
     daily_loss_limit_pct: float = 2.0
     max_portfolio_risk_pct: float = 5.0
     max_open_trades: int = 5
+    # Portfolio Intelligence volatility regime minimum (md:vol:regime:latest min_score), set only when it
+    # RAISES the profile's min_trade_score (app/portfolio_intel/gate.regime_min_score); None = profile only.
+    regime_min_score: Optional[float] = None
 
 
 @dataclass(frozen=True)

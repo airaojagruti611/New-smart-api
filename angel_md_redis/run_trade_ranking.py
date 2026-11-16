@@ -20,7 +20,11 @@ every RANK_CYCLE_SEC:
        md:htf:trend:latest:{SYM}  md:supertrend:bias:latest:{SYM}
      + Module 18's TSL proposal on a snapshot of the contract (run_adaptive_tsl.build_snapshot)
   2. account / portfolio (md:account:latest, md:position:open:*, sectors.json — same as ICARE),
-     Module 18 blocks md:tsl:block:*, kill switch md:control:kill_switch
+     Module 18 blocks md:tsl:block:*, kill switch md:control:kill_switch,
+     md:vol:regime:latest min_score (Portfolio Intelligence): when fresh and HIGHER than the
+     profile's min_trade_score it becomes the TAKE_TRADE threshold (BELOW_REGIME_MIN_SCORE -> WATCH;
+     PI_GATE_MODE=enforce; shadow only flags PI_MIN_SCORE_SHADOW). The recommender's APPROVE /
+     WAIT / REJECT is enforced in ICARE, not here (it ranks these very candidates).
   3. TradeRankingEngine.rank() -> decisions, ranks, correlation / slot filter, NO_TRADE
   4. publish; TAKE_TRADE candidates are emitted ONCE, in rank order, after the
      RANK_BATCH_WINDOW_SEC of the newest TAKE candidate has passed
@@ -51,6 +55,7 @@ import redis
 from app.config import load_symbols
 from app.freshness import env_ms, ts_field_ms
 from app.logging_setup import setup_logger
+from app.portfolio_intel.gate import PIGateConfig, regime_min_score
 from app.probability_engine import signal_is_stale, signal_origin_ms
 from app.trade_ranking import Candidate, Context, RankConfig, RankResult, TradeRankingEngine, get_profile
 from app.trade_ranking.config import WEIGHTS
@@ -74,6 +79,8 @@ RANK_KEY = os.getenv("RANKING_RANK_KEY", "md:ranking:rank")
 BOOK_KEY = os.getenv("RANKING_BOOK_KEY", "md:ranking:book")
 CYCLE_LATEST_KEY = os.getenv("RANKING_CYCLE_LATEST_KEY", "md:ranking:cycle:latest")
 KILL_SWITCH_KEY = os.getenv("KILL_SWITCH_KEY", "md:control:kill_switch")
+VOL_REGIME_KEY = os.getenv("RISK_VOL_REGIME_KEY", "md:vol:regime:latest")   # run_portfolio_intel.py
+PI_GATE_CFG = PIGateConfig.from_env()
 
 ACCOUNT_KEY = os.getenv("ACCOUNT_LATEST_KEY", "md:account:latest")
 BLOCK_PREFIX = os.getenv("TSL_BLOCK_PREFIX", "md:tsl:block:")
@@ -285,6 +292,8 @@ def build_context(r: redis.Redis, sectors: Dict[str, str], now_ms: int) -> Tuple
         if sec:
             open_sectors[sec] = open_sectors.get(sec, 0) + 1
     blocked = frozenset(k[len(BLOCK_PREFIX):].upper() for k in r.scan_iter(match=f"{BLOCK_PREFIX}*", count=500))
+    min_score, ms_flags = pi_min_score(r, now_ms)
+    flags = flags + ms_flags
     return Context(
         total_capital=pf.total_capital,
         available_margin=pf.available_margin,
@@ -301,7 +310,23 @@ def build_context(r: redis.Redis, sectors: Dict[str, str], now_ms: int) -> Tuple
         daily_loss_limit_pct=ICARE_CFG.daily_loss_limit_pct,
         max_portfolio_risk_pct=ICARE_CFG.max_portfolio_risk_pct,
         max_open_trades=ICARE_CFG.max_open_trades,
+        regime_min_score=min_score,
     ), flags
+
+
+def pi_min_score(r: redis.Redis, now_ms: int,
+                 cfg: Optional[PIGateConfig] = None) -> Tuple[Optional[float], List[str]]:
+    """(regime minimum that raises the profile threshold or None, flags)."""
+    cfg = cfg or PI_GATE_CFG
+    if cfg.mode == "off":
+        return None, []
+    vol = _json(r.get(VOL_REGIME_KEY), {}) or None
+    configured = CFG.profile.min_trade_score
+    if cfg.mode == "shadow":
+        would = regime_min_score(vol, configured, now_ms, PIGateConfig(mode="enforce", max_age_sec=cfg.max_age_sec))
+        return None, (["PI_MIN_SCORE_SHADOW"] if would is not None else [])
+    ms = regime_min_score(vol, configured, now_ms, cfg)
+    return ms, ([f"PI_MIN_SCORE_{ms:g}"] if ms is not None else [])
 
 
 # ── output ─────────────────────────────────────────────────────────────

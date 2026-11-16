@@ -22,6 +22,12 @@ Per candidate (rank order, budgets consumed as they are granted)
     lots     = min(L_risk, L_budget, liquidity lots, max lots)   (< 1 -> skipped, never rounded up)
 
 Decision  REJECT (new entries blocked) > WAIT (do not enter now) > REDUCE_SIZE > APPROVE.
+
+gate_decision / gate_reasons  the same, WITHOUT the codes that only describe this cycle's candidate set
+    (NO_ELIGIBLE_CANDIDATES, NO_AFFORDABLE_CANDIDATE, SECTOR_CONCENTRATION raised only by candidates):
+    the market / portfolio-wide verdict the entry gate (app/portfolio_intel/gate.py) enforces on a
+    trade the recommender may not have seen (ICARE consumes md:probability while candidates come
+    from md:ranking:latest:*), so an empty candidate book cannot freeze every entry.
 """
 
 from __future__ import annotations
@@ -185,12 +191,18 @@ def evaluate(
     vol = market.get("volatility") or {}
     reasons: List[str] = []
     decision = "APPROVE"
+    gate_reasons: List[str] = []
+    gate_decision = "APPROVE"
 
-    def flag(d: str, code: str) -> None:
-        nonlocal decision
+    def flag(d: str, code: str, portfolio_wide: bool = True) -> None:
+        nonlocal decision, gate_decision
         decision = _worse(decision, d)
         if code not in reasons:
             reasons.append(code)
+        if portfolio_wide:
+            gate_decision = _worse(gate_decision, d)
+            if code not in gate_reasons:
+                gate_reasons.append(code)
 
     # ── inputs freshness / data quality ─────────────────────────────────
     max_age = cfg.max_snapshot_age_sec * 1000.0
@@ -332,6 +344,7 @@ def evaluate(
     for sec, d in sorted({(s, dr) for (s, dr) in group_count}):
         if group_count[(sec, d)] >= cfg.max_same_sector_positions:
             concentration.append(f"{sec}:{d}:{group_count[(sec, d)]}_open")
+    open_concentration = bool(concentration)
     selected: List[Dict[str, object]] = []
     for c in eligible:
         k = (c["sector"], c["direction"])
@@ -349,9 +362,9 @@ def evaluate(
         group_count[k] = group_count.get(k, 0) + 1
         selected.append(c)
     if concentration:
-        flag("REDUCE_SIZE", "SECTOR_CONCENTRATION")
+        flag("REDUCE_SIZE", "SECTOR_CONCENTRATION", portfolio_wide=open_concentration)
     if not eligible:
-        flag("WAIT", "NO_ELIGIBLE_CANDIDATES")
+        flag("WAIT", "NO_ELIGIBLE_CANDIDATES", portfolio_wide=False)
 
     # ── allocation & lots ───────────────────────────────────────────────
     budget = cap["deployable"]
@@ -394,7 +407,7 @@ def evaluate(
                          "allocated": round(a_i, 2), "capital_used": round(used_c, 2),
                          "risk_used": round(used_r, 2)})
     if not blocked and selected and recommended == 0:
-        flag("WAIT", "NO_AFFORDABLE_CANDIDATE")
+        flag("WAIT", "NO_AFFORDABLE_CANDIDATE", portfolio_wide=False)
         for row in out_rows:
             if row["decision"] in ("APPROVE", "REDUCE_SIZE"):
                 row["decision"] = "WAIT"
@@ -406,6 +419,8 @@ def evaluate(
         "model_version": cfg.model_version,
         "decision": decision,
         "reasons": reasons,
+        "gate_decision": gate_decision,
+        "gate_reasons": gate_reasons,
         "recommended_positions": recommended if decision not in ("REJECT", "WAIT") else 0,
         "position_count_cap": count_cap,
         "eligible_candidates": len(eligible),
