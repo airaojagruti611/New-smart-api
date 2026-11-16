@@ -30,6 +30,9 @@ HTF_LATEST_PREFIX = os.getenv("HTF_TREND_LATEST_PREFIX", "md:htf:trend:latest:")
 VOLUME_LATEST_KEY = os.getenv("VOLUME_LATEST_KEY", "md:volume:latest")
 OI_UNDERLYING_LATEST_PREFIX = os.getenv("OI_UNDERLYING_LATEST_PREFIX", "md:oi:underlying:latest:")
 GREEKS_PHASE_UNDERLYING_PREFIX = os.getenv("GREEKS_PHASE_UNDERLYING_PREFIX", "md:greeks:phase:underlying:latest:")
+# Market breadth gate (md:regime:latest from run_market_regime.py): strict | oppose | off.
+REGIME_LATEST_KEY = os.getenv("REGIME_LATEST_KEY", "md:regime:latest")
+BREADTH_MODE = os.getenv("ENTRY_BREADTH_GATE", "oppose").strip().lower()
 
 OUT_STREAM = os.getenv("STREAM_ENTRY_TRIGGER", "md:entry:trigger")
 OUT_MAXLEN = int(os.getenv("STREAM_MAXLEN_ENTRY_TRIGGER", "200000"))
@@ -152,6 +155,12 @@ def process_level_message(r, msg_id, fields: dict, now_ms: int, symbols) -> dict
     vol = _load_volume_for_symbol(r, sym) or {}
     gp_ce = _load_latest(r, f"{GREEKS_PHASE_UNDERLYING_PREFIX}{sym}:CE") or {}
     gp_pe = _load_latest(r, f"{GREEKS_PHASE_UNDERLYING_PREFIX}{sym}:PE") or {}
+    breadth_doc = _load_latest(r, REGIME_LATEST_KEY) if BREADTH_MODE != "off" else None
+    fresh_breadth = _is_fresh(breadth_doc, now_ms)
+    # "" = missing / stale (fails only in strict mode); NO_DATA counts as missing.
+    breadth = str((breadth_doc or {}).get("regime") or "").strip().upper() if fresh_breadth else ""
+    if breadth == "NO_DATA":
+        breadth = ""
 
     fresh_st = _is_fresh(st, now_ms)
     fresh_ema = _is_fresh(ema, now_ms)
@@ -211,6 +220,8 @@ def process_level_message(r, msg_id, fields: dict, now_ms: int, symbols) -> dict
         oi_support=oi_support,
         greeks_phase_ce=str(gp_ce.get("phase") or ""),
         greeks_phase_pe=str(gp_pe.get("phase") or ""),
+        market_breadth=None if BREADTH_MODE == "off" else breadth,
+        breadth_mode=BREADTH_MODE,
     )
     reason = result.reason
     if not fresh_vol and raw_volume_signal:
@@ -246,6 +257,8 @@ def process_level_message(r, msg_id, fields: dict, now_ms: int, symbols) -> dict
         "module1_signal": result.module1_signal,
         "module1_reason": result.module1_reason,
         "oi_positioning": oi_positioning,
+        "market_breadth": breadth,
+        "breadth_gate": BREADTH_MODE,
         "oi_target_strike": "" if result.oi_target_strike is None else str(result.oi_target_strike),
     }
 

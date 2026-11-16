@@ -18,7 +18,14 @@ Reads live spot from md:ticks:eq plus already-published latest: keys:
   md:indicator:score:latest:{SYM}                    (run_momentum_confirm.py)
       -> indicator_score (-2..+2 from Supertrend + EMA + pivot strength)
 
-vacuum_zone has no upstream publisher and is passed as None (flagged).
+  md:vacuum:latest:{SYM}                            (run_vacuum_zone.py)
+      -> vacuum_zone: vacuum_above for a bullish total score, vacuum_below
+         for a bearish one (None when the doc is missing / stale -> flagged)
+  md:greeks:regime:latest:{SYM}                     (run_greeks_regime.py)
+      -> Greeks Participation Score for the move's direction ->
+         `greeks_participation_score` + `confidence_adjusted` (raw
+         `confidence` is unchanged; Trade Structuring prefers the adjusted one)
+
 realized_volatility has no source and is passed as None.
 
 Emits:
@@ -42,6 +49,7 @@ import redis
 from app.config import load_symbols
 from app.expected_move import (
     RESISTANCE_NEAR_PCT,
+    calculate_total_score,
     classify_pct_trend,
     clip_bidask_score,
     combine_trend,
@@ -54,7 +62,9 @@ from app.expected_move import (
     pick_atm_delta,
     resistance_is_nearby,
 )
+from app.greeks_regime import adjust_confidence
 from app.logging_setup import setup_logger
+from app.vacuum_zone import vacuum_for_direction
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 EQ_STREAM = os.getenv("STREAM_EQ", "md:ticks:eq")
@@ -65,6 +75,10 @@ IMBALANCE_LATEST_PREFIX = os.getenv("IMBALANCE_LATEST_PREFIX", "md:imbalance:lat
 VOLUME_LATEST_KEY = os.getenv("VOLUME_LATEST_KEY", "md:volume:latest")
 OI_UNDERLYING_LATEST_PREFIX = os.getenv("OI_UNDERLYING_LATEST_PREFIX", "md:oi:underlying:latest:")
 INDICATOR_SCORE_LATEST_PREFIX = os.getenv("INDICATOR_SCORE_LATEST_PREFIX", "md:indicator:score:latest:")
+VACUUM_LATEST_PREFIX = os.getenv("VACUUM_LATEST_PREFIX", "md:vacuum:latest:")
+VACUUM_MAX_AGE_MS = int(float(os.getenv("EXPECTED_MOVE_VACUUM_MAX_AGE_SEC", "300")) * 1000)
+GREEKS_REGIME_LATEST_PREFIX = os.getenv("GREEKS_REGIME_LATEST_PREFIX", "md:greeks:regime:latest:")
+GREEKS_REGIME_MAX_AGE_MS = int(float(os.getenv("EXPECTED_MOVE_REGIME_MAX_AGE_SEC", "120")) * 1000)
 
 OUT_STREAM = os.getenv("STREAM_EXPECTED_MOVE", "md:expected_move:signal")
 OUT_MAXLEN = int(os.getenv("STREAM_MAXLEN_EXPECTED_MOVE", "50000"))
@@ -119,6 +133,27 @@ def _load_volume_signal_for_symbol(r: redis.Redis, symbol: str) -> Optional[str]
     if not isinstance(entry, dict):
         return None
     return entry.get("signal")
+
+
+def _fresh_doc(doc: Optional[dict], now_ms: int, max_age_ms: int) -> Optional[dict]:
+    if not doc:
+        return None
+    ts = _safe_float(doc.get("ts_ms"))
+    if ts is None or now_ms - ts > max_age_ms:
+        return None
+    return doc
+
+
+def participation_for_direction(regime_doc: Optional[dict], direction: str) -> Optional[float]:
+    """GPS for the Expected Move direction (STRONG_BULLISH/BULLISH -> gps_bullish, ...). Neutral -> None."""
+    if not regime_doc:
+        return None
+    d = (direction or "").upper()
+    if "BULL" in d:
+        return _safe_float(regime_doc.get("gps_bullish"))
+    if "BEAR" in d:
+        return _safe_float(regime_doc.get("gps_bearish"))
+    return None
 
 
 def _payload_to_dict(result) -> Dict[str, str]:
@@ -239,7 +274,10 @@ def main() -> None:
             ind_doc = _load_json(r, f"{INDICATOR_SCORE_LATEST_PREFIX}{sym}") or {}
             indicator_score = _safe_float(ind_doc.get("score"))
             realized_volatility = None
-            vacuum_zone = None  # no vacuum-zone publisher in this pipeline
+            vac_doc = _fresh_doc(_load_json(r, f"{VACUUM_LATEST_PREFIX}{sym}"), now_ms, VACUUM_MAX_AGE_MS)
+            vacuum_zone = vacuum_for_direction(
+                vac_doc, calculate_total_score(indicator_score, volume_score, bidask_score, oi_score)
+            )
 
             result = compute_expected_move(
                 spot_price=spot,
@@ -273,6 +311,13 @@ def main() -> None:
             payload = _payload_to_dict(result)
             payload["ts_ms"] = str(now_ms)
             payload["symbol"] = sym
+            regime_doc = _fresh_doc(
+                _load_json(r, f"{GREEKS_REGIME_LATEST_PREFIX}{sym}"), now_ms, GREEKS_REGIME_MAX_AGE_MS
+            )
+            gps = participation_for_direction(regime_doc, result.direction)
+            payload["greeks_participation_score"] = "" if gps is None else str(gps)
+            payload["greeks_regime"] = str((regime_doc or {}).get("regime") or "")
+            payload["confidence_adjusted"] = str(adjust_confidence(result.confidence, gps))
 
             r.xadd(OUT_STREAM, payload, maxlen=OUT_MAXLEN, approximate=True)
             r.set(

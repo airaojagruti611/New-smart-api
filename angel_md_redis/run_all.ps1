@@ -152,6 +152,9 @@ Start-Worker "addons" "run_addons.py"
 # --- Volatility (Modules 8-9) ---
 Start-Worker "expected_move" "run_expected_move.py"
 Start-Worker "greeks_change" "run_greeks_change.py"
+Start-Worker "greeks_regime" "run_greeks_regime.py"
+Start-Worker "vacuum_zone" "run_vacuum_zone.py"
+Start-Worker "correlation" "run_correlation.py"
 
 # --- Archiver: all Angel One + layer streams -> data_lake/*.parquet ---
 Start-Worker "arch_layers" "run_archiver_layers.py" "all"

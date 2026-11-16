@@ -11,13 +11,23 @@ Output:
 
 md:volume:latest is the entry-gate input. It always reflects a completed
 1-minute bar (candle_open=0), never a partial tick window.
+
+Volume Weakening exit signal (app/volume_weakening.py; spec "Exit: Greeks
+Phase = Distribution OR Volume Weakening"), one entry per symbol per closed
+bar once VOLUME_WEAK_WINDOW bars are seen:
+  Stream : md:exit:volume_weakening
+  Key    : md:exit:volume_weakening:latest:{SYMBOL}   (TTL 3600 s)
+  Fields : ts_ms (bar), symbol, exit_ce / exit_pe ("1" exit, "0" hold, "" unknown),
+           participation_fading, mean_surge, reasons_ce / reasons_pe (JSON lists)
+  exit_ce applies to long CE (bullish) positions, exit_pe to long PE.
 """
 
 from __future__ import annotations
 
 import json
 import os
-from typing import Dict, Set
+from collections import deque
+from typing import Deque, Dict, Set
 
 import redis
 
@@ -25,6 +35,8 @@ from app.candle_io import parse_candle_fields, read_last_candles_multi
 from app.candle_types import Candle
 from app.config import load_symbols
 from app.volume_analyzer import VolumeAnalyzer, VolumeResult
+from app.volume_weakening import WINDOW as WEAK_WINDOW
+from app.volume_weakening import VolumeBar, WeakeningResult, assess
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 IN_1M = os.getenv("STREAM_CANDLES_1M", "md:candles:1m")
@@ -37,6 +49,36 @@ AVG_WINDOW = int(os.getenv("VOLUME_AVG_WINDOW", "20"))
 LATEST_TTL_SEC = int(os.getenv("VOLUME_LATEST_TTL_SEC", "3600"))
 
 _VOLUME_SYMBOLS_ENV = os.getenv("VOLUME_SYMBOLS", "").strip()
+
+WEAK_STREAM = os.getenv("STREAM_VOLUME_WEAKENING", "md:exit:volume_weakening")
+WEAK_MAXLEN = int(os.getenv("STREAM_MAXLEN_VOLUME_WEAKENING", "20000"))
+WEAK_LATEST_PREFIX = os.getenv("VOLUME_WEAKENING_LATEST_PREFIX", "md:exit:volume_weakening:latest:")
+
+
+def weakening_payload(symbol: str, res: WeakeningResult) -> Dict[str, str]:
+    def b(v) -> str:
+        return "" if v is None else ("1" if v else "0")
+    return {
+        "ts_ms": str(res.ts_ms),
+        "symbol": symbol,
+        "exit_ce": b(res.exit_ce),
+        "exit_pe": b(res.exit_pe),
+        "participation_fading": b(res.participation_fading),
+        "mean_surge": "" if res.mean_surge is None else str(res.mean_surge),
+        "reasons_ce": json.dumps(res.reasons_ce),
+        "reasons_pe": json.dumps(res.reasons_pe),
+    }
+
+
+def publish_weakening(r: redis.Redis, symbol: str, bars: Deque[VolumeBar], candle: Candle,
+                      result: VolumeResult) -> None:
+    bars.append(VolumeBar(ts_ms=candle.ts_ms, close=candle.c, volume=candle.v,
+                          buy_pct=result.buy_pct, sell_pct=result.sell_pct, surge=result.volume_surge))
+    if len(bars) < WEAK_WINDOW:
+        return
+    payload = weakening_payload(symbol, assess(list(bars)))
+    r.xadd(WEAK_STREAM, payload, maxlen=WEAK_MAXLEN, approximate=True)
+    r.set(f"{WEAK_LATEST_PREFIX}{symbol}", json.dumps(payload, separators=(",", ":")), ex=LATEST_TTL_SEC)
 
 
 def _load_tracked_symbols() -> Set[str]:
@@ -111,6 +153,7 @@ def main() -> None:
     analyzers: Dict[str, VolumeAnalyzer] = {}
     last_bar_ts: Dict[str, int] = {}
     snapshot: Dict[str, dict] = {}
+    weak_bars: Dict[str, Deque[VolumeBar]] = {}
 
     print(
         f"[VOLUME] reading {IN_1M}, writing {OUT_STREAM} + {LATEST_KEY}, "
@@ -189,6 +232,11 @@ def main() -> None:
                 r.xadd(OUT_STREAM, payload, maxlen=OUT_MAXLEN, approximate=True)
                 snapshot[sym] = _snapshot_entry(payload)
                 changed = True
+                try:
+                    publish_weakening(r, sym, weak_bars.setdefault(sym, deque(maxlen=max(WEAK_WINDOW, 2) * 4)),
+                                      candle, result)
+                except Exception as e:  # never block the volume signal on the exit add-on
+                    print(f"[VOLUME] weakening publish failed symbol={sym}: {e}")
 
                 print(
                     "[VOLUME CLOSE]",

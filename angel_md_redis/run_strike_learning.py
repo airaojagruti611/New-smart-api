@@ -10,7 +10,7 @@ import redis
 
 from app.learning_keys import LEARNING_STATS_KEY, STREAM_JOURNAL_OUTCOME
 from app.logging_setup import setup_logger
-from app.strike_learning import compute_stats
+from app.strike_learning import compute_all_stats
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 INTERVAL = float(os.getenv("LEARN_INTERVAL_SEC", "300"))
@@ -25,7 +25,7 @@ def main():
     while True:
         try:
             entries = r.xrevrange(STREAM_JOURNAL_OUTCOME, count=MAX_ROWS)
-            stats = compute_stats(f for _, f in entries)
+            stats = compute_all_stats(f for _, f in entries)
             r.set(LEARNING_STATS_KEY,
                   json.dumps({k: v.to_dict() for k, v in stats.items()}, separators=(",", ":")))
             log.info("STATS rows=%d buckets=%d", len(entries), len(stats))

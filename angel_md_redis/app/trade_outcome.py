@@ -16,7 +16,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 
-from .learning_keys import bucket_key, delta_band, em_bucket, strike_bucket
+from .learning_keys import bucket_key, delta_band, em_bucket, ext_bucket_key, ext_dims, strike_bucket
 from .logging_setup import setup_logger
 
 log = setup_logger("trade_outcome")
@@ -123,6 +123,8 @@ def open_trade(sel: Dict[str, str], now_ms: int, cfg: PaperConfig = PaperConfig(
         "strike_score": sel.get("strike_score") or "", "confidence": sel.get("confidence") or "",
         "liquidity_score": _top_field(sel, "liquidity_score"),
         "expiry": sel.get("expiry") or "", "token": sel.get("token") or "",
+        # Extended learning dimensions (IV / OI / bid-ask / volume), see learning_keys.
+        **ext_dims(_f(sel.get("iv")), _f(sel.get("oi")), _f(sel.get("spread_pct")), _f(sel.get("volume"))),
     }
     t = PaperTrade(
         symbol=sel.get("symbol") or "", tradingsymbol=ts, side=side, open_ts_ms=now_ms,
@@ -251,4 +253,8 @@ def close_trade(t: PaperTrade, reason: str, now_ms: int) -> Dict[str, str]:
     }
     row["bucket_key"] = bucket_key(ctx.get("regime", ""), ctx.get("em_bucket", "EM_NA"),
                                    ctx.get("strike_bucket", "NA"), ctx.get("delta_band", "D_NA"))
+    if ctx.get("iv_bucket"):
+        row["bucket_key_ext"] = ext_bucket_key(
+            row["bucket_key"], ctx.get("iv_bucket", "IV_NA"), ctx.get("oi_bucket", "OI_NA"),
+            ctx.get("spread_bucket", "SP_NA"), ctx.get("volume_bucket", "VO_NA"))
     return row

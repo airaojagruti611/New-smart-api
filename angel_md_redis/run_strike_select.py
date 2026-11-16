@@ -4,6 +4,17 @@ run_strike_select.py
 Consumes md:entry:trigger BUY signals and selects ATM / slight-OTM option contracts:
   md:strike:select
   md:strike:select:latest:{SYMBOL}
+
+Trade Structuring Engine (app/trade_structuring.py) runs on every scored OK
+result (TRADE_STRUCT_MODE = enforce (default) | shadow | off):
+  * strike tier from Module 8's move % (> 1.5 % ITM, > 0.5 % ATM): the best
+    top-3 candidate of that moneyness (delta 0.5-0.7 preferred) replaces the best
+  * rejects confidence < 60 (confidence_adjusted when published), move < 0.5 %,
+    |delta| > 0.85, IV > TRADE_STRUCT_MAX_IV -> status SKIP, reason trade_structuring:...
+    (shadow: fields published, status unchanged)
+  * smart SL = min(25 % premium, below OI support / above OI resistance)
+Fields: ts_trade, ts_reject_reasons, ts_strike_tier, ts_stop_loss, ts_sl_source,
+ts_sl_pct, ts_trail_trigger, ts_flags, ts_confidence, ts_move_pct.
 """
 
 from __future__ import annotations
@@ -12,6 +23,7 @@ import datetime as dt
 import json
 import os
 import time
+from dataclasses import replace
 from typing import Optional
 
 import redis
@@ -20,7 +32,16 @@ from app.config import load_symbols
 from app.learning_keys import LEARNING_STATS_KEY
 from app.logging_setup import setup_logger
 from app.scripmaster import build_atm_option_tokens, load_scripmaster
-from app.strike_select import StrikeConfig, strike_select, top3_json
+from app.strike_select import StrikeConfig, StrikeSelectResult, strike_select, top3_json, with_best
+from app.trade_structuring import (
+    StructConfig,
+    StructDecision,
+    StructInputs,
+    move_pct_from_em,
+    pick_tier_candidate,
+    strike_tier,
+    structure_trade,
+)
 
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
@@ -52,6 +73,9 @@ BIDASK_LATEST_PREFIX = os.getenv("BIDASK_LATEST_PREFIX", "md:bidask:latest:")
 EM_LATEST_PREFIX = os.getenv("EXPECTED_MOVE_LATEST_PREFIX", "md:expected_move:latest:")
 REGIME_LATEST_KEY = os.getenv("REGIME_LATEST_KEY", "md:regime:latest")
 LEARN_CACHE_SEC = float(os.getenv("STRIKE_LEARN_CACHE_SEC", "30"))
+OI_UNDERLYING_LATEST_PREFIX = os.getenv("OI_UNDERLYING_LATEST_PREFIX", "md:oi:underlying:latest:")
+TRADE_STRUCT_MODE = os.getenv("TRADE_STRUCT_MODE", "enforce").strip().lower()
+TRADE_STRUCT_EM_MAX_AGE_MS = int(float(os.getenv("TRADE_STRUCT_EM_MAX_AGE_SEC", "120")) * 1000)
 
 _IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
 
@@ -140,6 +164,55 @@ def _gather_quotes(r, sym, spot, df, cfg: StrikeConfig, now_ms: int):
     return quotes, expiry
 
 
+def apply_structuring(
+    result: StrikeSelectResult, em_doc: dict, oi_doc: dict, cfg: StructConfig, mode: str, now_ms: int,
+) -> tuple:
+    """(result, decision|None, confidence, move %). Tier re-pick + spec rejects on a scored OK result."""
+    if mode == "off" or result.status != "OK" or result.best is None:
+        return result, None, None, None
+    em_doc = em_doc or {}
+    ts = _safe_float(em_doc.get("ts_ms"))
+    if ts is None or now_ms - ts > TRADE_STRUCT_EM_MAX_AGE_MS:
+        em_doc = {}
+    move_pct = move_pct_from_em((em_doc or {}).get("expected_move_pct"))
+    tier = strike_tier(move_pct, cfg)
+    if tier in ("ITM", "ATM") and result.top3:
+        idx = pick_tier_candidate(list(result.top3), tier, cfg)
+        if idx is not None:
+            result = with_best(result, result.top3[idx])
+    conf = _safe_float(em_doc.get("confidence_adjusted"))
+    if conf is None:
+        conf = _safe_float(em_doc.get("confidence"))
+    b = result.best
+    level_key = "primary_support" if result.side == "CE" else "primary_resistance"
+    dec = structure_trade(StructInputs(
+        side=result.side, confidence=conf, move_pct=move_pct, delta=b.delta, iv=b.iv,
+        entry_premium=b.premium, spot=result.spot,
+        structure_level=_safe_float((oi_doc or {}).get(level_key)),
+        lot_size=b.lot_size,
+    ), cfg)
+    if mode == "enforce" and not dec.trade:
+        result = replace(result, status="SKIP", reason="trade_structuring:" + "+".join(dec.reject_reasons))
+    return result, dec, conf, move_pct
+
+
+def structuring_fields(dec: StructDecision, conf, move_pct) -> dict:
+    def s(v):
+        return "" if v is None else str(v)
+    return {
+        "ts_trade": "1" if dec.trade else "0",
+        "ts_reject_reasons": json.dumps(dec.reject_reasons),
+        "ts_strike_tier": dec.strike_tier,
+        "ts_stop_loss": s(dec.stop_loss),
+        "ts_sl_source": dec.sl_source,
+        "ts_sl_pct": s(dec.sl_pct),
+        "ts_trail_trigger": s(dec.trail_trigger_premium),
+        "ts_flags": json.dumps(dec.flags),
+        "ts_confidence": s(conf),
+        "ts_move_pct": s(move_pct),
+    }
+
+
 def main():
     symbols = set(load_symbols())
     r = redis.from_url(REDIS_URL, decode_responses=True)
@@ -159,6 +232,7 @@ def main():
 
     last_emit_ms: dict[str, int] = {}
     cfg = StrikeConfig.from_env()
+    struct_cfg = StructConfig.from_env()
     learn_cache = {"ts": 0.0, "stats": None}
 
     while True:
@@ -217,6 +291,7 @@ def main():
                     oi_target_strike,
                 )
 
+                em_doc = {}
                 try:
                     quotes, expiry_iso = _gather_quotes(r, sym, spot, df, cfg, now_ms)
                     regime_doc = _load_json(r, REGIME_LATEST_KEY) or {}
@@ -250,6 +325,15 @@ def main():
                         offset_base=OFFSET_BASE, offset_strong=OFFSET_STRONG,
                         oi_target_strike=oi_target_strike,
                     )
+
+                struct_dec = ts_conf = ts_move = None
+                try:
+                    oi_doc = _load_json(r, f"{OI_UNDERLYING_LATEST_PREFIX}{sym}") or {}
+                    result, struct_dec, ts_conf, ts_move = apply_structuring(result, em_doc, oi_doc, struct_cfg, TRADE_STRUCT_MODE, now_ms)
+                except Exception:
+                    log.exception("trade structuring failed symbol=%s", sym)
+                    if TRADE_STRUCT_MODE == "enforce" and result.status == "OK":
+                        result = replace(result, status="SKIP", reason="trade_structuring:error")
 
                 payload = {
                     "ts_ms": str(now_ms),
@@ -296,7 +380,10 @@ def main():
                             "delta": _s(b.delta), "gamma": _s(b.gamma), "theta": _s(b.theta),
                             "vega": _s(b.vega), "iv": _s(b.iv), "premium": _s(b.premium),
                             "lot_size": _s(b.lot_size), "freeze_qty": _s(b.freeze_qty),
+                            "spread_pct": _s(b.spread_pct), "oi": _s(b.oi), "volume": _s(b.volume),
                         })
+                if struct_dec is not None:
+                    payload.update(structuring_fields(struct_dec, ts_conf, ts_move))
 
                 log.info(
                     "LOGIC symbol=%s status=%s side=%s mode=%s atm=%s strike=%s "

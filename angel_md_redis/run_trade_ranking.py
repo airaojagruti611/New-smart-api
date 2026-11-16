@@ -55,7 +55,7 @@ from app.probability_engine import signal_is_stale, signal_origin_ms
 from app.trade_ranking import Candidate, Context, RankConfig, RankResult, TradeRankingEngine, get_profile
 from app.trade_ranking.config import WEIGHTS
 from app.trade_ranking.portfolio import CycleSummary
-from app.trade_ranking.sl_tsl import propose_tsl
+from app.trade_ranking.sl_tsl import propose_tsl, trend_vol
 from run_adaptive_tsl import CFG as TSL_CFG
 from run_adaptive_tsl import Inputs, build_snapshot
 from run_icare import CFG as ICARE_CFG
@@ -120,6 +120,7 @@ CFG = RankConfig(
     max_spread_pct=float(os.getenv("PROB_MAX_SPREAD_PCT", str(_D.max_spread_pct))),
     circuit_band_pct=float(os.getenv("RANK_CIRCUIT_BAND_PCT", str(_D.circuit_band_pct))),
     max_per_sector=int(os.getenv("RANK_MAX_PER_SECTOR", str(_D.max_per_sector))),
+    veto_weak_trend_high_vol=os.getenv("RANK_VETO_WEAK_HIGH_VOL", "1") == "1",
 )
 
 log = setup_logger("trade_ranking")
@@ -217,6 +218,7 @@ def build_candidate(prob: dict, inp: Inputs, sectors: Dict[str, str]) -> Candida
     vol_sig = _s(vol.get("signal"))
     snap = build_snapshot(inp, sym, tsym, str(prob.get("expiry") or ""))
     tsl_pct, tsl_rule = propose_tsl(snap, side, TSL_CFG)
+    trend_label, vol_band = trend_vol(snap, side, TSL_CFG)
     try:
         hist_samples = int(_f(prob.get("history_samples")) or 0)
     except Exception:
@@ -267,6 +269,8 @@ def build_candidate(prob: dict, inp: Inputs, sectors: Dict[str, str]) -> Candida
         tsl_rule=tsl_rule,
         stale=frozenset(stale),
         sector=sectors.get(sym, ""),
+        trend_strength=trend_label,
+        volatility_band=vol_band,
     )
 
 
