@@ -113,3 +113,4 @@ Done in `app/exit_decision.py` (pure, `tests/test_exit_decision.py`) + worker `r
 ## Integration (2026-11-17)
 
 - [x] Slippage: exit (SELL) estimates at `md:exec:exit_request` (reference = bid; stale quote = no estimate), joined to executor exit reports (`md:exec` EXIT_REPORT / `md:exec:exit_fill`) -> `md:slippage:fill_error` kind=EXIT + SELL calibration buckets; urgent exits in separate `|URGENT` buckets — `app/slippage_exit.py`, `run_slippage_estimator.py`
+- [x] `run_derivs_poller.py` publishes `md:oi:futures:latest:{SYM}` (near+next-month futures build-up via REST getMarketData FULL, 5-min window) and `md:vix:latest` (India VIX, token 99926017); verify live that `opnInterest` is populated for NFO futures and tune `DERIVS_OI_CHG_PCT_MIN` / `DERIVS_PRICE_CHG_PCT_MIN`

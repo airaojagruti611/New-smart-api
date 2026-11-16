@@ -98,6 +98,7 @@ function Start-Worker {
 Start-Worker "producer" "run_producer.py"
 Start-Sleep -Seconds 8
 Start-Worker "greeks" "run_greeks_only.py"
+Start-Worker "derivs" "run_derivs_poller.py"
 Start-Worker "joiner" "run_joiner.py"
 Start-Worker "greeks_phase" "run_greeks_analyzer.py"
 

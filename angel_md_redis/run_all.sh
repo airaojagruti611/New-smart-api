@@ -70,6 +70,9 @@ sleep 8
 # 2) Greeks: REST -> Redis (needs md:active_expiry from producer)
 start "greeks" python3 run_greeks_only.py
 
+# 2b) Derivs poller: futures OI build-up + India VIX over REST getMarketData (not WS)
+start "derivs" python3 run_derivs_poller.py
+
 # 3) Joiner: opt ticks + latest greeks -> features stream
 start "joiner" python3 run_joiner.py
 

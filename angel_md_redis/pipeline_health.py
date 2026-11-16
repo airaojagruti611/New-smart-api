@@ -76,6 +76,15 @@ LAYERS = [
                 "description": "Option greeks (delta/gamma/theta/vega/IV) via REST API",
             },
             {
+                "name": "Derivs Poller (Futures OI + India VIX, REST)",
+                "worker": "run_derivs_poller.py",
+                "streams": ["md:derivs:cycle"],
+                "latest_prefix": "md:oi:futures:latest:*",
+                "latest_key": "md:vix:latest",
+                "description": "Futures build-up (price x OI, near+next month) and India VIX via getMarketData FULL",
+                "sample_fields": ["symbol", "buildup_type", "oi_change_pct", "price_change_pct", "value"],
+            },
+            {
                 "name": "Joiner (Ticks + Greeks → Features)",
                 "worker": "run_joiner.py",
                 "streams": ["md:features:opt"],
@@ -569,6 +578,7 @@ DEFAULT_MAX_AGE_SEC = 300.0
 MAX_AGE_SEC_BY_WORKER = {
     "run_producer.py": 30,
     "run_greeks_only.py": 300,
+    "run_derivs_poller.py": 180,
     "run_joiner.py": 60,
     "run_candles_publisher.py": 150,          # newest of 1m / 1d
     "run_candles_resampler.py": 660,          # newest of 5m / 10m / 30m
