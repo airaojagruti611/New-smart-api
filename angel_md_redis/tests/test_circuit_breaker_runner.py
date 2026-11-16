@@ -12,7 +12,8 @@ from app.trade_journal import PaperPosition
 
 NOW = 1_800_000_000_000
 CFG = C.CircuitConfig(daily_loss_cap=10000, max_loss_per_trade=4000, max_total_exposure=10 ** 9,
-                      heartbeat_max_age_sec=60, pnl_jump=10 ** 9)
+                      heartbeat_max_age_sec=60, pnl_jump=10 ** 9,
+                      max_open_risk=10 ** 9, max_capital_deployed=10 ** 9)   # prototype limits tested in _v2
 
 
 class FakeRedis:
@@ -62,8 +63,13 @@ def events(r):
 
 class RunnerTests(unittest.TestCase):
     def setUp(self):
+        self._saved = (rcb.FEED_STREAMS, rcb.EXIT_ENGINE_PREFIX)
         rcb.MARKET_HOURS_ONLY = True      # NOW is a Sunday/off-hours independent check below
         rcb.HEARTBEAT_KEYS = []
+        rcb.FEED_STREAMS, rcb.EXIT_ENGINE_PREFIX = [], ""     # fault monitor covered in test_circuit_breaker_v2
+
+    def tearDown(self):
+        rcb.FEED_STREAMS, rcb.EXIT_ENGINE_PREFIX = self._saved
 
     def test_quiet_stays_armed_and_writes_latest(self):
         r = FakeRedis()
@@ -77,16 +83,18 @@ class RunnerTests(unittest.TestCase):
         r = FakeRedis()
         put_pos(r, last=55)                                   # -4500 on one trade -> CRITICAL
         st = mk(r).tick(NOW)
-        self.assertEqual(st.state, C.TRIPPED)
+        self.assertEqual(st.state, C.TRADING_HALTED)          # tripped -> reconciled (ledger clean) -> halted
         self.assertEqual(r.get(rcb.KILL_SWITCH_KEY), "1")
         self.assertIn("TRADE_LOSS_CAP", r.get(rcb.KILL_REASON_KEY))
-        self.assertEqual(events(r), ["TRIPPED"])
-        self.assertEqual(json.loads(r.get(rcb.STATE_KEY))["state"], "TRIPPED")
+        self.assertEqual(events(r)[:3], ["TRIPPED", "TRADE_EXIT_SHADOW", "RECONCILING"])
+        doc = json.loads(r.get(rcb.STATE_KEY))
+        self.assertEqual((doc["state"], doc["legacy_state"]), ("TRADING_HALTED", "TRIPPED"))
 
     def test_daily_loss_from_journal(self):
         r = FakeRedis()
         r.set(f"md:journal:daily:{rcb.ist_date(NOW)}", json.dumps({"realized_pnl": -12000}))
-        self.assertEqual(mk(r).tick(NOW).state, C.TRIPPED)
+        st = mk(r).tick(NOW)                                   # daily cap = critical fault -> emergency -> LOCKED
+        self.assertEqual((st.state, C.legacy_state(st.state)), (C.LOCKED, C.TRIPPED))
 
     def test_restart_keeps_tripped_and_reasserts_kill_switch(self):
         r = FakeRedis()
@@ -95,10 +103,10 @@ class RunnerTests(unittest.TestCase):
         r.delete(rcb.KILL_SWITCH_KEY)                          # someone cleared it / redis restored partially
         put_pos(r, last=100)                                   # the loss is gone
         rn = mk(r)                                             # "restart"
-        self.assertEqual(rn.recover(NOW + 1).state, C.TRIPPED)
+        self.assertEqual(rn.recover(NOW + 1).state, C.TRADING_HALTED)
         self.assertEqual(r.get(rcb.KILL_SWITCH_KEY), "1")
-        self.assertEqual(rn.tick(NOW + 2).state, C.TRIPPED)    # no auto recovery
-        self.assertIn("RESTART_STILL_TRIPPED", events(r))
+        self.assertEqual(rn.tick(NOW + 2).state, C.TRADING_HALTED)    # no auto recovery
+        self.assertIn("RESTART_STILL_HALTED", events(r))
 
     def test_manual_reset_clears_state_and_own_kill_switch(self):
         r = FakeRedis()
@@ -106,10 +114,12 @@ class RunnerTests(unittest.TestCase):
         rn = mk(r)
         rn.tick(NOW)
         put_pos(r, last=100)
-        self.assertEqual(rn.manual_reset(NOW + 5).state, C.ARMED)
+        self.assertEqual(rn.manual_reset(NOW + 5, "ops", "loss reviewed").state, C.ARMED)
         self.assertIsNone(r.get(rcb.KILL_SWITCH_KEY))
         self.assertEqual(rn.tick(NOW + 10).state, C.ARMED)
-        self.assertEqual(events(r), ["TRIPPED", "RESET"])
+        self.assertEqual(events(r)[-2:], ["RECOVERY_REQUESTED", "RESET"])
+        reset = [f for _, f in r.streams[rcb.EVENTS_STREAM] if f["event"] == "RESET"][0]
+        self.assertEqual((reset["who"], reset["why"]), ("ops", "loss reviewed"))
 
     def test_reset_keeps_manually_set_kill_switch(self):
         r = FakeRedis()
@@ -117,14 +127,14 @@ class RunnerTests(unittest.TestCase):
         put_pos(r, last=55)
         rn = mk(r)
         rn.tick(NOW)
-        rn.manual_reset(NOW + 5)
+        rn.manual_reset(NOW + 5, "ops", "x")
         self.assertEqual(r.get(rcb.KILL_SWITCH_KEY), "1")
 
     def test_emergency_shadow_publishes_alert_only(self):
         r = FakeRedis()
         put_pos(r, "A", last=40)                               # -6000 = 1.5x -> EMERGENCY
         mk(r, emergency=False).tick(NOW)
-        self.assertEqual(events(r), ["TRIPPED", "EMERGENCY_EXIT_SHADOW"])
+        self.assertEqual(events(r), ["TRIPPED", "EMERGENCY_EXIT_SHADOW", "RECONCILING", "LOCKED"])
         self.assertNotIn(rcb.EXIT_REQ_STREAM, r.streams)
 
     def test_emergency_enabled_publishes_exit_requests_once(self):
@@ -142,7 +152,7 @@ class RunnerTests(unittest.TestCase):
         r = FakeRedis()
         for _ in range(40):
             r.xadd("md:exec", {"event": "ORDER_PLACED"})
-        self.assertEqual(mk(r).tick(NOW + 1000).state, C.TRIPPED)
+        self.assertEqual(C.legacy_state(mk(r).tick(NOW + 1000).state), C.TRIPPED)
 
     def test_watchdog_unacted_approval_warns(self):
         r = FakeRedis()
@@ -155,7 +165,7 @@ class RunnerTests(unittest.TestCase):
         r = FakeRedis()
         r.set("md:exec:state:T9", json.dumps({"trade_id": "T9", "status": "FILLED", "finished_ms": NOW - 600_000,
                                               "fills": [[100, 50, NOW, "o"]]}))
-        self.assertEqual(mk(r).tick(NOW).state, C.TRIPPED)
+        self.assertEqual(C.legacy_state(mk(r).tick(NOW).state), C.TRIPPED)
         r.set("md:journal:closed:T9", "{}")
         r2 = FakeRedis()
         r2.kv.update(r.kv)
@@ -173,7 +183,8 @@ class RunnerTests(unittest.TestCase):
     def test_corrupt_state_is_armed(self):
         r = FakeRedis()
         r.set(rcb.STATE_KEY, "{nope")
-        self.assertEqual(mk(r).load_state().state, C.ARMED)
+        self.assertEqual(mk(r).load_state().state, C.LOCKED)       # unreadable persisted state: do not trade
+        self.assertEqual(mk(FakeRedis()).load_state().state, C.ARMED)  # first start: nothing persisted
 
 
 if __name__ == "__main__":

@@ -368,12 +368,12 @@ LAYERS = [
             {
                 "name": "Module 16: Circuit Breaker / Kill Switch",
                 "worker": "run_circuit_breaker.py",
-                "streams": ["md:circuit:events"],
+                "streams": ["md:circuit:events", "md:alerts"],
                 "latest_prefix": None,
                 "latest_key": "md:circuit:latest",
-                "description": "Loss caps, entry/exit mismatch, command watchdog, abnormal behaviour -> trips "
-                               "md:control:kill_switch (sticky; reset with --reset). Emergency exits only if "
-                               "CB_EMERGENCY_EXIT=1",
+                "description": "7-state breaker: net loss caps, hard limits, entry/exit + broker reconciliation, "
+                               "command watchdog, fault monitor -> md:control:kill_switch (latched; authorised "
+                               "--reset --who --why runs recovery checks). Emergency exits only if CB_EMERGENCY_EXIT=1",
                 "sample_fields": ["state", "severity", "reason", "pnl", "open_positions"],
             },
         ],
