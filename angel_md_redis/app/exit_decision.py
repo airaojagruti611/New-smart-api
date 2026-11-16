@@ -212,6 +212,9 @@ class ExitInputs:
     ema26: Optional[float] = None
     ema_bar_ts_ms: Optional[int] = None
     composite_score: Optional[float] = None      # -1..+1, bullish +
+    volume_weak_ce: Optional[bool] = None        # md:exit:volume_weakening exit_ce / exit_pe
+    volume_weak_pe: Optional[bool] = None
+    greeks_regime: Optional[str] = None          # md:greeks:regime ACCUMULATION / MARKUP / DISTRIBUTION / MARKDOWN
     und_swing_highs: Tuple[float, ...] = ()      # confirmed swings since entry, oldest first
     und_swing_lows: Tuple[float, ...] = ()
     # Greeks of the HELD contract (None when stale -> Greeks rule disabled)
@@ -588,6 +591,11 @@ def exhaustion(pos, st: ExitState, inp: ExitInputs, policy: ExitPolicy,
         sig["composite_weak"] = None
     imb = _up(inp.und_imbalance)
     sig["imbalance_weak"] = (imb == ("BULLISH" if pe else "BEARISH")) if imb else None
+    vw = inp.volume_weak_pe if pe else inp.volume_weak_ce
+    sig["volume_weakening"] = vw
+    gr = _up(inp.greeks_regime)
+    # long CE fades in DISTRIBUTION / MARKDOWN; long PE fades in ACCUMULATION / MARKUP
+    sig["greeks_regime_adverse"] = (gr in (("ACCUMULATION", "MARKUP") if pe else ("DISTRIBUTION", "MARKDOWN"))) if gr else None
     if inp.greeks_fresh and inp.delta is not None and st.peak_delta:
         sig["delta_declining"] = abs(inp.delta) <= st.peak_delta * (1.0 - policy.delta_decline_pct / 100.0)
     else:

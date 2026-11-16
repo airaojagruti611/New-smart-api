@@ -97,6 +97,9 @@ ST_PREFIX = os.getenv("SUPERTREND_BIAS_LATEST_PREFIX", "md:supertrend:bias:lates
 EMA_PREFIX = os.getenv("EMA_CROSS_LATEST_PREFIX", "md:ema:cross:latest:")
 COMPOSITE_PREFIX = os.getenv("COMPOSITE_LATEST_PREFIX", "md:composite:latest:")
 GREEKS_PREFIX = os.getenv("GREEKS_PHASE_LATEST_PREFIX", "md:greeks:phase:latest:")
+VOL_WEAK_PREFIX = os.getenv("VOLUME_WEAKENING_LATEST_PREFIX", "md:exit:volume_weakening:latest:")
+GREEKS_REGIME_PREFIX = os.getenv("GREEKS_REGIME_LATEST_PREFIX", "md:greeks:regime:latest:")
+VOL_WEAK_MAX_AGE_MS = int(os.getenv("EXIT_VOL_WEAK_MAX_AGE_MS", "180000"))   # keyed by 1m bar time
 CANDLES_1M = os.getenv("STREAM_CANDLES_1M", "md:candles:1m")
 
 log = setup_logger("exit_engine")
@@ -127,6 +130,11 @@ def _load_json(r: redis.Redis, key: str) -> dict:
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
+
+
+def _flag(v) -> Optional[bool]:
+    """"1" / "0" -> bool; "" or missing -> None (unknown)."""
+    return None if v in (None, "") else str(v) == "1"
 
 
 def fresh(doc: dict, now_ms: int, max_age_ms: int = INPUT_MAX_AGE_MS, field: str = "ts_ms") -> dict:
@@ -213,6 +221,8 @@ def build_inputs(r: redis.Redis, pos: PaperPosition, now_ms: int) -> ExitInputs:
     ema = fresh(_load_json(r, f"{EMA_PREFIX}{sym}"), now_ms)
     comp = fresh(_load_json(r, f"{COMPOSITE_PREFIX}{sym}"), now_ms)
     gk = fresh(_load_json(r, f"{GREEKS_PREFIX}{tsym}"), now_ms, GREEKS_MAX_AGE_MS)
+    vw = fresh(_load_json(r, f"{VOL_WEAK_PREFIX}{sym}"), now_ms, VOL_WEAK_MAX_AGE_MS)
+    gr = fresh(_load_json(r, f"{GREEKS_REGIME_PREFIX}{sym}"), now_ms)
     highs, lows = swings_since(r, sym, pos.entry_ts_ms, now_ms)
     em_pct = _f(em.get("expected_move_pct"))
     vsig = _s(vol.get("signal"))
@@ -246,6 +256,9 @@ def build_inputs(r: redis.Redis, pos: PaperPosition, now_ms: int) -> ExitInputs:
         ema26=_f(ema.get("ema26")),
         ema_bar_ts_ms=int(_f(ema.get("bar_ts_ms")) or 0) or None,
         composite_score=_f(comp.get("score")),
+        volume_weak_ce=_flag(vw.get("exit_ce")),
+        volume_weak_pe=_flag(vw.get("exit_pe")),
+        greeks_regime=_s(gr.get("regime")),
         und_swing_highs=highs,
         und_swing_lows=lows,
         greeks_fresh=bool(gk),

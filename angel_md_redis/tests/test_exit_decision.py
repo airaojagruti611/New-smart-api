@@ -271,6 +271,16 @@ class ExhaustionTest(unittest.TestCase):
         s = exhaustion(p, st_for(p), i, P, [], None)
         self.assertEqual(set(s.evidence), {"supertrend_reversal", "structure_failing", "imbalance_weak"})
 
+    def test_volume_weakening_and_greeks_regime_are_side_aware(self):
+        i = inp(bid=100.0, volume_weak_ce=True, volume_weak_pe=False, greeks_regime="DISTRIBUTION")
+        ce, pe = pos(), pos(side="PE")
+        self.assertEqual(set(exhaustion(ce, st_for(ce), i, P, [], None).evidence),
+                         {"volume_weakening", "greeks_regime_adverse"})
+        self.assertEqual(exhaustion(pe, st_for(pe), i, P, [], None).evidence, ())
+        s = exhaustion(ce, st_for(ce), inp(bid=100.0, greeks_regime="NEUTRAL"), P, [], None)
+        self.assertNotIn("greeks_regime_adverse", s.evidence)
+        self.assertIn("volume_weakening", s.detail["missing"])
+
 
 class GreeksTest(unittest.TestCase):
     def test_theta_burden_formula(self):
