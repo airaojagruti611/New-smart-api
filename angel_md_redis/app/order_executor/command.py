@@ -118,6 +118,7 @@ class Context:
     available_margin: Optional[float] = None
     open_trades: int = 0            # open positions + OTHER trades currently executing
     underlying_busy: bool = False   # open or executing trade on the same underlying
+    funds_stale: bool = False       # live: broker funds unverified -> no PLACE (funds_guard, spec §18.9)
 
 
 def validate(cmd: ExecCommand, q: Optional[Quote], ctx: Context, now_ms: int, cfg: ExecConfig) -> List[str]:

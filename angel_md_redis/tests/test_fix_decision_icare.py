@@ -21,8 +21,9 @@ from app.order_executor.charges import load_rates
 from app.trade_ranking import Candidate, Context, RankConfig, TradeRankingEngine
 from app.trade_ranking.economics import evaluate as economics
 from app.trade_ranking.portfolio import hard_gates
+from tests.test_icare import BARE_RISK
 
-CFG = ICAREConfig(margin_buffer_pct=0.0, max_lots_per_trade=5)
+CFG = ICAREConfig(margin_buffer_pct=0.0, max_lots_per_trade=5, risk_lot=BARE_RISK)   # design examples: bare (E-SL)xQ
 
 
 def _inp(**over) -> ICAREInputs:

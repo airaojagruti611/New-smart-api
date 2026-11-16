@@ -12,12 +12,23 @@ walking the visible order-book depth (up to 5 levels) for the order quantity.
 
 Advisory only: nothing here places or blocks an order.
 
+Spec "Module 18: Slippage Estimator" additions (evaluate_execution):
+  * stale / missing / invalid (crossed or locked) quotes -> WAIT_FOR_FRESH_QUOTE, never an estimate
+  * dynamic limit S_max = min(S_policy, S_trade_economics, S_liquidity) per unit
+  * expected slippage = depth walk + calibration bias (app/slippage_calibration.py)
+  * slice recommendation: whole lots the visible depth inside best +/- S_max can fill
+  * NetExpectedPnL = Gross - EntryCost - ExitCost - Charges; <= min -> REJECT (COSTS_EXCEED_EDGE)
+  * decision NORMAL / CONTROLLED_LIMIT / REDUCE_QUANTITY / REDUCE_OR_WAIT / REJECT /
+    EMERGENCY_EXIT_POLICY (urgent exits are never held back for a better price)
+
 No I/O here — Redis wiring lives in run_slippage_estimator.py.
 """
 
 from __future__ import annotations
 
 import math
+import os
+from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from app.order_executor.market import Quote
@@ -135,6 +146,204 @@ def round_trip_cost(entry: Dict[str, object], exit_: Dict[str, object]) -> Optio
     if a is None or b is None:
         return None
     return round(float(a) + float(b), 2)
+
+
+# ── Spec Module 18 (Slippage Estimator) §5–§6: quote checks, dynamic limit, slicing ──
+
+STALE_QUOTE = "STALE_QUOTE"
+INVALID_BID_ASK = "INVALID_BID_ASK"
+NO_QUOTE = "NO_QUOTE"
+
+
+@dataclass(frozen=True)
+class SlippagePolicy:
+    """
+    S_max = min(S_policy, S_trade_economics, S_liquidity), per unit (Rs):
+      S_policy     policy_pct of the reference (and policy_abs Rs when > 0)
+      S_economics  econ_share x expected edge per unit, edge = (gross EV - charges) / lot size
+                   (slippage may eat at most this share of the trade's advantage; no edge -> 0)
+      S_liquidity  liq_spread_mult x current spread, at least one tick (what the book justifies)
+    """
+    policy_pct: float = 0.5
+    policy_abs: float = 0.0
+    econ_share: float = 0.25
+    liq_spread_mult: float = 1.0
+    tick: float = 0.05
+    max_quote_age_ms: int = 3000          # same as the executor's EXEC_MAX_QUOTE_AGE_SEC
+    moderate_spread_pct: float = 0.5      # above: controlled limit pricing / smaller slices
+    wide_spread_pct: float = 2.0          # above: reduce quantity or wait
+    depth_take: float = 1.0               # share of the visible depth inside the limit one slice may take
+    max_lots_per_order: int = 10          # fallback when the freeze quantity is unknown
+    min_net_pnl: float = 0.0              # NetExpectedPnL must stay above this
+
+    @staticmethod
+    def from_env() -> "SlippagePolicy":
+        d = SlippagePolicy()
+
+        def f(name: str, default: float) -> float:
+            try:
+                return float(os.getenv(name, str(default)))
+            except ValueError:
+                return default
+
+        return SlippagePolicy(
+            policy_pct=f("SLIPPAGE_MAX_PCT", f("EXEC_MAX_SLIPPAGE_PCT", d.policy_pct)),
+            policy_abs=f("SLIPPAGE_MAX_ABS", d.policy_abs),
+            econ_share=f("SLIPPAGE_ECON_SHARE", d.econ_share),
+            liq_spread_mult=f("SLIPPAGE_LIQ_SPREAD_MULT", d.liq_spread_mult),
+            max_quote_age_ms=int(f("SLIPPAGE_MAX_QUOTE_AGE_SEC", f("EXEC_MAX_QUOTE_AGE_SEC", 3.0)) * 1000),
+            moderate_spread_pct=f("SLIPPAGE_MODERATE_SPREAD_PCT", d.moderate_spread_pct),
+            wide_spread_pct=f("SLIPPAGE_WIDE_SPREAD_PCT", d.wide_spread_pct),
+            depth_take=f("EXEC_DEPTH_TAKE", d.depth_take),
+            max_lots_per_order=int(f("EXEC_MAX_LOTS_PER_ORDER", d.max_lots_per_order)),
+            min_net_pnl=f("SLIPPAGE_MIN_NET_PNL", d.min_net_pnl),
+        )
+
+
+def check_quote(q: Optional[Quote], now_ms: int, max_age_ms: int) -> Optional[str]:
+    """None when usable; else NO_QUOTE / STALE_QUOTE / INVALID_BID_ASK (no new entry until refreshed)."""
+    if q is None:
+        return NO_QUOTE
+    if (not q.ts_ms and not q.recv_ts_ms) or (max_age_ms > 0 and q.age_ms(now_ms) > max_age_ms):
+        return STALE_QUOTE
+    if not q.bid or not q.ask or q.bid <= 0 or q.ask <= 0 or q.ask < q.bid:
+        return INVALID_BID_ASK
+    if q.ask == q.bid:
+        return INVALID_BID_ASK          # locked book: no spread to price against
+    return None
+
+
+def dynamic_slippage_limit(
+    reference: float, spread: Optional[float], policy: SlippagePolicy = SlippagePolicy(),
+    edge_per_unit: Optional[float] = None,
+) -> Dict[str, object]:
+    """{s_policy, s_economics, s_liquidity, s_max, binding} per unit; unknown parts are skipped."""
+    parts: Dict[str, Optional[float]] = {}
+    pol = max(reference, 0.0) * max(policy.policy_pct, 0.0) / 100.0
+    if policy.policy_abs and policy.policy_abs > 0:
+        pol = min(pol, policy.policy_abs)
+    parts["s_policy"] = round(pol, 4)
+    parts["s_economics"] = None if edge_per_unit is None else round(max(edge_per_unit, 0.0) * policy.econ_share, 4)
+    parts["s_liquidity"] = (None if spread is None or spread <= 0
+                            else round(max(spread * policy.liq_spread_mult, policy.tick), 4))
+    known = {k: v for k, v in parts.items() if v is not None}
+    binding = min(known, key=lambda k: known[k])
+    return dict(parts, s_max=known[binding], binding=binding)
+
+
+def units_within(levels: Sequence[Level], limit_price: float, side: str) -> float:
+    """Visible units a limit order at `limit_price` can take (BUY: asks <= limit, SELL: bids >= limit)."""
+    if side.upper() == "BUY":
+        return sum(sz for px, sz in levels if px <= limit_price + 1e-9)
+    return sum(sz for px, sz in levels if px >= limit_price - 1e-9)
+
+
+def slice_recommendation(
+    total_lots: int, lot_size: float, units_in_limit: float, policy: SlippagePolicy = SlippagePolicy(),
+    freeze_qty: Optional[float] = None,
+) -> Dict[str, int]:
+    """
+    {slice_lots, slices}: the largest whole-lot slice the visible depth inside the slippage limit can
+    fill (and below the freeze quantity), and how many such slices cover `total_lots`.
+    """
+    if lot_size <= 0 or total_lots <= 0:
+        return {"slice_lots": 0, "slices": 0}
+    cap = policy.max_lots_per_order
+    if freeze_qty and freeze_qty > 0:
+        cap = max(int(math.floor((freeze_qty - 1) / lot_size)), 1)
+    depth = int(math.floor(max(units_in_limit, 0.0) * policy.depth_take / lot_size + 1e-9))
+    n = max(min(total_lots, cap, depth), 0)
+    return {"slice_lots": n, "slices": int(math.ceil(total_lots / n)) if n > 0 else 0}
+
+
+def net_expected_pnl(gross: Optional[float], entry_cost: Optional[float], exit_cost: Optional[float],
+                     charges: Optional[float]) -> Optional[float]:
+    """NetExpectedPnL = Gross - EntryCost - ExitCost - Charges (None when gross is unknown)."""
+    if gross is None:
+        return None
+    return round(gross - (entry_cost or 0.0) - (exit_cost or 0.0) - (charges or 0.0), 2)
+
+
+def evaluate_execution(
+    q: Optional[Quote], lots: float, lot_size: float, now_ms: int, side: str = "BUY",
+    policy: SlippagePolicy = SlippagePolicy(), gross_ev_per_lot: Optional[float] = None,
+    charges_total: Optional[float] = None, calibration_bias_pct: float = 0.0,
+    freeze_qty: Optional[float] = None, urgent_exit: bool = False,
+) -> Dict[str, object]:
+    """
+    Spec Module 18 §5 decision for one proposed order. `calibration_bias_pct` (from
+    app/slippage_calibration) is added to the depth-walk slippage estimate. Returns the estimate
+    plus {quote_check, limits, expected_slippage_per_unit, recommended_limit_price, slice_lots,
+    slices, recommended_lots, net_expected_pnl, decision, reasons}.
+
+    decision: NORMAL | CONTROLLED_LIMIT | REDUCE_QUANTITY | REDUCE_OR_WAIT | REJECT |
+              WAIT_FOR_FRESH_QUOTE | EMERGENCY_EXIT_POLICY
+    """
+    side = (side or "BUY").upper()
+    lots_i = max(int(_num(lots)), 0)
+    reasons: List[str] = []
+    bad = check_quote(q, now_ms, policy.max_quote_age_ms)
+    out: Dict[str, object] = {"side": side, "lots": lots_i, "lot_size": _num(lot_size), "quote_check": bad or "OK"}
+    if bad:
+        out.update(decision="WAIT_FOR_FRESH_QUOTE" if not urgent_exit else "EMERGENCY_EXIT_POLICY",
+                   reasons=[bad], recommended_lots=0)
+        return out
+
+    est = estimate_slippage(q, lots_i, lot_size, side)
+    exit_est = estimate_slippage(q, lots_i, lot_size, "SELL") if side == "BUY" else None
+    out["estimate"] = est
+    best = q.ask if side == "BUY" else q.bid
+    lot = _num(lot_size)
+    edge = None
+    if gross_ev_per_lot is not None and lot > 0:
+        per_lot_ch = (charges_total or 0.0) / lots_i if lots_i > 0 else 0.0
+        edge = (gross_ev_per_lot - per_lot_ch) / lot
+    limits = dynamic_slippage_limit(best, q.spread, policy, edge)
+    out["limits"] = limits
+    s_max = float(limits["s_max"])
+
+    raw = est.get("slippage_per_unit")
+    exp_slip = None if raw is None else round(float(raw) + best * calibration_bias_pct / 100.0, 4)
+    out["expected_slippage_per_unit"] = exp_slip
+    out["calibration_bias_pct"] = calibration_bias_pct
+    limit_px = best + s_max if side == "BUY" else max(best - s_max, 0.0)
+    out["recommended_limit_price"] = round(limit_px, 4)
+    levels, _ = _book(q, side)
+    sl = slice_recommendation(lots_i, lot, units_within(levels, limit_px, side), policy, freeze_qty)
+    out.update(sl)
+
+    entry_cost = est.get("cost_vs_mid")
+    exit_cost = exit_est.get("cost_vs_mid") if exit_est else None
+    gross = gross_ev_per_lot * lots_i if gross_ev_per_lot is not None else None
+    net = net_expected_pnl(gross, entry_cost, exit_cost, charges_total) if side == "BUY" else None
+    out.update(entry_cost=entry_cost, exit_cost=exit_cost, charges=charges_total, net_expected_pnl=net)
+
+    spread_pct = q.spread_pct or 0.0
+    rec_lots = lots_i
+    if urgent_exit and side == "SELL":
+        decision = "EMERGENCY_EXIT_POLICY"          # never wait for a perfect price on an urgent exit
+    elif est.get("status") not in ("OK", "PARTIAL") or exp_slip is None:
+        decision, rec_lots = "REJECT", 0
+        reasons.append("INSUFFICIENT_EXECUTION_DATA")
+    elif exp_slip > s_max + 1e-9:
+        if sl["slice_lots"] >= 1:
+            decision, rec_lots = "REDUCE_QUANTITY", sl["slice_lots"]
+        else:
+            decision, rec_lots = "REJECT", 0
+        reasons.append("SLIPPAGE_ABOVE_LIMIT")
+    elif net is not None and net <= policy.min_net_pnl:
+        decision, rec_lots = "REJECT", 0
+        reasons.append("COSTS_EXCEED_EDGE")
+    elif spread_pct > policy.wide_spread_pct or est.get("status") == "PARTIAL":
+        decision = "REDUCE_OR_WAIT"
+        rec_lots = min(lots_i, sl["slice_lots"]) if sl["slice_lots"] else 0
+        reasons.append("WIDE_SPREAD" if spread_pct > policy.wide_spread_pct else "INSUFFICIENT_DEPTH")
+    elif spread_pct > policy.moderate_spread_pct or sl["slices"] > 1 or "TOP_OF_BOOK_ONLY" in est.get("flags", []):
+        decision = "CONTROLLED_LIMIT"
+    else:
+        decision = "NORMAL"
+    out.update(decision=decision, reasons=reasons, recommended_lots=rec_lots)
+    return out
 
 
 def _num(v) -> float:

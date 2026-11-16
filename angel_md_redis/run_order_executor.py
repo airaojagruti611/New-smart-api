@@ -65,6 +65,7 @@ from app.order_executor.broker import AngelBroker, LiveGate, PaperBroker, RateBu
 from app.order_executor.charges import load_rates
 from app.order_executor.command import Context, build_command
 from app.order_executor.config import ExecConfig
+from app.order_executor.funds_guard import funds_snapshot_stale, unreflected_fill_value
 from app.order_executor.engine import (
     action_failed, build_report, exec_fields, new_state, recover_after_restart, set_broker_id, step,
 )
@@ -98,6 +99,8 @@ ACCOUNT_KEY = os.getenv("ACCOUNT_LATEST_KEY", "md:account:latest")
 POSITION_OPEN_PREFIX = os.getenv("POSITION_OPEN_PREFIX", "md:position:open:")
 KILL_SWITCH_KEY = os.getenv("KILL_SWITCH_KEY", "md:control:kill_switch")
 ACCOUNT_MAX_AGE_MS = int(os.getenv("ICARE_ACCOUNT_MAX_AGE_MS", "120000"))
+# live pre-send funds re-check: older broker snapshot = FUNDS_STALE (no order), spec §18.9
+FUNDS_MAX_AGE_MS = env_ms("EXEC_FUNDS_MAX_AGE_SEC", ACCOUNT_MAX_AGE_MS / 1000.0)
 TOTAL_CAPITAL = float(os.getenv("TOTAL_CAPITAL", "100000"))
 
 POLL_MS = int(os.getenv("EXEC_POLL_MS", "500"))
@@ -224,6 +227,9 @@ class ExecutorRunner:
                 and int(_f(p.get("entry_ts_ms")) or 0) >= cmd["signal_ts_ms"] - 1000)]
         others = {tid: sym for tid, sym in (self.r.hgetall(ACTIVE_KEY) or {}).items() if tid != st.trade_id}
         account = _load_json(self.r, ACCOUNT_KEY)
+        live = self.mode == "live"
+        # spec §18.9: live orders need a verified broker funds figure (no paper fallback)
+        funds_stale = live and funds_snapshot_stale(account, now_ms, FUNDS_MAX_AGE_MS, live=True)
         if not account or now_ms - int(_f(account.get("ts_ms")) or 0) > ACCOUNT_MAX_AGE_MS:
             account = paper_snapshot(TOTAL_CAPITAL, positions, 0.0, now_ms).to_dict()
         margin = _f(account.get("available_margin"))
@@ -232,6 +238,10 @@ class ExecutorRunner:
                 o = self.states.get(tid)
                 if o and o.cap and o.status not in S.TERMINAL:
                     margin -= max(o.target_lots * o.command["lot_size"] - o.filled_units, 0) * o.cap
+            # fills of trades still executing (this one included) the snapshot does not show yet
+            inflight = [f for t, o in self.states.items() if o.status not in S.TERMINAL or t == st.trade_id
+                        for f in o.fills]
+            margin -= unreflected_fill_value(inflight, int(_f(account.get("ts_ms")) or 0), live)
         return Context(
             hhmm=now.strftime("%H:%M"),
             kill_switch=str(self.r.get(KILL_SWITCH_KEY) or "").strip() == "1",
@@ -240,6 +250,7 @@ class ExecutorRunner:
             open_trades=len(positions) + len(others),
             underlying_busy=any(str(p.get("symbol") or "").upper() == cmd["symbol"] for p in positions)
             or cmd["symbol"] in others.values(),
+            funds_stale=funds_stale,
         )
 
     # ── loop ──

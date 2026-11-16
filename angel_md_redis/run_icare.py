@@ -23,7 +23,18 @@ md:tsl:reentry (Module 18 re-entry signals, same message shape), and reads:
   md:tsl:block:{SYM}:{SIDE}          Module 18 block after two failed re-entries
   md:fo:ban                          NSE F&O ban-period stocks (run_fo_universe.py) -> fo_ban_period
   md:exec:active                     trades the Order Executor is still entering
-                                     (EXEC_MODE=paper|live): count as open exposure
+                                     (EXEC_MODE=paper|live): count as open exposure and
+                                     RESERVE their approved margin + stop risk
+                                     (md:exec:icare:{trade_id} copy of the approval) — spec §18.8
+  md:risk:vol_regime                 optional {"regime", "vix", "ts_ms"} market volatility regime
+  md:vix:latest                      optional {"vix"|"ltp", "ts_ms"} India VIX (both ignored when
+                                     older than RISK_MARKET_VOL_MAX_AGE_SEC, default 900)
+  md:candles:1d                      daily closes -> return correlation between underlyings
+                                     (refreshed every RISK_CORR_REFRESH_SEC; sector proxy fallback)
+
+Spec §18 sizing (app/risk_management.py): volatility-regime multiplier (LOW 0.8 / NORMAL 1.0 /
+HIGH 0.7 / EXTREME 0 = block), time-to-expiry / theta multiplier, R_lot with charges + slippage
+buffer, correlated-exposure cap, low-capital shortfall report. RISK_* env vars tune them.
 
 Freshness: a consumed message older than ICARE_MAX_SIGNAL_AGE_SEC (default 60;
 0 disables) by its stream id or its `signal_ts_ms` (whichever is EARLIER) is
@@ -50,9 +61,12 @@ from typing import Dict, List, Optional
 import redis
 
 from app.broker_account import paper_snapshot
+from app.candle_io import read_last_candles_multi
 from app.config import load_symbols
+from app.correlation_risk import CorrelationConfig, CorrelationModel, OpenExposure, correlated_exposure, log_returns
 from app.freshness import env_ms
 from app.icare import ICAREConfig, ICAREInputs, ICAREResult, PortfolioState, evaluate
+from app.risk_management import days_to_expiry, reservation_from_approval, risk_lot_from_env, vol_sizing_from_env
 from app.logging_setup import setup_logger
 from app.option_pricing import IST
 from app.probability_engine import signal_is_stale, signal_origin_ms
@@ -107,7 +121,19 @@ CFG = ICAREConfig(
     vol_risk_baseline_pct=float(os.getenv("ICARE_VOL_RISK_BASELINE_PCT", "0")),   # 0 = off
     vol_risk_min_factor=float(os.getenv("ICARE_VOL_RISK_MIN_FACTOR", "0.5")),
     vol_risk_max_factor=float(os.getenv("ICARE_VOL_RISK_MAX_FACTOR", "1.0")),    # >1 raises risk: opt-in
+    vol_sizing=vol_sizing_from_env(),          # spec §18.7 regime / expiry multipliers (RISK_VOL_REGIME_SIZING=0 off)
+    risk_lot=risk_lot_from_env(),              # spec §18.6 charges + slippage buffer in R_lot
+    correlation=CorrelationConfig.from_env(),  # spec §18.8 correlated-exposure cap
 )
+
+# Spec §18 market-wide volatility inputs (optional; missing / stale -> per-trade expected move only)
+EXEC_ICARE_COPY_PREFIX = os.getenv("EXEC_ICARE_COPY_PREFIX", "md:exec:icare:")
+VOL_REGIME_KEY = os.getenv("RISK_VOL_REGIME_KEY", "md:risk:vol_regime")     # {"regime": .., "ts_ms": ..}
+VIX_KEY = os.getenv("RISK_VIX_KEY", "md:vix:latest")                        # {"vix"|"ltp"|"value": .., "ts_ms": ..}
+MARKET_VOL_MAX_AGE_MS = env_ms("RISK_MARKET_VOL_MAX_AGE_SEC", 900)
+CANDLES_1D_STREAM = os.getenv("STREAM_CANDLES_1D", "md:candles:1d")
+CORR_ENABLED = os.getenv("RISK_CORRELATION_ENABLED", "1") == "1"
+CORR_REFRESH_MS = env_ms("RISK_CORR_REFRESH_SEC", 1800)
 
 log = setup_logger("icare")
 
@@ -159,9 +185,19 @@ def load_positions(r: redis.Redis, exec_mode: str = EXEC_MODE) -> List[dict]:
     if exec_mode in ("paper", "live"):
         # DECISION.md §7 E4: an approval still being executed is not a position yet,
         # but it must already block the same underlying and use an open-trade slot.
+        # Spec §18.8: it also RESERVES its approved margin and stop risk (from the executor's
+        # copy of the ICARE approval), so the same funds are never allocated twice.
         for tid, sym in (r.hgetall(EXEC_ACTIVE_KEY) or {}).items():
-            out.append({"symbol": sym, "trade_id": tid, "executing": 1, "entry_premium": 0, "qty": 0})
+            out.append(executing_entry(tid, sym, _load_json(r, f"{EXEC_ICARE_COPY_PREFIX}{tid}")))
     return out
+
+
+def executing_entry(tid: str, sym: str, approval: dict) -> dict:
+    """md:exec:active entry -> position-like dict carrying its reservation (0 when the copy is missing)."""
+    res = reservation_from_approval(tid, approval or {})
+    return {"symbol": sym, "trade_id": tid, "executing": 1, "side": (res.side if res else ""),
+            "entry_premium": res.premium if res else 0, "qty": res.qty if res else 0,
+            "reserve_capital": res.capital if res else 0.0, "reserve_risk": res.risk if res else 0.0}
 
 
 def ist_date(ms: int) -> str:
@@ -222,7 +258,9 @@ def portfolio_state(
             flags.append("DAILY_PNL_UNKNOWN")
         else:
             flags.append(f"REALIZED_PNL_FROM_{source.upper()}")
-        account = paper_snapshot(TOTAL_CAPITAL, positions, realized or 0.0, now_ms).to_dict()
+        # executing entries are reservations (PortfolioState.reserved_*), not ledger positions
+        held = [p for p in positions if not p.get("executing")]
+        account = paper_snapshot(TOTAL_CAPITAL, held, realized or 0.0, now_ms).to_dict()
     if kill_switch:
         flags.append("KILL_SWITCH")
     exposure: Dict[str, float] = {}
@@ -241,6 +279,8 @@ def portfolio_state(
         open_symbols=frozenset(str(p.get("symbol") or "").upper() for p in positions),
         day_pnl_known=known,
         kill_switch=kill_switch,
+        reserved_capital=round(sum(_f(p.get("reserve_capital")) or 0.0 for p in positions if p.get("executing")), 2),
+        reserved_risk=round(sum(_f(p.get("reserve_risk")) or 0.0 for p in positions if p.get("executing")), 2),
     ), flags
 
 
@@ -286,8 +326,76 @@ def expected_move_pct(prob: dict) -> Optional[float]:
     return abs(em) / spot * 100.0
 
 
+def _fresh_doc(raw, now_ms: int, max_age_ms: int = MARKET_VOL_MAX_AGE_MS) -> Optional[dict]:
+    """The JSON object when its ts_ms is within max_age_ms; None when missing / not JSON / no ts_ms / stale."""
+    if raw in (None, ""):
+        return None
+    try:
+        doc = json.loads(raw)
+    except Exception:
+        doc = raw
+    if not isinstance(doc, dict):
+        return None
+    ts = int(_f(doc.get("ts_ms")) or 0)
+    if ts <= 0 or (max_age_ms > 0 and now_ms - ts > max_age_ms):
+        return None
+    return doc
+
+
+def market_vol(r: redis.Redis, now_ms: int) -> dict:
+    """{"vol_regime": label or "", "vix": float or None} from fresh market-wide keys."""
+    out = {"vol_regime": "", "vix": None}
+    reg = _fresh_doc(r.get(VOL_REGIME_KEY), now_ms)
+    if reg:
+        out["vol_regime"] = str(reg.get("regime") or reg.get("vol_regime") or "")
+        out["vix"] = _f(reg.get("vix"))
+    vix = _fresh_doc(r.get(VIX_KEY), now_ms)
+    if vix and out["vix"] is None:
+        out["vix"] = _f(vix.get("vix")) or _f(vix.get("ltp")) or _f(vix.get("value"))
+    return out
+
+
+class CorrelationCache:
+    """
+    Daily-close log returns per underlying from md:candles:1d, refreshed every RISK_CORR_REFRESH_SEC.
+    Any read failure keeps the previous (or empty) returns: the model then falls back to sectors.
+    """
+
+    def __init__(self, sectors: Dict[str, str], cfg: CorrelationConfig = CFG.correlation):
+        self.sectors, self.cfg = sectors, cfg
+        self.model = CorrelationModel({}, sectors, cfg)
+        self.loaded_ms = 0
+        self.symbols: frozenset = frozenset()
+
+    def get(self, r: redis.Redis, symbols, now_ms: int) -> CorrelationModel:
+        want = frozenset(s.upper() for s in symbols if s)
+        if want and (not want <= self.symbols or now_ms - self.loaded_ms > CORR_REFRESH_MS):
+            try:
+                bars = read_last_candles_multi(r, CANDLES_1D_STREAM, sorted(want | self.symbols),
+                                               self.cfg.lookback + 1, max_scan=200_000)
+                rets = {s: log_returns([(c.ts_ms, c.c) for c in cs]) for s, cs in bars.items()}
+                self.model = CorrelationModel(rets, self.sectors, self.cfg)
+                self.symbols = want | self.symbols
+            except Exception as e:      # degrade to the sector proxy, never block on history
+                log.warning("CORRELATION history unavailable (%s): sector proxy only", e)
+                self.model = CorrelationModel({}, self.sectors, self.cfg)
+            self.loaded_ms = now_ms
+        return self.model
+
+
+def correlation_for(symbol: str, side: str, positions: List[dict], model: Optional[CorrelationModel]):
+    """(correlated premium, detail) for the candidate vs open + executing positions; (None, {}) when disabled."""
+    if model is None:
+        return None, {}
+    book = [OpenExposure(str(p.get("symbol") or ""), str(p.get("side") or ""),
+                         (_f(p.get("entry_premium")) or 0.0) * (_f(p.get("qty")) or 0.0)) for p in positions]
+    ce = correlated_exposure(symbol, side, book, model)
+    return ce.exposure, {"contributors": ce.contributors, "unknown": ce.unknown}
+
+
 def build_inputs(
     prob: dict, liq: dict, sectors: Dict[str, str], blocked: bool = False, fo_banned: bool = False,
+    market: Optional[dict] = None, now_ms: Optional[int] = None, correlated: Optional[float] = None,
 ) -> ICAREInputs:
     sym = str(prob.get("symbol") or "").upper()
     em_conflict = str(prob.get("em_conflict") or "") == "1"
@@ -326,7 +434,18 @@ def build_inputs(
         fo_banned=fo_banned,
         rank_conditional=str(prob.get("rank_confidence") or "") == "CONDITIONAL",
         expected_move_pct=expected_move_pct(prob),
+        vol_regime=str(prob.get("vol_regime") or (market or {}).get("vol_regime") or ""),
+        vix=_f(prob.get("vix")) if _f(prob.get("vix")) is not None else (market or {}).get("vix"),
+        days_to_expiry=(days_to_expiry(str(prob.get("expiry") or ""), ist_today(now_ms))
+                        if now_ms is not None else None),
+        theta_per_day=_f(prob.get("theta_per_day")),
+        spread_pct=_f(prob.get("spread_pct")),
+        correlated_exposure=correlated,
     )
+
+
+def ist_today(now_ms: int) -> dt.date:
+    return dt.datetime.fromtimestamp(now_ms / 1000.0, IST).date()
 
 
 def build_payload(
@@ -360,7 +479,7 @@ def build_payload(
 
 def handle_message(
     r: redis.Redis, stream: str, msg_id, fields: dict, symbols: set, sectors: Dict[str, str], now_ms: int,
-    max_signal_age_ms: int = MAX_SIGNAL_AGE_MS,
+    max_signal_age_ms: int = MAX_SIGNAL_AGE_MS, corr: Optional[CorrelationCache] = None,
 ) -> Optional[Dict[str, str]]:
     """Size one md:probability / md:ranking / md:tsl:reentry message; None when skipped (caller ACKs)."""
     sym = str(fields.get("symbol") or "").strip().upper()
@@ -372,15 +491,23 @@ def handle_message(
                  fields.get("tradingsymbol"), None if origin is None else now_ms - origin, max_signal_age_ms)
         return None
 
-    pf, flags, _positions = load_portfolio(r, sectors, now_ms)
+    pf, flags, positions = load_portfolio(r, sectors, now_ms)
     tsym = str(fields.get("tradingsymbol") or "")
     blocked = bool(r.exists(f"{BLOCK_PREFIX}{sym}:{str(fields.get('side') or '').upper()}"))
     fo_banned = bool(r.sismember(FO_BAN_KEY, sym))
-    inp = build_inputs(fields, _load_json(r, f"{LIQUIDITY_PREFIX}{tsym}"), sectors, blocked, fo_banned)
+    model = None
+    if corr is not None:
+        held = [str(p.get("symbol") or "") for p in positions]
+        model = corr.get(r, [sym] + held, now_ms) if held else CorrelationModel({}, sectors, CFG.correlation)
+    correlated, corr_detail = correlation_for(sym, str(fields.get("side") or ""), positions, model)
+    inp = build_inputs(fields, _load_json(r, f"{LIQUIDITY_PREFIX}{tsym}"), sectors, blocked, fo_banned,
+                       market=market_vol(r, now_ms), now_ms=now_ms, correlated=correlated)
     log.debug("LOGIC_IN symbol=%s inputs=%s portfolio=%s", sym, inp, pf)
 
     res = evaluate(inp, pf, CFG)
     payload = build_payload(res, fields, pf, flags, now_ms, signal_ts_ms=origin)
+    if corr_detail:
+        payload["correlation_detail"] = json.dumps(corr_detail, separators=(",", ":"))
     log.info(
         "LOGIC reentry=%s symbol=%s tsym=%s status=%s quality=%s class=%s ev=%s(%s gross=%s charges=%s) lots=%s "
         "[margin=%s risk=%s capital=%s portfolio=%s liq=%s sector=%s daily=%s] limit=%s reasons=%s flags=%s "
@@ -411,6 +538,7 @@ def main():
     log.info("START reading %s + %s, writing %s (cfg=%s sectors=%d symbols=%d tsl_mode=%s rank_mode=%s "
              "max_signal_age_ms=%s)", IN_STREAM, REENTRY_STREAM, OUT_STREAM, CFG, len(sectors), len(symbols),
              TSL_MODE, RANK_MODE, MAX_SIGNAL_AGE_MS)
+    corr = CorrelationCache(sectors) if CORR_ENABLED else None
 
     while True:
         resp = r.xreadgroup(groupname=GROUP, consumername=CONSUMER,
@@ -422,7 +550,7 @@ def main():
             ack_ids = []
             for msg_id, fields in msgs:
                 ack_ids.append(msg_id)
-                handle_message(r, stream, msg_id, fields, symbols, sectors, int(time.time() * 1000))
+                handle_message(r, stream, msg_id, fields, symbols, sectors, int(time.time() * 1000), corr=corr)
             if ack_ids:
                 r.xack(stream, GROUP, *ack_ids)
 

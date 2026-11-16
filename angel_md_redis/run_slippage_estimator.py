@@ -8,8 +8,23 @@ latest quote (md:bidask:latest:{TSYM}: bid / ask / 5-level depth, from run_bidas
 and estimates, BEFORE the order is placed, the entry VWAP fill walking the ask depth for
 recommended_lots x lot_size, plus the exit side at the bid (round-trip cost vs mid).
 
+Spec "Module 18: Slippage Estimator" (app/slippage_estimator.evaluate_execution):
+  * a stale (> SLIPPAGE_MAX_QUOTE_AGE_SEC, default 3) / missing / crossed quote -> status
+    STALE_QUOTE / NO_QUOTE / INVALID_BID_ASK, decision WAIT_FOR_FRESH_QUOTE (no estimate)
+  * dynamic limit S_max = min(policy, trade economics, liquidity), recommended limit price,
+    slice recommendation (slice_lots x slices), NetExpectedPnL, execution decision
+  * the bucket's calibration bias (md:slippage:calib:{bucket}) is added to the estimate
+
+Also consumes md:exec (own group) REPORT events: each fill is joined to its estimate
+(md:slippage:by_source:{md:icare id}, else the contract's latest estimate made within
+SLIPPAGE_JOIN_WINDOW_SEC before the command) -> estimation error, and the bucket is recalibrated.
+
   Stream : md:slippage:estimate
-  Key    : md:slippage:latest:{TRADINGSYMBOL}   (JSON, TTL)
+  Stream : md:slippage:fill_error             one record per joined fill (estimated vs actual)
+  Key    : md:slippage:latest:{TRADINGSYMBOL}  (JSON, TTL)
+  Key    : md:slippage:by_source:{icare id}    (JSON, TTL) estimate for the fill join
+  Key    : md:slippage:calib:{bucket}          {bias_pct, status, flag, n, ...} current calibration
+  Key    : md:slippage:calib:stats:{bucket}    {n, errors[]} model errors (% of reference)
 """
 
 from __future__ import annotations
@@ -23,18 +38,33 @@ import redis
 
 from app.logging_setup import setup_logger
 from app.order_executor.market import quote_from_bidask
-from app.slippage_estimator import estimate_slippage, round_trip_cost
+from app.slippage_calibration import CalibrationConfig, bucket_key, join_fill, recalibrate, update_stats
+from app.slippage_estimator import SlippagePolicy, estimate_slippage, evaluate_execution, round_trip_cost
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 IN_STREAM = os.getenv("STREAM_ICARE", "md:icare")
+EXEC_STREAM = os.getenv("STREAM_EXEC", "md:exec")
 OUT_STREAM = os.getenv("STREAM_SLIPPAGE", "md:slippage:estimate")
+ERROR_STREAM = os.getenv("STREAM_SLIPPAGE_FILL_ERROR", "md:slippage:fill_error")
 OUT_MAXLEN = int(os.getenv("STREAM_MAXLEN_SLIPPAGE", "100000"))
 LATEST_PREFIX = os.getenv("SLIPPAGE_LATEST_PREFIX", "md:slippage:latest:")
+BY_SOURCE_PREFIX = os.getenv("SLIPPAGE_BY_SOURCE_PREFIX", "md:slippage:by_source:")
+CALIB_PREFIX = os.getenv("SLIPPAGE_CALIB_PREFIX", "md:slippage:calib:")
+STATS_PREFIX = os.getenv("SLIPPAGE_CALIB_STATS_PREFIX", "md:slippage:calib:stats:")
 LATEST_TTL_SEC = int(os.getenv("SLIPPAGE_LATEST_TTL_SEC", "3600"))
+BY_SOURCE_TTL_SEC = int(os.getenv("SLIPPAGE_BY_SOURCE_TTL_SEC", "86400"))
+JOIN_WINDOW_MS = int(float(os.getenv("SLIPPAGE_JOIN_WINDOW_SEC", "120")) * 1000)
 BIDASK_PREFIX = os.getenv("BIDASK_LATEST_PREFIX", "md:bidask:latest:")
 MAX_SLIPPAGE_PCT = float(os.getenv("SLIPPAGE_MAX_PCT", os.getenv("EXEC_MAX_SLIPPAGE_PCT", "0.5")))
 GROUP = os.getenv("SLIPPAGE_GROUP", "slippage")
 CONSUMER = os.getenv("SLIPPAGE_CONSUMER", "slippage-1")
+
+POLICY = SlippagePolicy.from_env()
+CALIB = CalibrationConfig(
+    min_samples=int(os.getenv("SLIPPAGE_CALIB_MIN_SAMPLES", "30")),
+    holdout=float(os.getenv("SLIPPAGE_CALIB_HOLDOUT", "0.3")),
+    max_bias_pct=float(os.getenv("SLIPPAGE_CALIB_MAX_BIAS_PCT", "2.0")),
+)
 
 log = setup_logger("slippage_estimator")
 
@@ -65,13 +95,32 @@ def _load_json(r, key: str) -> dict:
         return {}
 
 
-def build_estimate(approval: dict, quote_doc: dict, now_ms: int, max_slippage_pct: float = MAX_SLIPPAGE_PCT) -> dict:
-    """Entry (BUY at the ask side) + exit (SELL at the bid side) estimate for one md:icare approval."""
+def build_estimate(approval: dict, quote_doc: dict, now_ms: int, max_slippage_pct: float = MAX_SLIPPAGE_PCT,
+                   calib: Optional[Dict[str, dict]] = None, policy: SlippagePolicy = POLICY) -> dict:
+    """
+    Entry (BUY at the ask side) + exit (SELL at the bid side) estimate for one md:icare approval,
+    plus the spec Module 18 execution decision. `calib` maps bucket -> calibration record.
+    """
     q = quote_from_bidask(quote_doc)
     lots, lot_size = _f(approval.get("recommended_lots")), _f(approval.get("lot_size"))
     premium = _f(approval.get("premium"))
     entry = estimate_slippage(q, lots or 0, lot_size or 0, "BUY", reference=premium, max_slippage_pct=max_slippage_pct)
     exit_ = estimate_slippage(q, lots or 0, lot_size or 0, "SELL")
+    depth_units = (_f(entry.get("filled_qty")) or 0.0) + (_f(entry.get("unfilled_qty")) or 0.0) \
+        if entry.get("status") in ("OK", "PARTIAL") else None
+    visible = sum(sz for _px, sz in q.ask_levels) if q and q.ask_levels else (q.ask_qty if q else None)
+    bucket = bucket_key("BUY", entry.get("spread_pct"), entry.get("best_ask") or premium,
+                        (lots or 0) * (lot_size or 0), visible, CALIB)
+    cal = (calib or {}).get(bucket) or {}
+    bias = float(cal.get("bias_pct") or 0.0) if cal.get("status") == "ACCEPTED" else 0.0
+    gross = _f(approval.get("gross_ev"))
+    ex = evaluate_execution(q, lots or 0, lot_size or 0, now_ms, "BUY", policy, gross_ev_per_lot=gross,
+                            charges_total=_f(approval.get("charges")), calibration_bias_pct=bias,
+                            freeze_qty=_f(approval.get("freeze_qty")))
+    ex.pop("estimate", None)       # same as `entry`
+    status = entry.get("status")
+    if ex["quote_check"] not in ("OK", "NO_QUOTE"):
+        status = ex["quote_check"]     # STALE_QUOTE / INVALID_BID_ASK: never an estimate on it
     return {
         "ts_ms": now_ms,
         "symbol": str(approval.get("symbol") or ""),
@@ -84,35 +133,124 @@ def build_estimate(approval: dict, quote_doc: dict, now_ms: int, max_slippage_pc
         "entry": entry,
         "exit": exit_,
         "round_trip_cost": round_trip_cost(entry, exit_),
-        "status": entry.get("status"),
+        "status": status,
         "flags": entry.get("flags", []),
+        "bucket": bucket,
+        "depth_units": depth_units,
+        "calibration_bias_pct": bias,
+        "execution": ex,
+        "decision": ex.get("decision"),
+        "s_max": (ex.get("limits") or {}).get("s_max"),
+        "slice_lots": ex.get("slice_lots"),
+        "slices": ex.get("slices"),
+        "net_expected_pnl": ex.get("net_expected_pnl"),
     }
 
 
-def handle_message(r, fields: dict, now_ms: int) -> Optional[dict]:
+def load_calibration(r, bucket: str) -> Dict[str, dict]:
+    doc = _load_json(r, f"{CALIB_PREFIX}{bucket}")
+    return {bucket: doc} if doc else {}
+
+
+def handle_message(r, fields: dict, now_ms: int, msg_id: Optional[str] = None) -> Optional[dict]:
     """Estimate one md:icare message; None when skipped (not APPROVED / no contract / no lots)."""
     if str(fields.get("status") or fields.get("execution_status") or "").upper() != "APPROVED":
         return None
     tsym = str(fields.get("tradingsymbol") or "").strip()
     if not tsym or not (_f(fields.get("recommended_lots")) or 0) > 0:
         return None
-    est = build_estimate(fields, _load_json(r, f"{BIDASK_PREFIX}{tsym}"), now_ms)
+    quote_doc = _load_json(r, f"{BIDASK_PREFIX}{tsym}")
+    est = build_estimate(fields, quote_doc, now_ms)
+    cal = load_calibration(r, est["bucket"])
+    if cal:   # re-run with the bucket's accepted bias
+        est = build_estimate(fields, quote_doc, now_ms, calib=cal)
+    est["source_id"] = msg_id or ""
     doc = json.dumps(est, separators=(",", ":"))
     r.xadd(OUT_STREAM, {"ts_ms": str(now_ms), "symbol": est["symbol"], "tradingsymbol": tsym,
-                        "status": str(est["status"]), "data": doc}, maxlen=OUT_MAXLEN, approximate=True)
+                        "status": str(est["status"]), "decision": str(est["decision"] or ""),
+                        "data": doc}, maxlen=OUT_MAXLEN, approximate=True)
     r.set(f"{LATEST_PREFIX}{tsym}", doc, ex=LATEST_TTL_SEC)
-    log.info("LOGIC tsym=%s status=%s slip_pct=%s fill_vwap=%s unfilled=%s flags=%s", tsym, est["status"],
-             est["entry"].get("slippage_pct"), est["entry"].get("vwap"), est["entry"].get("unfilled_qty"),
-             est["flags"])
+    if msg_id:
+        r.set(f"{BY_SOURCE_PREFIX}{msg_id}", doc, ex=BY_SOURCE_TTL_SEC)
+    log.info("LOGIC tsym=%s status=%s decision=%s slip_pct=%s fill_vwap=%s unfilled=%s s_max=%s slices=%sx%s "
+             "net=%s bias=%s flags=%s", tsym, est["status"], est["decision"], est["entry"].get("slippage_pct"),
+             est["entry"].get("vwap"), est["entry"].get("unfilled_qty"), est["s_max"], est["slices"],
+             est["slice_lots"], est["net_expected_pnl"], est["calibration_bias_pct"], est["flags"])
     return est
+
+
+def _report_from_fields(fields: dict) -> dict:
+    rep = dict(fields)
+    ch = fields.get("charges")
+    if isinstance(ch, str) and ch.startswith("{"):
+        try:
+            rep["charges"] = json.loads(ch)
+        except Exception:
+            pass
+    return rep
+
+
+def find_estimate(r, report: dict) -> dict:
+    """Estimate by md:icare source id, else the contract's latest one made within the join window."""
+    sid = str(report.get("source_id") or "")
+    if sid:
+        est = _load_json(r, f"{BY_SOURCE_PREFIX}{sid}")
+        if est:
+            return est
+    est = _load_json(r, f"{LATEST_PREFIX}{report.get('option_symbol') or ''}")
+    recv = _f(report.get("received_ms"))
+    ts = _f(est.get("ts_ms"))
+    if est and recv and ts and recv - JOIN_WINDOW_MS <= ts <= recv + 5000:
+        return est
+    return {}
+
+
+def handle_fill(r, fields: dict, now_ms: int) -> Optional[dict]:
+    """md:exec REPORT with a fill -> estimation error + bucket recalibration; None when not joinable."""
+    if str(fields.get("event") or "") != "REPORT" or not (_f(fields.get("filled_qty")) or 0) > 0:
+        return None
+    report = _report_from_fields(fields)
+    est = find_estimate(r, report)
+    if not est:
+        log.info("JOIN_MISS trade=%s tsym=%s source=%s", report.get("trade_id"), report.get("option_symbol"),
+                 report.get("source_id"))
+        return None
+    rec = join_fill(est, report, CALIB)
+    if rec is None:
+        return None
+    bucket = rec["bucket"]
+    stats = update_stats(_load_json(r, f"{STATS_PREFIX}{bucket}"), rec["model_error_pct"], CALIB)
+    current = _load_json(r, f"{CALIB_PREFIX}{bucket}")
+    cur_bias = float(current.get("bias_pct") or 0.0) if current.get("status") == "ACCEPTED" else 0.0
+    cal = recalibrate(stats["errors"], CALIB, current_bias_pct=cur_bias)
+    if cal["status"] != "ACCEPTED" and current.get("status") == "ACCEPTED":
+        cal.update(status="ACCEPTED", bias_pct=cur_bias, last_attempt="REJECTED_OUT_OF_SAMPLE")   # keep the old one
+    cal.update(bucket=bucket, ts_ms=now_ms)
+    r.set(f"{STATS_PREFIX}{bucket}", json.dumps(stats, separators=(",", ":")))
+    r.set(f"{CALIB_PREFIX}{bucket}", json.dumps(cal, separators=(",", ":")))
+    rec.update(ts_ms=now_ms, calibration_status=cal["status"], calibration_bias_pct=cal["bias_pct"],
+               model_flag=cal.get("flag", ""))
+    r.xadd(ERROR_STREAM, {k: "" if v is None else str(v) for k, v in rec.items()}, maxlen=OUT_MAXLEN,
+           approximate=True)
+    log.info("FILL_JOIN trade=%s tsym=%s bucket=%s est=%s actual=%s err=%s n=%s calib=%s bias=%s flag=%s",
+             rec["trade_id"], rec["tradingsymbol"], bucket, rec["estimated_slippage_per_unit"],
+             rec["actual_slippage_per_unit"], rec["error_per_unit"], stats["n"], cal["status"], cal["bias_pct"],
+             cal.get("flag"))
+    if cal.get("flag"):
+        log.warning("SLIPPAGE_MODEL_%s bucket=%s mean_error_pct=%s n=%s", cal["flag"], bucket,
+                    cal["mean_error_pct"], cal["n"])
+    return rec
 
 
 def main():
     r = redis.from_url(REDIS_URL, decode_responses=True)
     ensure_group(r, IN_STREAM, GROUP)
-    log.info("START reading %s, writing %s + %s*", IN_STREAM, OUT_STREAM, LATEST_PREFIX)
+    ensure_group(r, EXEC_STREAM, GROUP)
+    log.info("START reading %s + %s, writing %s + %s + %s* (policy=%s calib=%s)", IN_STREAM, EXEC_STREAM,
+             OUT_STREAM, ERROR_STREAM, LATEST_PREFIX, POLICY, CALIB)
     while True:
-        resp = r.xreadgroup(groupname=GROUP, consumername=CONSUMER, streams={IN_STREAM: ">"}, count=200, block=2000)
+        resp = r.xreadgroup(groupname=GROUP, consumername=CONSUMER, streams={IN_STREAM: ">", EXEC_STREAM: ">"},
+                            count=200, block=2000)
         if not resp:
             continue
         for stream, msgs in resp:
@@ -120,7 +258,11 @@ def main():
             for msg_id, fields in msgs:
                 ids.append(msg_id)
                 try:
-                    handle_message(r, fields, int(time.time() * 1000))
+                    now = int(time.time() * 1000)
+                    if stream == EXEC_STREAM:
+                        handle_fill(r, fields, now)
+                    else:
+                        handle_message(r, fields, now, msg_id=msg_id)
                 except Exception as e:  # one bad message must not stop the worker
                     log.warning("ERROR id=%s %s", msg_id, e)
             if ids:
