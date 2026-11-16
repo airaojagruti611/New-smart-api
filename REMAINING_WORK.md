@@ -55,14 +55,14 @@ Done in `app/exit_decision.py` (pure, `tests/test_exit_decision.py`) + worker `r
 - [x] **Decided:** a TSL hit exits immediately (spec cond. 1). Module 18 confirmation is opt-in: `TSL_CONFIRM_EXIT=1`
 
 ### B. Circuit Breaker (doc ~4717–4950)
-- [ ] Prototype caps: ₹4,500 daily, ₹1,500 per trade, max 5 entries/day, halt after 3 consecutive losses (code: ₹25,000 / ₹10,000, no entry or loss-streak count) (S)
-- [ ] Daily P&L net of brokerage/charges; toggle realized-only vs realized + unrealized; critical-fault response toggle (S)
-- [ ] Extra hard limits: max order qty/value, capital deployed, correlated loss, total open risk (S–M)
-- [ ] 7-state machine: ARMED, WARNING, TRADING_HALTED, EMERGENCY_STOP, RECONCILING, LOCKED, RECOVERY_CHECK (code has 3) (M)
-- [ ] Recovery check before reset (orders, positions, data freshness, risk budget, engine health) + authorised reset (M)
-- [ ] Fault monitor: stale market feed by default, NaN/invalid prices, clock skew, lot-size violations, exit engine stopped with open positions, duplicate commands (M)
-- [ ] Dashboard: circuit state panel + manual kill button recording who/when/why; alert channel (M)
-- [ ] Three-way broker reconciliation + cancel verification (L, live-blocked)
+- [x] Prototype caps: ₹4,500 daily, ₹1,500 per trade, max 5 entries/day, halt after 3 consecutive losses (S) — `CircuitConfig` defaults, `CB_MAX_ENTRIES_PER_DAY` / `CB_MAX_CONSECUTIVE_LOSSES`
+- [x] Daily P&L net of brokerage/charges; toggle realized-only vs realized + unrealized; critical-fault response toggle (S) — `CB_PNL_BASIS`, `CB_PNL_NET_OF_CHARGES`, `CB_CRITICAL_FAULT_RESPONSE`
+- [x] Extra hard limits: max order qty/value, capital deployed, correlated loss, total open risk (S–M) — `check_limits` / `check_orders`
+- [x] 7-state machine: ARMED, WARNING, TRADING_HALTED, EMERGENCY_STOP, RECONCILING, LOCKED, RECOVERY_CHECK (M) — old `TRIPPED` docs map onto it; `legacy_state` kept in `md:circuit:state`
+- [x] Recovery check before reset (orders, positions, data freshness, risk budget, engine health) + authorised reset (M) — `--reset --who --why`, `CB_OPERATORS`, `CB_RESET_PIN`
+- [x] Fault monitor: stale market feed by default, NaN/invalid prices, clock skew, lot-size violations, exit engine stopped with open positions, duplicate commands (M) — `app/circuit_faults.py`
+- [x] Dashboard: circuit state panel + manual kill button recording who/when/why; alert channel (M) — sidebar panel, `md:circuit:commands`, `md:alerts`
+- [x] Three-way broker reconciliation + cancel verification (L) — `app/circuit_reconcile.py`; live view is read-only SmartAPI orderBook + position, paper / shadow use the ledger. Still needs a live run once the static IP is registered
 
 ### C. Risk Management + Slippage (doc ~4950–5460)
 - [x] Volatility multiplier table: Low 0.8 / Normal 1.0 / High 0.7 / Extreme 0–0.4 or block, plus time-to-expiry / theta sizing — `app/risk_management.py`, on by default in ICARE (`RISK_VOL_REGIME_SIZING`); regime = most severe of `md:vol:regime:latest` / `md:vix:latest` / expected move %. Old Module 17 factor still opt-in (M)

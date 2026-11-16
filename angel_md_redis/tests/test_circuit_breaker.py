@@ -171,9 +171,10 @@ class StateMachine(unittest.TestCase):
 
     def test_trip_from_armed_and_warning(self):
         st, ev = C.advance(C.BreakerState(), self.K, NOW, CFG)
-        self.assertEqual((st.state, ev[0]["event"], st.severity), (C.TRIPPED, "TRIPPED", C.SEV_CRITICAL))
+        self.assertEqual((st.state, ev[0]["event"], st.severity), (C.TRADING_HALTED, "TRIPPED", C.SEV_CRITICAL))
+        self.assertEqual(C.legacy_state(st.state), C.TRIPPED)
         w, _ = C.advance(C.BreakerState(), self.W, NOW, CFG)
-        self.assertEqual(C.advance(w, self.K, NOW + 1, CFG)[0].state, C.TRIPPED)
+        self.assertEqual(C.advance(w, self.K, NOW + 1, CFG)[0].state, C.TRADING_HALTED)
 
     def test_tripped_is_sticky(self):
         st, _ = C.advance(C.BreakerState(), self.K, NOW, CFG)
@@ -189,13 +190,13 @@ class StateMachine(unittest.TestCase):
     def test_reset(self):
         st, _ = C.advance(C.BreakerState(), self.K, NOW, CFG)
         st2, ev = C.reset(st, NOW + 5)
-        self.assertEqual((st2.state, ev["event"], ev["from"]), (C.ARMED, "RESET", C.TRIPPED))
+        self.assertEqual((st2.state, ev["event"], ev["from"]), (C.ARMED, "RESET", C.TRADING_HALTED))
 
     def test_roundtrip_dict(self):
         st, _ = C.advance(C.BreakerState(), self.E, NOW, CFG)
         self.assertEqual(C.BreakerState.from_dict(st.to_dict()), st)
         self.assertEqual(C.BreakerState.from_dict(None), C.BreakerState())
-        self.assertEqual(C.BreakerState.from_dict({"state": "garbage"}).state, C.ARMED)
+        self.assertEqual(C.BreakerState.from_dict({"state": "garbage"}).state, C.LOCKED)   # unknown -> do not trade
 
 
 class Emergency(unittest.TestCase):

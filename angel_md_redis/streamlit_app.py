@@ -387,6 +387,67 @@ if not health.get("ok") or r is None:
     st.error("Cannot connect to Redis. Start the pipeline with `./run_all.sh` (Redis on localhost:6379).")
     st.stop()
 
+
+# ── Circuit breaker / kill switch (Module 16/17; logic in app/circuit_*.py) ──
+def circuit_breaker_panel(r) -> None:
+    """Sidebar panel: 7-state breaker status, daily P&L vs caps, manual kill (who/when/why), authorised recovery."""
+    from app import circuit_dashboard as cbd
+
+    ov = cbd.circuit_overview(r, n=15)
+    latest = ov["latest"] or {}
+    kind = "ok" if ov["state"] == "ARMED" else ("empty" if ov["state"] == "WARNING" and not ov["blocks_entries"] else "bad")
+    st.markdown(f"**Circuit breaker** {_pill(ov['state'], kind)}", unsafe_allow_html=True)
+    st.caption(("ENTRIES BLOCKED" if ov["blocks_entries"] else "entries allowed")
+               + (f" · {ov['severity']} · {ov['reason'][:120]}" if ov["reason"] else "")
+               + f" · kill switch {'ON' if ov['kill_switch']['on'] else 'OFF'}")
+    pn, ss, caps = latest.get("pnl_net") or {}, latest.get("session") or {}, latest.get("caps") or {}
+    if caps:
+        st.caption(f"Day P&L ({pn.get('basis', '')}, net) ₹{_fmt(pn.get('basis_pnl'), 0)} / cap ₹{_fmt(caps.get('daily_loss_cap'), 0)}"
+                   f" · entries {ss.get('entries_today', 0)}/{caps.get('max_entries_per_day')}"
+                   f" · loss streak {ss.get('loss_streak', 0)}/{caps.get('max_consecutive_losses')}"
+                   f" · response {caps.get('critical_fault_response')}"
+                   f"{'' if caps.get('emergency_exit_enabled') else ' (exits shadow)'}")
+    else:
+        st.caption("No breaker evaluation yet — start run_circuit_breaker.py")
+    if ov["manual"]:
+        m = ov["manual"]
+        st.caption(f"Manual kill by **{m.get('who')}** at {_clock({'ts_ms': m.get('ts_ms')})}: {m.get('why')}")
+    with st.expander("EMERGENCY STOP (manual kill)", expanded=False):
+        with st.form("cb_kill", clear_on_submit=True):
+            who = st.text_input("Your name", key="cb_kill_who")
+            why = st.text_input("Reason", key="cb_kill_why")
+            sure = st.checkbox("Block all entries, cancel pending entries, apply the emergency policy")
+            if st.form_submit_button("KILL", type="primary"):
+                if not sure:
+                    st.error("Tick the confirmation first.")
+                else:
+                    ok, msg = cbd.request_kill(r, who.strip(), why.strip(), dd.now_ms())
+                    (st.success if ok else st.error)(msg)
+    if ov["state"] in ("TRADING_HALTED", "LOCKED"):
+        with st.expander("Authorised recovery", expanded=False):
+            with st.form("cb_recover", clear_on_submit=True):
+                who = st.text_input("Operator", key="cb_rec_who")
+                why = st.text_input("What was checked", key="cb_rec_why")
+                pin = st.text_input("Reset PIN (if configured)", type="password", key="cb_rec_pin")
+                if st.form_submit_button("Request recovery check"):
+                    ok, msg = cbd.request_recovery(r, who.strip(), why.strip(), pin, dd.now_ms())
+                    (st.success if ok else st.error)(msg)
+    checks = latest.get("recovery_checks") or []
+    if checks:
+        st.caption("Last recovery check: " + " · ".join(f"{'✓' if c['ok'] else '✗'} {c['name']}" for c in checks))
+    with st.expander("Breaker alerts / events", expanded=False):
+        show_table([{"Time": _clock({"ts_ms": a.get("ts_ms")}), "Level": a.get("level"), "Code": a.get("code"),
+                     "State": a.get("state"), "Who": a.get("who"), "Message": a.get("message")} for a in ov["alerts"]],
+                   empty="No alerts (md:alerts).")
+        show_table([{"Time": _clock({"ts_ms": e.get("ts_ms")}), "Event": e.get("event"), "State": e.get("state"),
+                     "Reason": e.get("reason") or e.get("failed") or e.get("why")} for e in ov["events"]],
+                   empty="No breaker events (md:circuit:events).")
+
+
+with st.sidebar:
+    st.divider()
+    circuit_breaker_panel(r)
+
 d = c_symbol(r, symbol)
 all_data = {s: c_symbol(r, s) for s in symbols}
 
