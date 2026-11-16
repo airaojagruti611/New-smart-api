@@ -62,6 +62,14 @@ WHETHER to trade, HOW MUCH, and whether it is worth the capital at risk.
        Low-capital mode: when no whole lot fits the money, `capital_shortfall` reports
        the amount missing for one lot (flag LOW_CAPITAL) — the trade is never forced.
 
+  10. Portfolio Intelligence entry gate (app/portfolio_intel/gate.py, PI_GATE_MODE=enforce):
+       `pi_block_reasons` reject the entry (recommender REJECT / WAIT, allow_new_entries=false,
+       per-candidate WAIT / REJECT); `pi_risk_multiplier` (<= 1) replaces M_vol only when lower:
+       M_vol = min(spec table M_vol(regime), risk_multiplier) — ONE volatility factor, never both;
+       `pi_lot_factor` (non-volatility REDUCE_SIZE) and `pi_max_lots` (recommender's lots for this
+       contract) add the limit `portfolio_intel` = min(floor(L x factor), max_lots) <= L; a cut
+       to 0 lots rejects (`portfolio_intel_zero_lots`). Never scales up.
+
 Confidence never lifts risk above the per-trade / daily / portfolio caps
 (design's closing rule): every cap is inside the MIN() or a hard reject.
 
@@ -173,6 +181,11 @@ class ICAREInputs:
     theta_per_day: Optional[float] = None        # Rs per unit per day (sign ignored)
     spread_pct: Optional[float] = None           # entry half-spread joins the slippage buffer
     correlated_exposure: Optional[float] = None  # premium in positions aligned with this one (None = unchecked)
+    # Portfolio Intelligence entry gate (enforce mode only; defaults = no effect)
+    pi_block_reasons: List[str] = field(default_factory=list)
+    pi_risk_multiplier: Optional[float] = None   # <= 1; M_vol = min(table, this)
+    pi_lot_factor: Optional[float] = None        # <= 1; non-volatility REDUCE_SIZE
+    pi_max_lots: Optional[float] = None          # recommender's lots for this contract
 
 
 @dataclass(frozen=True)
@@ -250,6 +263,8 @@ class ICAREResult:
     reserved_capital: float = 0.0
     reserved_risk: float = 0.0
     capital_shortfall: Optional[float] = None   # low-capital mode: money missing for ONE lot
+    pi_risk_multiplier: Optional[float] = None  # Portfolio Intelligence multiplier that replaced M_vol (if lower)
+    lots_by_portfolio_intel: Optional[int] = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -469,6 +484,12 @@ def evaluate(inp: ICAREInputs, pf: PortfolioState, cfg: Optional[ICAREConfig] = 
             flags.append(f"VOL_REGIME_{regime}")
         if m_time != 1.0:
             flags.append("TIME_DECAY_SCALED")
+    pi_rm = _finite(inp.pi_risk_multiplier)
+    if pi_rm is not None:
+        pi_rm = min(max(pi_rm, 0.0), 1.0)
+        if pi_rm < m_vol:            # one volatility factor: the more conservative of the two
+            m_vol = pi_rm
+            flags.append("PI_RISK_MULTIPLIER")
     risk_factor = round(vol_factor * m_vol * m_time, 4)
     max_risk = max_risk_allowed(capital, cfg, risk_factor)
     reserved_cap = max(_finite(pf.reserved_capital) or 0.0, 0.0)
@@ -519,12 +540,16 @@ def evaluate(inp: ICAREInputs, pf: PortfolioState, cfg: Optional[ICAREConfig] = 
         reasons.append("fo_ban_period")
     if inp.reentry_shadow:
         reasons.append("tsl_shadow_mode")
+    for code in inp.pi_block_reasons:
+        if code not in reasons:
+            reasons.append(code)
 
     sl_pts = stop = target = margin_lot = risk_per_lot = ev = p_win = None
     gross_ev = charges_total = charges_lot = None
     price_risk = risk_ch = risk_slip = cost_per_lot = lots_corr = shortfall = None
     ev_source = "none"
     lots_margin = lots_risk = lots_capital = lots_portfolio = lots_liq = lots_sector = lots_daily = None
+    lots_pi = None
     final = 0
     limiting = ""
     portfolio_room = max(portfolio_risk_cap - open_risk, 0.0)
@@ -585,9 +610,24 @@ def evaluate(inp: ICAREInputs, pf: PortfolioState, cfg: Optional[ICAREConfig] = 
         elif corr_exp is None:
             flags.append("CORRELATION_UNCHECKED")
 
+        # Portfolio Intelligence REDUCE_SIZE: whole lots, rounded down, never above the other limits.
+        pi_factor, pi_cap = _finite(inp.pi_lot_factor), _finite(inp.pi_max_lots)
+        if pi_factor is not None or pi_cap is not None:
+            base = min(limits.values())
+            lots_pi = base
+            if pi_factor is not None:
+                lots_pi = max(int(math.floor(base * min(max(pi_factor, 0.0), 1.0) + 1e-9)), 0)
+            if pi_cap is not None:
+                lots_pi = min(lots_pi, max(int(math.floor(pi_cap)), 0))
+            limits["portfolio_intel"] = lots_pi
+            if lots_pi < base:
+                flags.append("PI_SIZE_REDUCED")
+                if lots_pi <= 0:
+                    reasons.append("portfolio_intel_zero_lots")
+
         limiting = min(limits, key=lambda k: limits[k])
         final = limits[limiting]
-        if final <= 0 and not (limiting in ("sector_exposure", "correlation")
+        if final <= 0 and not (limiting in ("sector_exposure", "correlation", "portfolio_intel")
                                or (limiting == "daily_loss_room" and day_room <= 0)):
             reasons.append(f"zero_lots_by_{limiting}")
         # Low-capital mode (§18.5): not one whole lot fits the money -> report what is missing.
@@ -670,4 +710,6 @@ def evaluate(inp: ICAREInputs, pf: PortfolioState, cfg: Optional[ICAREConfig] = 
         reserved_capital=round(reserved_cap, 2),
         reserved_risk=round(reserved_risk, 2),
         capital_shortfall=shortfall,
+        pi_risk_multiplier=pi_rm,
+        lots_by_portfolio_intel=lots_pi,
     )

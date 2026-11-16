@@ -109,3 +109,7 @@ Done in `app/exit_decision.py` (pure, `tests/test_exit_decision.py`) + worker `r
 - [ ] Check that the SNAP_QUOTE feed fills `upper_circuit_limit` / `lower_circuit_limit` (add-on 1)
 - [ ] Decide whether to enable `CB_EMERGENCY_EXIT=1` and `ICARE_VOL_RISK_BASELINE_PCT` (both off by default)
 - [ ] Add critical worker streams to `CB_HEARTBEAT_STREAMS` once you know which run steadily
+
+## Integration (2026-11-17)
+
+- Portfolio Intelligence is now enforced at entry in ICARE (`app/portfolio_intel/gate.py`, `PI_GATE_MODE=enforce|shadow|off`): recommender REJECT / `allow_new_entries=false` block, WAIT holds, REDUCE_SIZE cuts whole lots (`PI_GATE_REDUCE_FACTOR`, recommender lots cap), `risk_multiplier` folds into M_vol as min(spec table, multiplier) so the vol cut is applied once; stale/missing docs (`PI_GATE_MAX_AGE_SEC` 120) pass flagged `PORTFOLIO_INTEL_UNCHECKED` (`PI_GATE_ON_STALE=block` to hold); `min_score` raises Trade Ranking's TAKE threshold; exits untouched. ICARE correlation now falls back to the fresh 1-minute matrix from `run_correlation.py` (≥ `RISK_CORR_INTRADAY_MIN_SAMPLES` bars) before the sector proxy, daily stays primary, per-pair source in `correlation_detail.sources`.

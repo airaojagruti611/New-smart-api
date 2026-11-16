@@ -30,7 +30,17 @@ md:tsl:reentry (Module 18 re-entry signals, same message shape), and reads:
   md:vix:latest                      optional {"vix"|"ltp", "ts_ms"} India VIX (both ignored when
                                      older than RISK_MARKET_VOL_MAX_AGE_SEC, default 900)
   md:candles:1d                      daily closes -> return correlation between underlyings
-                                     (refreshed every RISK_CORR_REFRESH_SEC; sector proxy fallback)
+                                     (refreshed every RISK_CORR_REFRESH_SEC)
+  md:correlation:matrix:latest       1-minute return correlation (run_correlation.py): fallback for a
+                                     pair without enough daily history, only when fresh
+                                     (RISK_CORR_INTRADAY_MAX_AGE_SEC) and with >= RISK_CORR_INTRADAY_MIN_SAMPLES
+                                     bars; then the sector proxy. correlation_detail.sources = per pair
+  md:portfolio:intel:latest          Portfolio Intelligence recommender + md:vol:regime:latest: the
+                                     entry gate (app/portfolio_intel/gate.py, PI_GATE_MODE=enforce|shadow|off):
+                                     REJECT / allow_new_entries=false block, WAIT holds, REDUCE_SIZE cuts
+                                     lots, risk_multiplier folds into M_vol with min(). Missing / older than
+                                     PI_GATE_MAX_AGE_SEC -> PORTFOLIO_INTEL_UNCHECKED (PI_GATE_ON_STALE=pass|block).
+                                     Payload: pi_gate (JSON), pi_gate_action ALLOW|REDUCE|HOLD|BLOCK
 
 Spec §18 sizing (app/risk_management.py): volatility-regime multiplier (LOW 0.8 / NORMAL 1.0 /
 HIGH 0.7 / EXTREME 0 = block), time-to-expiry / theta multiplier, R_lot with charges + slippage
@@ -63,11 +73,14 @@ import redis
 from app.broker_account import paper_snapshot
 from app.candle_io import read_last_candles_multi
 from app.config import load_symbols
-from app.correlation_risk import CorrelationConfig, CorrelationModel, OpenExposure, correlated_exposure, log_returns
+from app.correlation_risk import (
+    CorrelationConfig, CorrelationModel, OpenExposure, correlated_exposure, intraday_pairs, log_returns,
+)
 from app.freshness import env_ms
 from app.icare import ICAREConfig, ICAREInputs, ICAREResult, PortfolioState, evaluate
 from app.risk_management import days_to_expiry, reservation_from_approval, risk_lot_from_env, vol_sizing_from_env
 from app.logging_setup import setup_logger
+from app.portfolio_intel.gate import GateResult, PIGateConfig, evaluate_gate
 from app.option_pricing import IST
 from app.probability_engine import signal_is_stale, signal_origin_ms
 
@@ -134,6 +147,9 @@ MARKET_VOL_MAX_AGE_MS = env_ms("RISK_MARKET_VOL_MAX_AGE_SEC", 900)
 CANDLES_1D_STREAM = os.getenv("STREAM_CANDLES_1D", "md:candles:1d")
 CORR_ENABLED = os.getenv("RISK_CORRELATION_ENABLED", "1") == "1"
 CORR_REFRESH_MS = env_ms("RISK_CORR_REFRESH_SEC", 1800)
+CORR_MATRIX_KEY = os.getenv("CORRELATION_MATRIX_KEY", "md:correlation:matrix:latest")   # run_correlation.py
+PI_INTEL_KEY = os.getenv("PI_INTEL_KEY", "md:portfolio:intel:latest")                   # run_portfolio_intel.py
+PI_GATE_CFG = PIGateConfig.from_env()
 
 log = setup_logger("icare")
 
@@ -363,6 +379,7 @@ class CorrelationCache:
 
     def __init__(self, sectors: Dict[str, str], cfg: CorrelationConfig = CFG.correlation):
         self.sectors, self.cfg = sectors, cfg
+        self.returns: Dict[str, Dict[int, float]] = {}
         self.model = CorrelationModel({}, sectors, cfg)
         self.loaded_ms = 0
         self.symbols: frozenset = frozenset()
@@ -373,13 +390,15 @@ class CorrelationCache:
             try:
                 bars = read_last_candles_multi(r, CANDLES_1D_STREAM, sorted(want | self.symbols),
                                                self.cfg.lookback + 1, max_scan=200_000)
-                rets = {s: log_returns([(c.ts_ms, c.c) for c in cs]) for s, cs in bars.items()}
-                self.model = CorrelationModel(rets, self.sectors, self.cfg)
+                self.returns = {s: log_returns([(c.ts_ms, c.c) for c in cs]) for s, cs in bars.items()}
                 self.symbols = want | self.symbols
-            except Exception as e:      # degrade to the sector proxy, never block on history
-                log.warning("CORRELATION history unavailable (%s): sector proxy only", e)
-                self.model = CorrelationModel({}, self.sectors, self.cfg)
+            except Exception as e:      # degrade to intraday / sector proxy, never block on history
+                log.warning("CORRELATION daily history unavailable (%s): intraday / sector proxy only", e)
+                self.returns = {}
             self.loaded_ms = now_ms
+        # The 1-minute matrix is re-read every call (one small key) and used only when fresh.
+        self.model = CorrelationModel(self.returns, self.sectors, self.cfg,
+                                      intraday=intraday_pairs(_load_json(r, CORR_MATRIX_KEY), now_ms, self.cfg))
         return self.model
 
 
@@ -390,12 +409,23 @@ def correlation_for(symbol: str, side: str, positions: List[dict], model: Option
     book = [OpenExposure(str(p.get("symbol") or ""), str(p.get("side") or ""),
                          (_f(p.get("entry_premium")) or 0.0) * (_f(p.get("qty")) or 0.0)) for p in positions]
     ce = correlated_exposure(symbol, side, book, model)
-    return ce.exposure, {"contributors": ce.contributors, "unknown": ce.unknown}
+    return ce.exposure, {"contributors": ce.contributors, "unknown": ce.unknown, "sources": ce.sources}
+
+
+def pi_gate(r: redis.Redis, symbol: str, side: str, tradingsymbol: str, now_ms: int,
+            cfg: Optional[PIGateConfig] = None) -> GateResult:
+    """Portfolio Intelligence entry gate for one new entry (nothing read when PI_GATE_MODE=off)."""
+    cfg = cfg or PI_GATE_CFG
+    if cfg.mode == "off":
+        return evaluate_gate(None, None, symbol, side, tradingsymbol, now_ms, cfg)
+    return evaluate_gate(_load_json(r, PI_INTEL_KEY) or None, _load_json(r, VOL_REGIME_KEY) or None,
+                         symbol, side, tradingsymbol, now_ms, cfg)
 
 
 def build_inputs(
     prob: dict, liq: dict, sectors: Dict[str, str], blocked: bool = False, fo_banned: bool = False,
     market: Optional[dict] = None, now_ms: Optional[int] = None, correlated: Optional[float] = None,
+    gate: Optional[GateResult] = None,
 ) -> ICAREInputs:
     sym = str(prob.get("symbol") or "").upper()
     em_conflict = str(prob.get("em_conflict") or "") == "1"
@@ -441,7 +471,16 @@ def build_inputs(
         theta_per_day=_f(prob.get("theta_per_day")),
         spread_pct=_f(prob.get("spread_pct")),
         correlated_exposure=correlated,
+        **pi_inputs(gate),
     )
+
+
+def pi_inputs(gate: Optional[GateResult]) -> dict:
+    """ICAREInputs fields from the gate; empty (no effect) unless it is enforced."""
+    if gate is None or not gate.enforced:
+        return {}
+    return {"pi_block_reasons": list(gate.block_reasons), "pi_risk_multiplier": gate.risk_multiplier,
+            "pi_lot_factor": gate.lot_factor, "pi_max_lots": gate.max_lots}
 
 
 def ist_today(now_ms: int) -> dt.date:
@@ -500,23 +539,29 @@ def handle_message(
         held = [str(p.get("symbol") or "") for p in positions]
         model = corr.get(r, [sym] + held, now_ms) if held else CorrelationModel({}, sectors, CFG.correlation)
     correlated, corr_detail = correlation_for(sym, str(fields.get("side") or ""), positions, model)
+    gate = pi_gate(r, sym, str(fields.get("side") or "").upper(), tsym, now_ms)
+    flags = flags + gate.flags
     inp = build_inputs(fields, _load_json(r, f"{LIQUIDITY_PREFIX}{tsym}"), sectors, blocked, fo_banned,
-                       market=market_vol(r, now_ms), now_ms=now_ms, correlated=correlated)
+                       market=market_vol(r, now_ms), now_ms=now_ms, correlated=correlated, gate=gate)
     log.debug("LOGIC_IN symbol=%s inputs=%s portfolio=%s", sym, inp, pf)
 
     res = evaluate(inp, pf, CFG)
     payload = build_payload(res, fields, pf, flags, now_ms, signal_ts_ms=origin)
     if corr_detail:
         payload["correlation_detail"] = json.dumps(corr_detail, separators=(",", ":"))
+    if gate.mode != "off":
+        payload["pi_gate"] = json.dumps(gate.to_dict(), separators=(",", ":"))
+        payload["pi_gate_action"] = gate.action
     log.info(
         "LOGIC reentry=%s symbol=%s tsym=%s status=%s quality=%s class=%s ev=%s(%s gross=%s charges=%s) lots=%s "
         "[margin=%s risk=%s capital=%s portfolio=%s liq=%s sector=%s daily=%s] limit=%s reasons=%s flags=%s "
-        "signal_age_ms=%s",
+        "signal_age_ms=%s pi_gate=%s/%s(%s)",
         fields.get("reentry_no") if is_reentry(fields) else "0",
         sym, tsym, res.status, res.trade_quality, res.risk_class, res.expected_value, res.ev_source,
         res.gross_ev, res.charges, res.recommended_lots, res.lots_by_margin, res.lots_by_risk, res.lots_by_capital,
         res.lots_by_portfolio, res.lots_by_liquidity, res.lots_by_sector, res.lots_by_daily_loss,
         res.limiting_factor, res.reasons, res.flags + flags, None if origin is None else now_ms - origin,
+        gate.mode, gate.action, gate.decision,
     )
     if res.status == "APPROVED":
         # Written before the md:icare message, so the journal never opens a

@@ -64,6 +64,9 @@ class TradeRankingEngine:
             score = trade_score(w or 0.0, d.conflict_factor, eco.risk_factor, val.dq)
             failed = failed_reasons(gates)
             decision, confidence, band_reasons = decide(score, cfg.profile)
+            if decision == "TAKE_TRADE" and ctx.regime_min_score is not None and score < ctx.regime_min_score:
+                # Portfolio Intelligence regime minimum raises the TAKE threshold (never lowers it).
+                decision, band_reasons = "WATCH", ["BELOW_REGIME_MIN_SCORE"]
             if failed:
                 status, decision = "REJECT", "REJECT"
                 reject = failed

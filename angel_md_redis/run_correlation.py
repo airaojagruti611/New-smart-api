@@ -14,7 +14,8 @@ Emits:
         pairs (JSON {OTHER: corr})
         max_corr_{side} = highest side-aware correlation of a NEW long {side}
         trade on SYM with any open position ("" when no open position / no data)
-  Key : md:correlation:matrix:latest   (JSON {SYM: {OTHER: corr}}, ts_ms)
+  Key : md:correlation:matrix:latest   (JSON matrix {SYM: {OTHER: corr}}, samples {SYM: {OTHER: n bars}},
+                                        min_overlap, ts_ms) - ICARE's fallback when a pair lacks daily history
   Stream : md:correlation:signal        one cycle summary per run (ts_ms, symbols, pairs, n_open)
 """
 
@@ -29,7 +30,7 @@ import redis
 
 from app.candle_io import read_last_candles_multi
 from app.config import load_symbols
-from app.correlation import correlation_matrix, exposure_correlation, position_option_side
+from app.correlation import MIN_OVERLAP, correlation_matrix_with_samples, exposure_correlation, position_option_side
 from app.logging_setup import setup_logger
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
@@ -81,6 +82,10 @@ def payload_for(sym: str, now_ms: int, book, matrix: Dict[str, Dict[str, float]]
     }
 
 
+def matrix_doc(now_ms: int, matrix: Dict[str, Dict[str, float]], samples: Dict[str, Dict[str, int]]) -> dict:
+    return {"ts_ms": now_ms, "matrix": matrix, "samples": samples, "min_overlap": MIN_OVERLAP}
+
+
 def main() -> None:
     symbols = sorted(set(load_symbols()))
     r = redis.from_url(REDIS_URL, decode_responses=True)
@@ -88,9 +93,9 @@ def main() -> None:
     while True:
         now_ms = int(time.time() * 1000)
         try:
-            matrix = correlation_matrix(read_last_candles_multi(r, CANDLES_1M, symbols, BARS))
+            matrix, samples = correlation_matrix_with_samples(read_last_candles_multi(r, CANDLES_1M, symbols, BARS))
             book = load_open_book(r)
-            r.set(MATRIX_KEY, json.dumps({"ts_ms": now_ms, "matrix": matrix}, separators=(",", ":")), ex=TTL_SEC)
+            r.set(MATRIX_KEY, json.dumps(matrix_doc(now_ms, matrix, samples), separators=(",", ":")), ex=TTL_SEC)
             for sym in symbols:
                 r.set(f"{LATEST_PREFIX}{sym}", json.dumps(payload_for(sym, now_ms, book, matrix),
                                                           separators=(",", ":")), ex=TTL_SEC)

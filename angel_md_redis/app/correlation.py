@@ -61,18 +61,27 @@ def pair_correlation(a: Mapping[int, float], b: Mapping[int, float], min_overlap
 def correlation_matrix(
     candles_by_sym: Mapping[str, Sequence[Candle]], min_overlap: int = MIN_OVERLAP
 ) -> Dict[str, Dict[str, float]]:
+    return correlation_matrix_with_samples(candles_by_sym, min_overlap)[0]
+
+
+def correlation_matrix_with_samples(
+    candles_by_sym: Mapping[str, Sequence[Candle]], min_overlap: int = MIN_OVERLAP
+) -> Tuple[Dict[str, Dict[str, float]], Dict[str, Dict[str, int]]]:
+    """(matrix, samples): samples[a][b] = common bars behind matrix[a][b] (ICARE checks it)."""
     rets = {s.upper(): log_returns(cs) for s, cs in candles_by_sym.items()}
     syms = sorted(rets)
     out: Dict[str, Dict[str, float]] = {s: {} for s in syms}
+    n_out: Dict[str, Dict[str, int]] = {s: {} for s in syms}
     for i, a in enumerate(syms):
         for b in syms[i + 1:]:
             c = pair_correlation(rets[a], rets[b], min_overlap)
             if c is None:
                 continue
             c = round(c, 4)
-            out[a][b] = c
-            out[b][a] = c
-    return out
+            n = len(set(rets[a]) & set(rets[b]))
+            out[a][b] = out[b][a] = c
+            n_out[a][b] = n_out[b][a] = n
+    return out, n_out
 
 
 def position_option_side(doc: Mapping) -> str:
