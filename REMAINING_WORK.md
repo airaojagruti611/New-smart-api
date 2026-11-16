@@ -82,11 +82,11 @@ Done in `app/exit_decision.py` (pure, `tests/test_exit_decision.py`) + worker `r
 - [ ] Learning buckets add IV / OI / bid-ask / volume dimensions; ICARE correlation input (S–M)
 
 ### E. Portfolio Intelligence (doc ~5460–5720)
-- [ ] Breadth upgrade: data freshness + coverage, (A−D)/(A+D), 1/5/15-min and sector breadth, divergence (M)
-- [ ] Volatility-regime classifier (low / normal / high / extreme vs own history; VIX, IV, realised vol) (M)
-- [ ] Recommender snapshot APPROVE / REDUCE_SIZE / WAIT / REJECT with reason codes, dynamic position count, deployable capital (M)
-- [ ] Streamlit "Portfolio Intelligence" panel (M)
-- [ ] Historical intelligence: analogues, walk-forward validation, calibration, drift monitor (L)
+- [x] Breadth upgrade: data freshness + coverage, (A−D)/(A+D), 1/5/15-min and sector breadth, divergence (M) — `app/portfolio_intel/breadth.py` → `md:portfolio:breadth:latest`
+- [x] Volatility-regime classifier (low / normal / high / extreme vs own history; VIX, IV, realised vol) (M) — `app/portfolio_intel/volatility.py` → `md:vol:regime:latest` (`risk_multiplier`, `allow_new_entries`, `min_score` for risk sizing)
+- [x] Recommender snapshot APPROVE / REDUCE_SIZE / WAIT / REJECT with reason codes, dynamic position count, deployable capital (M) — `app/portfolio_intel/recommender.py`, worker `run_portfolio_intel.py` → `md:portfolio:intel:latest` / `md:portfolio:intel:stream`
+- [x] Streamlit "Portfolio Intelligence" panel (M) — `app/portfolio_intel/panel.py`
+- [x] Historical intelligence: analogues, walk-forward validation, calibration, drift monitor (L) — `app/portfolio_intel/historical.py`, `scripts/portfolio_intel_report.py` → `md:portfolio:intel:model` (gives real answers only once closed trades and archived intel snapshots build up; India VIX is not subscribed yet, so VIX is optional)
 
 ### F. AI Trade Journal (doc ~5723–5989)
 - [ ] Record premium path with timestamps of max/min, bid/ask/depth snapshots, indicator context, post-exit observation window (M–L)

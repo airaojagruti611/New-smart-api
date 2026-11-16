@@ -459,6 +459,15 @@ LAYERS = [
                                "underlying / sector / side, utilization %, ICARE limit-breach flags",
             },
             {
+                "name": "Module 21: Portfolio Intelligence (breadth, vol regime, recommender)",
+                "worker": "run_portfolio_intel.py",
+                "streams": ["md:portfolio:intel:stream"],
+                "latest_prefix": None,
+                "latest_key": "md:portfolio:intel:latest",
+                "description": "Breadth with coverage (A/D, 1/5/15m, sectors, divergence), volatility regime "
+                               "md:vol:regime:latest, APPROVE/REDUCE_SIZE/WAIT/REJECT + position count",
+            },
+            {
                 "name": "Module 22: Trade Journal Engine (paper)",
                 "worker": "run_trade_journal.py",
                 "streams": ["md:journal"],
@@ -548,6 +557,7 @@ MAX_AGE_SEC_BY_WORKER = {
     "run_trade_journal.py": None,
     "run_circuit_breaker.py": 60,
     "run_portfolio_exposure.py": 60,
+    "run_portfolio_intel.py": 60,
     "run_slippage_estimator.py": None,        # event-driven: only on ICARE approvals
     "run_addons.py": 150,
 }

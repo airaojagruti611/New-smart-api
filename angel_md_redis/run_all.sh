@@ -165,6 +165,8 @@ start "circuit_breaker" python3 run_circuit_breaker.py
 # Module 19 Slippage Estimator (advisory) + Module 21 Portfolio Exposure Monitor
 start "slippage" python3 run_slippage_estimator.py
 start "exposure" python3 run_portfolio_exposure.py
+# Portfolio Intelligence: breadth + volatility regime (md:vol:regime:latest) + APPROVE/REDUCE_SIZE/WAIT/REJECT
+start "portfolio_intel" python3 run_portfolio_intel.py
 
 # 3h) Capital alloc: regime bias + strike -> sized CALL/PUT notional
 start "capital_alloc" python3 run_capital_alloc.py

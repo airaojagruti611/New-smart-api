@@ -93,6 +93,8 @@ STREAMS: Dict[str, Tuple[str, str, int]] = {
     "greeks_change": ("md:greeks_change:signal", "arch-greeks-change-1", 2000),
     # Capital allocation (run_capital_alloc.py) — sized CALL/PUT notional
     "capital_alloc": ("md:capital:alloc", "arch-capital-alloc-1", 2000),
+    # Module 21 Portfolio Intelligence snapshots (point-in-time market state for the offline as-of join)
+    "portfolio_intel": ("md:portfolio:intel:stream", "arch-portfolio-intel-1", 500),
     # To archive a NEW stream: add one line here
     #   "<name>": ("<redis stream>", "arch-<name>-1", <batch_size>),
     # (consumer names must stay stable so restarts resume from the last ACK).
