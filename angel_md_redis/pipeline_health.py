@@ -457,6 +457,16 @@ LAYERS = [
                 "description": "Paper entries from ICARE APPROVED, MFE/MAE, SL/target/time/EOD exits, bucket stats",
             },
             {
+                "name": "Module 20: AI Trade Journal Engine",
+                "worker": "run_journal_engine.py",
+                "streams": ["md:journal:learning"],
+                "latest_prefix": "md:journal:report:*",
+                "latest_key": "md:journal:engine:latest",
+                "description": "Premium path + snapshots (SQLite), counterfactual SL/TSL replay, exit probabilities, "
+                               "recommendations (paper test / approve via CLI; never auto-applied)",
+                "sample_fields": ["open_trades", "post_exit_watch", "db_errors", "model_version"],
+            },
+            {
                 "name": "Paper Tracker (strike select)",
                 "worker": "run_paper_tracker.py",
                 "streams": ["md:journal:outcome"],
@@ -535,6 +545,7 @@ MAX_AGE_SEC_BY_WORKER = {
     "run_order_executor.py": None,
     "run_adaptive_tsl.py": None,
     "run_trade_journal.py": None,
+    "run_journal_engine.py": 60,              # heartbeat key every JE_SNAPSHOT_SEC
     "run_circuit_breaker.py": 60,
     "run_portfolio_exposure.py": 60,
     "run_slippage_estimator.py": None,        # event-driven: only on ICARE approvals
