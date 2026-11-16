@@ -25,6 +25,20 @@ SLIPPAGE_JOIN_WINDOW_SEC before the command) -> estimation error, and the bucket
   Key    : md:slippage:by_source:{icare id}    (JSON, TTL) estimate for the fill join
   Key    : md:slippage:calib:{bucket}          {bias_pct, status, flag, n, ...} current calibration
   Key    : md:slippage:calib:stats:{bucket}    {n, errors[]} model errors (% of reference)
+
+EXIT side (app/slippage_exit.py): consumes md:exec:exit_request (own group) and, at the moment of
+the request, estimates the SELL down the bid ladder for the requested units (reference = best bid;
+stale / missing / crossed quote -> recorded with estimate_available=false, never joined). Executor
+exit reports (md:exec EXIT_REPORT, and md:exec:exit_fill in paper / live; de-duplicated by the
+executor's exit_id) are joined by position trade_id + request ts_ms (= the report's signal_ts_ms),
+else the position's latest exit estimate within SLIPPAGE_EXIT_JOIN_WINDOW_SEC -> md:slippage:fill_error
+(kind=EXIT, side=SELL) and the SELL bucket is recalibrated. Urgent exits (EMERGENCY policy, breaker /
+data-stale / forced) use their own '|URGENT' bucket.
+
+  Stream : md:slippage:estimate                 exit rows carry side=SELL, kind=EXIT, trade_id
+  Key    : md:slippage:exit:{trade_id}:{request ts_ms}   (JSON, TTL) exit estimate for the join
+  Key    : md:slippage:exit:latest:{trade_id}             (JSON, TTL) the position's latest exit estimate
+  Key    : md:slippage:exit:joined:{exit_id}              (TTL) an exit report already joined
 """
 
 from __future__ import annotations
@@ -40,12 +54,17 @@ from app.logging_setup import setup_logger
 from app.order_executor.market import quote_from_bidask
 from app.slippage_calibration import CalibrationConfig, bucket_key, join_fill, recalibrate, update_stats
 from app.slippage_estimator import SlippagePolicy, estimate_slippage, evaluate_execution, round_trip_cost
+from app.slippage_exit import ESTIMATED, ExitSlippageConfig, build_exit_estimate, join_exit_fill
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 IN_STREAM = os.getenv("STREAM_ICARE", "md:icare")
 EXEC_STREAM = os.getenv("STREAM_EXEC", "md:exec")
 OUT_STREAM = os.getenv("STREAM_SLIPPAGE", "md:slippage:estimate")
 ERROR_STREAM = os.getenv("STREAM_SLIPPAGE_FILL_ERROR", "md:slippage:fill_error")
+EXIT_REQ_STREAM = os.getenv("STREAM_EXEC_EXIT_REQUEST", "md:exec:exit_request")
+EXIT_FILL_STREAM = os.getenv("STREAM_EXEC_EXIT_FILL", "md:exec:exit_fill")
+EXIT_PREFIX = os.getenv("SLIPPAGE_EXIT_PREFIX", "md:slippage:exit:")
+EXIT_TTL_SEC = int(os.getenv("SLIPPAGE_EXIT_TTL_SEC", "86400"))
 OUT_MAXLEN = int(os.getenv("STREAM_MAXLEN_SLIPPAGE", "100000"))
 LATEST_PREFIX = os.getenv("SLIPPAGE_LATEST_PREFIX", "md:slippage:latest:")
 BY_SOURCE_PREFIX = os.getenv("SLIPPAGE_BY_SOURCE_PREFIX", "md:slippage:by_source:")
@@ -65,6 +84,7 @@ CALIB = CalibrationConfig(
     holdout=float(os.getenv("SLIPPAGE_CALIB_HOLDOUT", "0.3")),
     max_bias_pct=float(os.getenv("SLIPPAGE_CALIB_MAX_BIAS_PCT", "2.0")),
 )
+EXIT_CFG = ExitSlippageConfig.from_env()
 
 log = setup_logger("slippage_estimator")
 
@@ -218,6 +238,11 @@ def handle_fill(r, fields: dict, now_ms: int) -> Optional[dict]:
     rec = join_fill(est, report, CALIB)
     if rec is None:
         return None
+    return record_error(r, rec, now_ms)
+
+
+def record_error(r, rec: dict, now_ms: int) -> dict:
+    """Append a joined fill's model error to its bucket, recalibrate, publish md:slippage:fill_error."""
     bucket = rec["bucket"]
     stats = update_stats(_load_json(r, f"{STATS_PREFIX}{bucket}"), rec["model_error_pct"], CALIB)
     current = _load_json(r, f"{CALIB_PREFIX}{bucket}")
@@ -232,25 +257,118 @@ def handle_fill(r, fields: dict, now_ms: int) -> Optional[dict]:
                model_flag=cal.get("flag", ""))
     r.xadd(ERROR_STREAM, {k: "" if v is None else str(v) for k, v in rec.items()}, maxlen=OUT_MAXLEN,
            approximate=True)
-    log.info("FILL_JOIN trade=%s tsym=%s bucket=%s est=%s actual=%s err=%s n=%s calib=%s bias=%s flag=%s",
-             rec["trade_id"], rec["tradingsymbol"], bucket, rec["estimated_slippage_per_unit"],
-             rec["actual_slippage_per_unit"], rec["error_per_unit"], stats["n"], cal["status"], cal["bias_pct"],
-             cal.get("flag"))
+    log.info("FILL_JOIN kind=%s trade=%s tsym=%s bucket=%s est=%s actual=%s err=%s n=%s calib=%s bias=%s flag=%s",
+             rec.get("kind", "ENTRY"), rec["trade_id"], rec["tradingsymbol"], bucket,
+             rec["estimated_slippage_per_unit"], rec["actual_slippage_per_unit"], rec["error_per_unit"], stats["n"],
+             cal["status"], cal["bias_pct"], cal.get("flag"))
     if cal.get("flag"):
         log.warning("SLIPPAGE_MODEL_%s bucket=%s mean_error_pct=%s n=%s", cal["flag"], bucket,
                     cal["mean_error_pct"], cal["n"])
     return rec
 
 
+# ── exit (SELL) side ──
+
+def _msg_ms(msg_id: Optional[str]) -> int:
+    try:
+        return int(str(msg_id).split("-", 1)[0])
+    except (TypeError, ValueError):
+        return 0
+
+
+def handle_exit_request(r, fields: dict, now_ms: int, msg_id: Optional[str] = None) -> Optional[dict]:
+    """
+    Estimate one md:exec:exit_request at request time (SELL down the bid ladder). None when it is
+    not an exit of anything (no trade_id / contract / qty). A stale / missing quote is still
+    published, with estimate_available=false, so the fill join can tell "no estimate" from "lost".
+    """
+    tid = str(fields.get("trade_id") or "").strip()
+    tsym = str(fields.get("tradingsymbol") or "").strip().upper()
+    if not tid or not tsym or not (_f(fields.get("qty")) or 0) > 0:
+        return None
+    req = dict(fields)
+    if not _f(req.get("ts_ms")):
+        req["ts_ms"] = str(_msg_ms(msg_id) or now_ms)
+    q = quote_from_bidask(_load_json(r, f"{BIDASK_PREFIX}{tsym}"))
+    est = build_exit_estimate(req, q, now_ms, cfg=EXIT_CFG, calib_cfg=CALIB)
+    if est["bucket"]:
+        cal = load_calibration(r, est["bucket"])
+        if cal:   # re-run with the bucket's accepted bias
+            est = build_exit_estimate(req, q, now_ms, calib=cal, cfg=EXIT_CFG, calib_cfg=CALIB)
+    est["source_id"] = msg_id or ""
+    doc = json.dumps(est, separators=(",", ":"))
+    r.xadd(OUT_STREAM, {"ts_ms": str(now_ms), "symbol": est["symbol"], "tradingsymbol": tsym, "side": "SELL",
+                        "kind": "EXIT", "trade_id": tid, "status": str(est["status"]),
+                        "decision": str(est["decision"] or ""), "data": doc}, maxlen=OUT_MAXLEN, approximate=True)
+    r.set(f"{EXIT_PREFIX}{tid}:{est['request_ts_ms']}", doc, ex=EXIT_TTL_SEC)
+    r.set(f"{EXIT_PREFIX}latest:{tid}", doc, ex=EXIT_TTL_SEC)
+    log.info("EXIT_ESTIMATE trade=%s tsym=%s status=%s class=%s qty=%s bid=%s vwap=%s exp_slip=%s bucket=%s bias=%s",
+             tid, tsym, est["status"], est["urgency_class"], est["qty"], est["reference_bid"],
+             (est["exit"] or {}).get("vwap"), est["expected_slippage_per_unit"], est["bucket"],
+             est["calibration_bias_pct"])
+    return est
+
+
+def find_exit_estimate(r, report: dict) -> dict:
+    """Exit estimate by position trade_id + request time (the report's signal_ts_ms), else the latest in the window."""
+    tid = str(report.get("trade_id") or "")
+    if not tid:
+        return {}
+    sig = int(_f(report.get("signal_ts_ms")) or 0)
+    if sig:
+        est = _load_json(r, f"{EXIT_PREFIX}{tid}:{sig}")
+        if est:
+            return est
+    est = _load_json(r, f"{EXIT_PREFIX}latest:{tid}")
+    recv = _f(report.get("received_ms"))
+    ts = _f(est.get("request_ts_ms")) or _f(est.get("ts_ms"))
+    if est and recv and ts and recv - EXIT_CFG.join_window_ms <= ts <= recv + 5000:
+        return est
+    return {}
+
+
+def handle_exit_fill(r, fields: dict, now_ms: int) -> Optional[dict]:
+    """
+    Executor exit report (md:exec EXIT_REPORT or md:exec:exit_fill) -> SELL fill error + bucket
+    recalibration. None when unfilled, already joined, unmatched, or the estimate was unavailable.
+    """
+    if str(fields.get("event") or "EXIT_REPORT") != "EXIT_REPORT":
+        return None
+    if not (_f(fields.get("filled_qty")) or 0) > 0 or not _f(fields.get("avg_price")):
+        return None
+    xid = str(fields.get("exit_id") or "")
+    done_key = f"{EXIT_PREFIX}joined:{xid}" if xid else ""
+    if done_key and r.get(done_key):
+        return None              # the same report arrives on md:exec and on md:exec:exit_fill
+    est = find_exit_estimate(r, fields)
+    if not est:
+        log.info("EXIT_JOIN_MISS exit=%s trade=%s tsym=%s signal_ts=%s", xid, fields.get("trade_id"),
+                 fields.get("tradingsymbol"), fields.get("signal_ts_ms"))
+        return None
+    if done_key:
+        r.set(done_key, "1", ex=EXIT_TTL_SEC)
+    if not est.get("estimate_available") or est.get("status") not in ESTIMATED:
+        log.info("EXIT_NO_ESTIMATE exit=%s trade=%s status=%s (fill not joined)", xid, fields.get("trade_id"),
+                 est.get("status"))
+        return None
+    rec = join_exit_fill(est, fields, CALIB)
+    if rec is None:
+        return None
+    return record_error(r, rec, now_ms)
+
+
 def main():
     r = redis.from_url(REDIS_URL, decode_responses=True)
     ensure_group(r, IN_STREAM, GROUP)
     ensure_group(r, EXEC_STREAM, GROUP)
-    log.info("START reading %s + %s, writing %s + %s + %s* (policy=%s calib=%s)", IN_STREAM, EXEC_STREAM,
-             OUT_STREAM, ERROR_STREAM, LATEST_PREFIX, POLICY, CALIB)
+    ensure_group(r, EXIT_REQ_STREAM, GROUP)
+    ensure_group(r, EXIT_FILL_STREAM, GROUP)
+    log.info("START reading %s + %s + %s + %s, writing %s + %s + %s* + %s* (policy=%s calib=%s exit=%s)",
+             IN_STREAM, EXEC_STREAM, EXIT_REQ_STREAM, EXIT_FILL_STREAM, OUT_STREAM, ERROR_STREAM, LATEST_PREFIX,
+             EXIT_PREFIX, POLICY, CALIB, EXIT_CFG)
+    streams = {IN_STREAM: ">", EXEC_STREAM: ">", EXIT_REQ_STREAM: ">", EXIT_FILL_STREAM: ">"}
     while True:
-        resp = r.xreadgroup(groupname=GROUP, consumername=CONSUMER, streams={IN_STREAM: ">", EXEC_STREAM: ">"},
-                            count=200, block=2000)
+        resp = r.xreadgroup(groupname=GROUP, consumername=CONSUMER, streams=streams, count=200, block=2000)
         if not resp:
             continue
         for stream, msgs in resp:
@@ -260,7 +378,14 @@ def main():
                 try:
                     now = int(time.time() * 1000)
                     if stream == EXEC_STREAM:
-                        handle_fill(r, fields, now)
+                        if str(fields.get("event") or "") == "EXIT_REPORT":
+                            handle_exit_fill(r, fields, now)
+                        else:
+                            handle_fill(r, fields, now)
+                    elif stream == EXIT_REQ_STREAM:
+                        handle_exit_request(r, fields, now, msg_id=msg_id)
+                    elif stream == EXIT_FILL_STREAM:
+                        handle_exit_fill(r, fields, now)
                     else:
                         handle_message(r, fields, now, msg_id=msg_id)
                 except Exception as e:  # one bad message must not stop the worker

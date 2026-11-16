@@ -109,3 +109,7 @@ Done in `app/exit_decision.py` (pure, `tests/test_exit_decision.py`) + worker `r
 - [ ] Check that the SNAP_QUOTE feed fills `upper_circuit_limit` / `lower_circuit_limit` (add-on 1)
 - [ ] Decide whether to enable `CB_EMERGENCY_EXIT=1` and `ICARE_VOL_RISK_BASELINE_PCT` (both off by default)
 - [ ] Add critical worker streams to `CB_HEARTBEAT_STREAMS` once you know which run steadily
+
+## Integration (2026-11-17)
+
+- [x] Slippage: exit (SELL) estimates at `md:exec:exit_request` (reference = bid; stale quote = no estimate), joined to executor exit reports (`md:exec` EXIT_REPORT / `md:exec:exit_fill`) -> `md:slippage:fill_error` kind=EXIT + SELL calibration buckets; urgent exits in separate `|URGENT` buckets — `app/slippage_exit.py`, `run_slippage_estimator.py`
