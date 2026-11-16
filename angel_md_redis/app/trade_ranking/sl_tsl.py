@@ -31,6 +31,13 @@ def propose_tsl(snap: Snapshot, side: str, cfg: TSLConfig) -> Tuple[float, str]:
     return select_tsl_pct(trend, vol, band, snap.dte, gamma_component(snap.gamma, snap.spot, cfg), snap.sideways, cfg)
 
 
+def trend_vol(snap: Snapshot, side: str, cfg: TSLConfig) -> Tuple[str, str]:
+    """(trend label, volatility band) from Module 18's own Step 1 / Step 2 scorers."""
+    _, band, _, _ = volatility_score(snap, cfg)
+    _, trend, _, _ = trend_strength(snap, side, cfg)
+    return trend, band
+
+
 def tsl_quality(expected_gain_pct: Optional[float], initial_sl_pct: Optional[float],
                 tsl_pct: Optional[float], cfg: RankConfig) -> Optional[float]:
     if expected_gain_pct is None:

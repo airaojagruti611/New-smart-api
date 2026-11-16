@@ -54,14 +54,24 @@ def hist_score(shr_wr: float, shr_exp_pct: float, scale: float = EXP_SCALE_PCT) 
     return round(0.5 * wr_part + 0.5 * exp_part, 2)
 
 
-def usable(row: Dict[str, str]) -> bool:
+def usable(row: Dict[str, str], key_field: str = "bucket_key") -> bool:
     if str(row.get("excluded_from_stats", "")).lower() == "true":
         return False
-    return _f(row.get("pnl_pct")) is not None and bool(row.get("bucket_key"))
+    return _f(row.get("pnl_pct")) is not None and bool(row.get(key_field))
 
 
-def compute_stats(rows: Iterable[Dict[str, str]], prior_n: float = PRIOR_N) -> Dict[str, BucketStats]:
-    good: List[Dict[str, str]] = [r for r in rows if usable(r)]
+def compute_all_stats(rows: Iterable[Dict[str, str]], prior_n: float = PRIOR_N) -> Dict[str, BucketStats]:
+    """4-part bucket_key stats + 8-part bucket_key_ext stats (IV/OI/spread/volume) in one map.
+    Old rows without bucket_key_ext only feed the 4-part buckets."""
+    rows = list(rows)
+    out = compute_stats(rows, prior_n)
+    out.update(compute_stats(rows, prior_n, key_field="bucket_key_ext"))
+    return out
+
+
+def compute_stats(rows: Iterable[Dict[str, str]], prior_n: float = PRIOR_N,
+                  key_field: str = "bucket_key") -> Dict[str, BucketStats]:
+    good: List[Dict[str, str]] = [r for r in rows if usable(r, key_field)]
     if not good:
         return {}
     N = len(good)
@@ -69,7 +79,7 @@ def compute_stats(rows: Iterable[Dict[str, str]], prior_n: float = PRIOR_N) -> D
     g_exp = sum(_f(r["pnl_pct"]) for r in good) / N
     groups: Dict[str, List[Dict[str, str]]] = {}
     for r in good:
-        groups.setdefault(r["bucket_key"], []).append(r)
+        groups.setdefault(r[key_field], []).append(r)
     out: Dict[str, BucketStats] = {}
     for key, rs in groups.items():
         n = len(rs)

@@ -32,6 +32,7 @@ GATE_REASONS = {
     "direction": "DIRECTION_CONFLICT",
     "ev": "NEGATIVE_EV",
     "ev_min": "LOW_EV",
+    "trend_vol": "WEAK_TREND_HIGH_VOL",
 }
 
 
@@ -70,7 +71,22 @@ def hard_gates(
     g["direction"] = not direction_conflict
     g["ev"] = ev_per_lot is not None and ev_per_lot > 0
     g["ev_min"] = ev_per_risk is not None and ev_per_risk >= cfg.profile.min_ev_r
+    g["trend_vol"], tv_flag = trend_vol_gate(c, cfg)
+    if tv_flag:
+        flags.append(tv_flag)
     return g, flags
+
+
+def trend_vol_gate(c: Candidate, cfg: RankConfig) -> Tuple[bool, str]:
+    """(passed, flag). Weak trend AND high volatility -> NO TRADE (never a wider SL).
+    Either input unknown -> passes, flagged TREND_VOL_UNCHECKED."""
+    if not cfg.veto_weak_trend_high_vol:
+        return True, ""
+    trend = (c.trend_strength or "").strip().upper()
+    vol = (c.volatility_band or "").strip().upper()
+    if trend in ("", "UNKNOWN") or vol in ("", "UNKNOWN"):
+        return True, "TREND_VOL_UNCHECKED"
+    return not (trend in cfg.veto_trend_labels and vol in cfg.veto_vol_bands), ""
 
 
 def failed_reasons(gates: Dict[str, bool]) -> List[str]:

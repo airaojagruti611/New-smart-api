@@ -74,12 +74,12 @@ Done in `app/exit_decision.py` (pure, `tests/test_exit_decision.py`) + worker `r
 - [ ] Slippage: join estimate to actual fill → estimation error + recalibration (M)
 
 ### D. Greeks regime, trade structuring, signals (doc ~1046–2675)
-- [ ] Greeks Phase 4 **Markdown** (put delta ↑, call delta collapse, put OI ↑) (M)
-- [ ] 4-phase weighted scoring matrix + outputs (accumulation probability, breakout readiness, trend strength, exit readiness) + Greeks Participation Score (M)
-- [ ] Trade Structuring rejects: confidence < 60, expected move < 0.5 %, delta > 0.85, IV too high; strike tier by move (>1.5 % ITM, >0.5 % ATM); SL below structure level (S–M)
-- [ ] Vacuum-zone publisher for the Expected Move ×0.4 multiplier (currently always None) (M)
-- [ ] Volume-weakening exit; market-breadth gate at entry; Trade Ranking NO_TRADE veto on weak trend / high vol (S each)
-- [ ] Learning buckets add IV / OI / bid-ask / volume dimensions; ICARE correlation input (S–M)
+- [x] Greeks Phase 4 **Markdown** (put delta ↑, call delta collapse, put OI ↑) (M) — `app/greeks_regime.py` (`markdown_rule`, MARKDOWN regime), `run_greeks_regime.py` → `md:greeks:regime:latest:{SYM}`
+- [x] 4-phase weighted scoring matrix + outputs (accumulation probability, breakout readiness, trend strength, exit readiness) + Greeks Participation Score (M) — `app/greeks_regime.py`; GPS adjusts Expected Move confidence (`confidence_adjusted` in `md:expected_move:latest:{SYM}`)
+- [x] Trade Structuring rejects: confidence < 60, expected move < 0.5 %, delta > 0.85, IV too high; strike tier by move (>1.5 % ITM, >0.5 % ATM); SL below structure level (S–M) — `app/trade_structuring.py`, wired in `run_strike_select.py` (`TRADE_STRUCT_MODE=enforce|shadow|off`, `ts_*` fields)
+- [x] Vacuum-zone publisher for the Expected Move ×0.4 multiplier (currently always None) (M) — `app/vacuum_zone.py`, `run_vacuum_zone.py` → `md:vacuum:latest:{SYM}`, read by `run_expected_move.py`
+- [x] Volume-weakening exit; market-breadth gate at entry; Trade Ranking NO_TRADE veto on weak trend / high vol (S each) — `app/volume_weakening.py` → `md:exit:volume_weakening` (+`:latest:{SYM}`, published by `run_volume_analyzer.py`; exit aggregator still has to consume it); `breadth_gate` in `app/entry_trigger.py` (`ENTRY_BREADTH_GATE=oppose|strict|off`); `trend_vol` gate `WEAK_TREND_HIGH_VOL` in `app/trade_ranking/portfolio.py`
+- [x] Learning buckets add IV / OI / bid-ask / volume dimensions; ICARE correlation input (S–M) — `app/learning_keys.py` (`bucket_key_ext`, 4-part keys unchanged), `app/correlation.py` + `run_correlation.py` → `md:correlation:latest:{SYM}` (ICARE not yet reading it)
 
 ### E. Portfolio Intelligence (doc ~5460–5720)
 - [x] Breadth upgrade: data freshness + coverage, (A−D)/(A+D), 1/5/15-min and sector breadth, divergence (M) — `app/portfolio_intel/breadth.py` → `md:portfolio:breadth:latest`

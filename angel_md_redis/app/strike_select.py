@@ -8,7 +8,7 @@ from typing import Mapping, Optional, Sequence
 import pandas as pd
 
 from .greeks_change import reprice_option
-from .learning_keys import bucket_key, delta_band, em_bucket, strike_bucket
+from .learning_keys import bucket_key, delta_band, em_bucket, ext_bucket_key, ext_dims, strike_bucket
 from .logging_setup import setup_logger
 from .scripmaster import build_atm_option_tokens
 
@@ -412,12 +412,20 @@ def score_strike(
     hist = None
     bkey = bucket_key(ctx.regime, em_bucket(ctx.em_pct), sb, delta_band(base.delta))
     if ctx.use_learning and ctx.learning_stats:
-        st = ctx.learning_stats.get(bkey)
-        try:
-            if st and int(st.get("n", 0)) >= ctx.learn_min_samples and st.get("hist_score") is not None:
-                hist = _clip(float(st["hist_score"]))
-        except Exception:
-            hist = None
+        dims = ext_dims(base.iv, base.oi, base.spread_pct, base.volume)
+        ekey = ext_bucket_key(bkey, dims["iv_bucket"], dims["oi_bucket"],
+                              dims["spread_bucket"], dims["volume_bucket"])
+        # Prefer the extended (IV/OI/bid-ask/volume) bucket once it has enough samples.
+        for key in (ekey, bkey):
+            st = ctx.learning_stats.get(key)
+            try:
+                if st and int(st.get("n", 0)) >= ctx.learn_min_samples and st.get("hist_score") is not None:
+                    hist = _clip(float(st["hist_score"]))
+                    if key == ekey:
+                        reasons.append("extended learning bucket")
+                    break
+            except Exception:
+                hist = None
     if hist is not None:
         score = (1.0 - cfg.w_learn) * (num / den) + cfg.w_learn * hist  # others renormalised
         reasons.append(f"historical bucket score {hist:.0f}")
@@ -496,6 +504,22 @@ def build_candidates(
             live_bidask=bool(q.get("live_bidask")), data_age_sec=f(q, "data_age_sec"),
         ))
     return out
+
+
+def with_best(res: StrikeSelectResult, cand: "StrikeCandidate") -> StrikeSelectResult:
+    """Same result re-pointed at another eligible candidate (Trade Structuring strike tier)."""
+    if res.best is None or cand is res.best:
+        return res
+    n = int(round((cand.strike - res.atm) / res.step)) if res.step > 0 else 0
+    k = n if res.side == "CE" else -n
+    mode = "atm" if k == 0 else (f"otm{k}" if k > 0 else f"itm{-k}")
+    others = tuple(c for c in res.top3 if c is not cand)
+    return replace(
+        res, strike=cand.strike, token=cand.token, tradingsymbol=cand.tradingsymbol, mode=mode,
+        strike_score=cand.score, confidence=cand.confidence, reasons=cand.reasons,
+        delta_band=cand.delta_band, strike_bucket=cand.strike_bucket, best=cand,
+        top3=(cand,) + others,
+    )
 
 
 def top3_json(res: StrikeSelectResult) -> str:

@@ -76,6 +76,10 @@ class Candidate:
     # Names of inputs the runner found stale (critical ones -> DATA_INSUFFICIENT)
     stale: FrozenSet[str] = frozenset()
     sector: str = ""
+    # Module 18 trend strength (WEAK / MODERATE / STRONG / EXPLOSIVE / UNKNOWN) and
+    # volatility band (LOW / MEDIUM / HIGH / UNKNOWN) for the weak-trend + high-vol veto.
+    trend_strength: Optional[str] = None
+    volatility_band: Optional[str] = None
 
 
 @dataclass(frozen=True)

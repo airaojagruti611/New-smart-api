@@ -92,6 +92,11 @@ class RankConfig:
     min_liquidity: float = 70.0
     max_spread_pct: float = 3.0
     circuit_band_pct: float = 1.0
+    # Dynamic SL logic (doc "Trend = Weak ... Volatility = High -> Decision = NO TRADE
+    # rather than trying to compensate with a wider SL"): hard veto, env RANK_VETO_WEAK_HIGH_VOL.
+    veto_weak_trend_high_vol: bool = True
+    veto_trend_labels: Tuple[str, ...] = ("WEAK",)
+    veto_vol_bands: Tuple[str, ...] = ("HIGH", "EXTREME")
     # R14 portfolio filter
     max_per_sector: int = 1
     # R15 reasons / warnings thresholds

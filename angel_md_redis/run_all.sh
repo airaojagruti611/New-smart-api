@@ -184,6 +184,10 @@ start "addons" python3 run_addons.py
 # 3i) Expected move (Module 8) + Greeks change (Module 9)
 start "expected_move" python3 run_expected_move.py
 start "greeks_change" python3 run_greeks_change.py
+# 3i2) Greeks regime (4-phase matrix + participation), vacuum zones (EM x0.4 input), ICARE correlation input
+start "greeks_regime" python3 run_greeks_regime.py
+start "vacuum_zone" python3 run_vacuum_zone.py
+start "correlation" python3 run_correlation.py
 
 # 4) One parquet archiver: Angel One + all layer streams -> data_lake/stream=.../dt=YYYY-MM-DD/...
 start "arch_layers" python3 run_archiver_layers.py all

@@ -12,6 +12,31 @@ _BEARISH_VOLUME = frozenset({"Bearish Volume", "Strong Bearish Volume"})
 _CALL_LEVELS = frozenset({"P", "R1", "R2"})
 _PUT_LEVELS = frozenset({"P", "S1", "S2"})
 
+# Market Breadth gate (Greeks Analyzer "Final Trading Logic": Entry needs
+# Market Breadth = Bullish for BUY CALL; bearish mirror for BUY PUT).
+#   strict : CALL needs BULLISH, PUT needs BEARISH (missing/stale breadth fails)
+#   oppose : CALL blocked only in BEARISH, PUT only in BULLISH (NEUTRAL and
+#            missing breadth pass — breadth spec section 4 allocates 50/50
+#            in a neutral regime, so neutral is tradeable)
+#   off    : not evaluated
+BREADTH_MODES = ("strict", "oppose", "off")
+
+
+def breadth_gate(signal: str, breadth: Optional[str], mode: str = "oppose") -> tuple[bool, str]:
+    """(passed, reason when failed). signal is "BUY CALL" / "BUY PUT"."""
+    m = (mode or "oppose").strip().lower()
+    if m == "off" or breadth is None:
+        return True, ""
+    b = (breadth or "").strip().upper()
+    want, against = ("BULLISH", "BEARISH") if signal == "BUY CALL" else ("BEARISH", "BULLISH")
+    if m == "strict":
+        if b != want:
+            return False, f"breadth_fail({b or 'na'})"
+        return True, ""
+    if b == against:
+        return False, f"breadth_fail({b})"
+    return True, ""
+
 
 @dataclass(frozen=True)
 class EntryTriggerResult:
@@ -78,10 +103,14 @@ def entry_trigger(
     oi_support: Optional[float] = None,
     greeks_phase_ce: str = "",
     greeks_phase_pe: str = "",
+    market_breadth: Optional[str] = None,
+    breadth_mode: str = "oppose",
 ) -> EntryTriggerResult:
     """
     Module 1 (ST + EMA + pivot) is computed independently of confirmation
-    gates (HTF, volume, OI, Greeks MARKUP). Final BUY requires both.
+    gates (HTF, volume, OI, Greeks MARKUP, market breadth). Final BUY requires both.
+    market_breadth=None skips the breadth gate (legacy callers); the runner
+    passes "" for missing / stale breadth so strict mode fails it.
     """
     htf = (htf_bias or "").strip().upper()
     bias = (st_bias or "").strip().upper()
@@ -132,6 +161,9 @@ def entry_trigger(
             fails.append(f"oi_positioning_fail({oi_pos or 'na'})")
         if not greeks_call_ok:
             fails.append(f"greeks_phase_fail(phase_ce={gp_ce or 'na'})")
+        b_ok, b_reason = breadth_gate("BUY CALL", market_breadth, breadth_mode)
+        if not b_ok:
+            fails.append(b_reason)
         if not fails:
             out_strength = m1_strength
             if vol.startswith("Strong"):
@@ -168,6 +200,9 @@ def entry_trigger(
             fails.append(f"oi_positioning_fail({oi_pos or 'na'})")
         if not greeks_put_ok:
             fails.append(f"greeks_phase_fail(phase_pe={gp_pe or 'na'})")
+        b_ok, b_reason = breadth_gate("BUY PUT", market_breadth, breadth_mode)
+        if not b_ok:
+            fails.append(b_reason)
         if not fails:
             out_strength = m1_strength
             if vol.startswith("Strong"):
