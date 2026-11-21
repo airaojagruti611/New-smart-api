@@ -71,6 +71,8 @@ from app.order_executor.engine import (
 )
 from app.order_executor import exit_engine as X
 from app.order_executor.market import Quote, quote_from_bidask
+from app.redis_store import ensure_group, load_json_dict
+from app.utils import safe_float
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 EXEC_MODE = os.getenv("EXEC_MODE", "shadow").strip().lower()
@@ -115,34 +117,6 @@ CFG = ExecConfig.from_env()
 RATES = load_rates()
 
 log = setup_logger("order_executor")
-
-
-def ensure_group(r, stream: str, group: str) -> None:
-    try:
-        r.xgroup_create(stream, group, id="0", mkstream=True)
-    except redis.exceptions.ResponseError as e:
-        if "BUSYGROUP" not in str(e):
-            raise
-
-
-def _f(v) -> Optional[float]:
-    try:
-        if v is None or v == "":
-            return None
-        return float(v)
-    except Exception:
-        return None
-
-
-def _load_json(r, key: str) -> dict:
-    raw = r.get(key)
-    if not raw:
-        return {}
-    try:
-        data = json.loads(raw)
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
 
 
 def _flat(d: dict) -> Dict[str, str]:
@@ -206,12 +180,12 @@ class ExecutorRunner:
 
     # ── context ──
     def quote(self, tsym: str) -> Optional[Quote]:
-        return quote_from_bidask(_load_json(self.r, f"{BIDASK_PREFIX}{tsym}"))
+        return quote_from_bidask(load_json_dict(self.r, f"{BIDASK_PREFIX}{tsym}"))
 
     def positions(self) -> List[dict]:
         out = []
         for key in self.r.scan_iter(match=f"{POSITION_OPEN_PREFIX}*", count=500):
-            doc = _load_json(self.r, key)
+            doc = load_json_dict(self.r, key)
             if doc and "trade_id" in doc:
                 out.append(doc)
         return out
@@ -224,15 +198,15 @@ class ExecutorRunner:
             # the journal mirrors this approval immediately in shadow mode — not a competing position
             positions = [p for p in positions if not (
                 str(p.get("tradingsymbol") or "").upper() == cmd["tradingsymbol"]
-                and int(_f(p.get("entry_ts_ms")) or 0) >= cmd["signal_ts_ms"] - 1000)]
+                and int(safe_float(p.get("entry_ts_ms")) or 0) >= cmd["signal_ts_ms"] - 1000)]
         others = {tid: sym for tid, sym in (self.r.hgetall(ACTIVE_KEY) or {}).items() if tid != st.trade_id}
-        account = _load_json(self.r, ACCOUNT_KEY)
+        account = load_json_dict(self.r, ACCOUNT_KEY)
         live = self.mode == "live"
         # spec §18.9: live orders need a verified broker funds figure (no paper fallback)
         funds_stale = live and funds_snapshot_stale(account, now_ms, FUNDS_MAX_AGE_MS, live=True)
-        if not account or now_ms - int(_f(account.get("ts_ms")) or 0) > ACCOUNT_MAX_AGE_MS:
+        if not account or now_ms - int(safe_float(account.get("ts_ms")) or 0) > ACCOUNT_MAX_AGE_MS:
             account = paper_snapshot(TOTAL_CAPITAL, positions, 0.0, now_ms).to_dict()
-        margin = _f(account.get("available_margin"))
+        margin = safe_float(account.get("available_margin"))
         if margin is not None:      # margin promised to other trades still executing
             for tid in others:
                 o = self.states.get(tid)
@@ -241,7 +215,7 @@ class ExecutorRunner:
             # fills of trades still executing (this one included) the snapshot does not show yet
             inflight = [f for t, o in self.states.items() if o.status not in S.TERMINAL or t == st.trade_id
                         for f in o.fills]
-            margin -= unreflected_fill_value(inflight, int(_f(account.get("ts_ms")) or 0), live)
+            margin -= unreflected_fill_value(inflight, int(safe_float(account.get("ts_ms")) or 0), live)
         return Context(
             hhmm=now.strftime("%H:%M"),
             kill_switch=str(self.r.get(KILL_SWITCH_KEY) or "").strip() == "1",
@@ -338,8 +312,8 @@ class ExecutorRunner:
             log.info("SKIP exit_request trade=%s already exiting as %s", pos_tid, active[pos_tid])
             return None
         sold = float(self.r.get(f"{EXIT_SOLD_PREFIX}{pos_tid}") or 0)
-        qty = _f(fields.get("qty")) or 0.0
-        orig = _f(fields.get("orig_qty")) or qty
+        qty = safe_float(fields.get("qty")) or 0.0
+        orig = safe_float(fields.get("orig_qty")) or qty
         qty = max(min(qty, orig - sold), 0.0)      # a re-request never sells more than the position held
         if qty <= 0:
             log.warning("SKIP exit_request trade=%s nothing left to sell (sold=%s orig=%s)", pos_tid, sold, orig)
@@ -469,7 +443,7 @@ class ExecutorRunner:
         """
         live = self.mode == "live"
         for key in list(self.r.scan_iter(match=f"{EXIT_STATE_PREFIX}*", count=500)):
-            doc = _load_json(self.r, key)
+            doc = load_json_dict(self.r, key)
             if not doc or doc.get("status") in X.EXIT_TERMINAL:
                 continue
             xs = X.ExitState.from_dict(doc)
@@ -480,14 +454,14 @@ class ExecutorRunner:
                         xs.filled_units, xs.qty)
             self.advance_exit(xs.exit_id, now_ms)
         for key in list(self.r.scan_iter(match=f"{STATE_PREFIX}*", count=500)):
-            doc = _load_json(self.r, key)
+            doc = load_json_dict(self.r, key)
             if not doc or doc.get("status") in S.TERMINAL:
                 continue
             st = S.ExecState.from_dict(doc)
             self._restore_order(st.working, now_ms, st.command.get("tradingsymbol", ""))
             st = recover_after_restart(st, live=live)
             self.states[st.trade_id] = st
-            self.icare[st.trade_id] = _load_json(self.r, f"{ICARE_COPY_PREFIX}{st.trade_id}")
+            self.icare[st.trade_id] = load_json_dict(self.r, f"{ICARE_COPY_PREFIX}{st.trade_id}")
             log.warning("RECOVER %s status=%s filled=%s", st.trade_id, doc.get("status"), st.filled_units)
             self.advance(st.trade_id, now_ms)
 

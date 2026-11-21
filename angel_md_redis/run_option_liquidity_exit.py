@@ -26,6 +26,8 @@ from app.config import load_symbols
 from app.logging_setup import setup_logger
 from app.order_flow import tick_ts_ms
 from app.option_liquidity_exit import LiquidityExitResult, OptionLiquidityExitDetector
+from app.redis_store import ensure_group
+from app.utils import safe_float
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 EQ_STREAM = os.getenv("STREAM_EQ", "md:ticks:eq")
@@ -44,23 +46,6 @@ CONSUMER = os.getenv("OPTEXIT_CONSUMER", "optexit-1")
 LATEST_TTL_SEC = int(os.getenv("OPTEXIT_LATEST_TTL_SEC", "120"))
 
 log = setup_logger("option_liquidity_exit")
-
-
-def ensure_group(r: redis.Redis, stream: str, group: str) -> None:
-    try:
-        r.xgroup_create(stream, group, id="0", mkstream=True)
-    except redis.exceptions.ResponseError as e:
-        if "BUSYGROUP" not in str(e):
-            raise
-
-
-def _safe_float(v) -> Optional[float]:
-    try:
-        if v is None or v == "":
-            return None
-        return float(v)
-    except Exception:
-        return None
 
 
 def classify_quote(bid: Optional[float], ask: Optional[float], bid_sz: Optional[float], ask_sz: Optional[float]) -> str:
@@ -82,10 +67,10 @@ def evaluate_tick(
     fallback_ms: int,
 ) -> Optional[LiquidityExitResult]:
     """One opt tick -> result, or None for a fully-empty / unusable book."""
-    bid = _safe_float(fields.get("bid"))
-    ask = _safe_float(fields.get("ask"))
-    bid_sz = _safe_float(fields.get("bid_sz"))
-    ask_sz = _safe_float(fields.get("ask_sz"))
+    bid = safe_float(fields.get("bid"))
+    ask = safe_float(fields.get("ask"))
+    bid_sz = safe_float(fields.get("bid_sz"))
+    ask_sz = safe_float(fields.get("ask_sz"))
     ts_ms = tick_ts_ms(fields, fallback_ms) or fallback_ms
     kind = classify_quote(bid, ask, bid_sz, ask_sz)
     if kind == "BIDS_VANISHED":
@@ -159,7 +144,7 @@ def main() -> None:
                     sym = str(fields.get("symbol") or "").strip().upper()
                     if not sym or sym not in symbols:
                         continue
-                    ltp = _safe_float(fields.get("ltp"))
+                    ltp = safe_float(fields.get("ltp"))
                     if ltp:
                         spot_by_sym[sym] = ltp
                     continue

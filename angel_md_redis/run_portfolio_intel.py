@@ -52,6 +52,7 @@ from app.portfolio_intel.config import IntelConfig
 from app.portfolio_intel.recommender import evaluate
 from app.portfolio_intel.volatility import classify_market, stock_vol
 from run_icare import ACCOUNT_KEY, CFG as ICARE_CFG, load_sectors
+from app.utils import safe_float
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 EQ_STREAM = os.getenv("STREAM_EQ", "md:ticks:eq")
@@ -100,13 +101,6 @@ def _json(raw, default=None):
         return default
 
 
-def _f(v) -> Optional[float]:
-    try:
-        return None if v in (None, "") else float(v)
-    except Exception:
-        return None
-
-
 def load_universe(mode: str = UNIVERSE_MODE) -> List[str]:
     if mode == "fo":
         try:
@@ -133,7 +127,7 @@ class TickState:
         if not sym:
             return
         self.latest[sym] = fields
-        ltp, ts = _f(fields.get("ltp")), _f(fields.get("ts_recv")) or _f(fields.get("ts_ms"))
+        ltp, ts = safe_float(fields.get("ltp")), safe_float(fields.get("ts_recv")) or safe_float(fields.get("ts_ms"))
         if ltp is None or ltp <= 0 or ts is None:
             return
         h = self.hist.setdefault(sym, deque())
@@ -172,7 +166,7 @@ def load_closes(r, symbols: List[str], bars: int) -> Dict[str, List[float]]:
         d = out.setdefault(sym, {})
         if len(d) > bars:
             continue
-        ts, c = _f(f.get("ts_ms")), _f(f.get("c"))
+        ts, c = safe_float(f.get("ts_ms")), safe_float(f.get("c"))
         if ts is not None and c is not None:
             d[int(ts)] = c
     return {s: [d[k] for k in sorted(d)] for s, d in out.items()}
@@ -181,7 +175,7 @@ def load_closes(r, symbols: List[str], bars: int) -> Dict[str, List[float]]:
 def _history(r, key: str, field: str) -> List[float]:
     vals = []
     for raw in r.lrange(key, 0, VOL_HISTORY_MAX) or []:
-        v = _f((_json(raw, {}) or {}).get(field))
+        v = safe_float((_json(raw, {}) or {}).get(field))
         if v is not None:
             vals.append(v)
     return vals
@@ -189,14 +183,14 @@ def _history(r, key: str, field: str) -> List[float]:
 
 def read_vix(r, ticks: TickState, now_ms: int) -> Optional[float]:
     doc = _json(r.get(VIX_KEY), {}) or {}
-    ts = _f(doc.get("ts_ms"))
-    v = _f(doc.get("value")) or _f(doc.get("ltp"))
+    ts = safe_float(doc.get("ts_ms"))
+    v = safe_float(doc.get("value")) or safe_float(doc.get("ltp"))
     if v and (ts is None or now_ms - ts <= CFG.max_snapshot_age_sec * 1000):
         return v
     for s in VIX_SYMBOLS:
         t = ticks.latest.get(s)
-        if t and (now_ms - (_f(t.get("ts_recv")) or 0)) <= CFG.max_snapshot_age_sec * 1000:
-            return _f(t.get("ltp"))
+        if t and (now_ms - (safe_float(t.get("ts_recv")) or 0)) <= CFG.max_snapshot_age_sec * 1000:
+            return safe_float(t.get("ltp"))
     return None
 
 
@@ -206,7 +200,7 @@ def load_candidates(r, now_ms: int) -> List[dict]:
         doc = _json(r.get(key), {})
         if not isinstance(doc, dict):
             continue
-        ts = _f(doc.get("rank_ts_ms")) or _f(doc.get("ts_ms"))
+        ts = safe_float(doc.get("rank_ts_ms")) or safe_float(doc.get("ts_ms"))
         if ts is None or now_ms - ts > CANDIDATE_MAX_AGE_SEC * 1000:
             continue
         out.append(doc)
@@ -216,16 +210,16 @@ def load_candidates(r, now_ms: int) -> List[dict]:
 def pending_exposure(state: dict, sym: str = "") -> dict:
     """md:exec:state doc -> {symbol, side, capital, risk} for the UNFILLED part of an executing entry."""
     cmd = state.get("command") or {}
-    lot = _f(cmd.get("lot_size")) or 0.0
-    target_units = (_f(state.get("target_lots")) or _f(cmd.get("recommended_lots")) or 0.0) * lot
-    filled = sum(_f(f[1]) or 0.0 for f in state.get("fills") or [] if isinstance(f, (list, tuple)) and len(f) > 1)
+    lot = safe_float(cmd.get("lot_size")) or 0.0
+    target_units = (safe_float(state.get("target_lots")) or safe_float(cmd.get("recommended_lots")) or 0.0) * lot
+    filled = sum(safe_float(f[1]) or 0.0 for f in state.get("fills") or [] if isinstance(f, (list, tuple)) and len(f) > 1)
     frac = 1.0 if target_units <= 0 else max(0.0, 1.0 - filled / target_units)
     return {
         "trade_id": state.get("trade_id"),
         "symbol": str(cmd.get("symbol") or sym).upper(),
         "side": str(cmd.get("side") or "").upper(),
-        "capital": round((_f(cmd.get("margin_used")) or 0.0) * frac, 2),
-        "risk": round((_f(cmd.get("expected_max_loss")) or 0.0) * frac, 2),
+        "capital": round((safe_float(cmd.get("margin_used")) or 0.0) * frac, 2),
+        "risk": round((safe_float(cmd.get("expected_max_loss")) or 0.0) * frac, 2),
     }
 
 
@@ -248,8 +242,8 @@ def risk_limits() -> dict:
         "max_risk_pct": ICARE_CFG.max_risk_pct,
         "max_lots_per_trade": ICARE_CFG.max_lots_per_trade,
     }
-    if _f(PORTFOLIO_RISK_LIMIT) is not None:
-        lim["portfolio_risk_limit"] = _f(PORTFOLIO_RISK_LIMIT)
+    if safe_float(PORTFOLIO_RISK_LIMIT) is not None:
+        lim["portfolio_risk_limit"] = safe_float(PORTFOLIO_RISK_LIMIT)
     return lim
 
 
@@ -268,7 +262,7 @@ class Engine:
         sample = now_ms - self.last_sample_ms >= VOL_HISTORY_SAMPLE_SEC * 1000
         per: Dict[str, dict] = {}
         for sym in self.universe:
-            iv = _f((_json(r.get(f"{EM_PREFIX}{sym}"), {}) or {}).get("implied_volatility"))
+            iv = safe_float((_json(r.get(f"{EM_PREFIX}{sym}"), {}) or {}).get("implied_volatility"))
             hkey = f"{VOL_HISTORY_PREFIX}{sym}"
             s = stock_vol(closes.get(sym) or [], iv, _history(r, hkey, "rv"), _history(r, hkey, "iv"), CFG)
             if s["rv"] is None and s["iv"] is None:
@@ -285,7 +279,7 @@ class Engine:
             r.ltrim(vkey, 0, VOL_HISTORY_MAX - 1)
         if sample:
             self.last_sample_ms = now_ms
-        spreads = [x for x in (_f(c.get("spread_pct")) for c in candidates) if x is not None]
+        spreads = [x for x in (safe_float(c.get("spread_pct")) for c in candidates) if x is not None]
         out = classify_market(per, vix, vix_hist, CFG, self.sectors, spreads, now_ms)
         out["per_stock"] = per
         return out
@@ -293,7 +287,7 @@ class Engine:
     def run_once(self, r, now_ms: int) -> dict:
         candidates = load_candidates(r, now_ms)
         idx_tick = self.ticks.latest.get(INDEX_SYMBOL)
-        idx = _f(idx_tick.get("ltp")) if idx_tick and now_ms - (_f(idx_tick.get("ts_recv")) or 0) <= \
+        idx = safe_float(idx_tick.get("ltp")) if idx_tick and now_ms - (safe_float(idx_tick.get("ts_recv")) or 0) <= \
             CFG.fresh_max_age_sec * 1000 else None
         breadth = compute_breadth(self.ticks.latest, self.universe, self.sectors, now_ms, CFG,
                                   {k: list(v) for k, v in self.ticks.hist.items()}, candidates,

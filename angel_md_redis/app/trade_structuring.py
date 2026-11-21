@@ -43,16 +43,9 @@ No I/O here.
 from __future__ import annotations
 
 import math
-import os
 from dataclasses import asdict, dataclass, field
 from typing import List, Optional, Sequence, Tuple
-
-
-def _envf(name: str, default: float) -> float:
-    try:
-        return float(os.getenv(name, str(default)))
-    except Exception:
-        return float(default)
+from .utils import env_float
 
 
 @dataclass(frozen=True)
@@ -76,20 +69,20 @@ class StructConfig:
     def from_env() -> "StructConfig":
         d = StructConfig()
         return StructConfig(
-            min_confidence=_envf("TRADE_STRUCT_MIN_CONFIDENCE", d.min_confidence),
-            min_move_pct=_envf("TRADE_STRUCT_MIN_MOVE_PCT", d.min_move_pct),
-            itm_move_pct=_envf("TRADE_STRUCT_ITM_MOVE_PCT", d.itm_move_pct),
-            atm_move_pct=_envf("TRADE_STRUCT_ATM_MOVE_PCT", d.atm_move_pct),
-            max_delta=_envf("TRADE_STRUCT_MAX_DELTA", d.max_delta),
-            delta_band=(_envf("TRADE_STRUCT_DELTA_MIN", d.delta_band[0]), _envf("TRADE_STRUCT_DELTA_MAX", d.delta_band[1])),
-            max_iv=_envf("TRADE_STRUCT_MAX_IV", d.max_iv),
-            max_iv_rank=_envf("TRADE_STRUCT_MAX_IV_RANK", d.max_iv_rank),
-            sl_pct=_envf("TRADE_STRUCT_SL_PCT", d.sl_pct),
-            structure_buffer_pct=_envf("TRADE_STRUCT_STRUCTURE_BUFFER_PCT", d.structure_buffer_pct),
-            trail_trigger_pct=_envf("TRADE_STRUCT_TRAIL_TRIGGER_PCT", d.trail_trigger_pct),
-            trail_pct=_envf("TRADE_STRUCT_TRAIL_PCT", d.trail_pct),
-            trail_tight_pct=_envf("TRADE_STRUCT_TRAIL_TIGHT_PCT", d.trail_tight_pct),
-            risk_pct=_envf("TRADE_STRUCT_RISK_PCT", d.risk_pct),
+            min_confidence=env_float("TRADE_STRUCT_MIN_CONFIDENCE", d.min_confidence),
+            min_move_pct=env_float("TRADE_STRUCT_MIN_MOVE_PCT", d.min_move_pct),
+            itm_move_pct=env_float("TRADE_STRUCT_ITM_MOVE_PCT", d.itm_move_pct),
+            atm_move_pct=env_float("TRADE_STRUCT_ATM_MOVE_PCT", d.atm_move_pct),
+            max_delta=env_float("TRADE_STRUCT_MAX_DELTA", d.max_delta),
+            delta_band=(env_float("TRADE_STRUCT_DELTA_MIN", d.delta_band[0]), env_float("TRADE_STRUCT_DELTA_MAX", d.delta_band[1])),
+            max_iv=env_float("TRADE_STRUCT_MAX_IV", d.max_iv),
+            max_iv_rank=env_float("TRADE_STRUCT_MAX_IV_RANK", d.max_iv_rank),
+            sl_pct=env_float("TRADE_STRUCT_SL_PCT", d.sl_pct),
+            structure_buffer_pct=env_float("TRADE_STRUCT_STRUCTURE_BUFFER_PCT", d.structure_buffer_pct),
+            trail_trigger_pct=env_float("TRADE_STRUCT_TRAIL_TRIGGER_PCT", d.trail_trigger_pct),
+            trail_pct=env_float("TRADE_STRUCT_TRAIL_PCT", d.trail_pct),
+            trail_tight_pct=env_float("TRADE_STRUCT_TRAIL_TIGHT_PCT", d.trail_tight_pct),
+            risk_pct=env_float("TRADE_STRUCT_RISK_PCT", d.risk_pct),
         )
 
 

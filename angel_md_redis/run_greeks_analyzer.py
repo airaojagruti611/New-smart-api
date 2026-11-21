@@ -24,6 +24,8 @@ from app.config import load_symbols
 from app.greeks_phase import GreeksPhaseTracker
 from app.level_entry import parse_pivots_payload
 from app.logging_setup import setup_logger
+from app.redis_store import ensure_group
+from app.utils import safe_float
 
 log = setup_logger("greeks_phase")
 
@@ -42,23 +44,6 @@ GROUP = os.getenv("GREEKS_PHASE_GROUP", "greeks-phase")
 CONSUMER = os.getenv("GREEKS_PHASE_CONSUMER", "greeks-phase-1")
 
 LATEST_TTL_SEC = int(os.getenv("GREEKS_PHASE_LATEST_TTL_SEC", "3600"))
-
-
-def ensure_group(r: redis.Redis, stream: str, group: str) -> None:
-    try:
-        r.xgroup_create(stream, group, id="0", mkstream=True)
-    except redis.exceptions.ResponseError as e:
-        if "BUSYGROUP" not in str(e):
-            raise
-
-
-def _safe_float(v) -> Optional[float]:
-    try:
-        if v is None or v == "":
-            return None
-        return float(v)
-    except Exception:
-        return None
 
 
 def _load_pivots(r: redis.Redis, symbol: str):
@@ -114,7 +99,7 @@ def main() -> None:
                     sym = str(fields.get("symbol") or "").strip().upper()
                     if not sym or sym not in symbols:
                         continue
-                    ltp = _safe_float(fields.get("ltp"))
+                    ltp = safe_float(fields.get("ltp"))
                     if ltp:
                         prev_spot = spot_by_sym.get(sym)
                         if prev_spot is not None:
@@ -130,12 +115,12 @@ def main() -> None:
                     continue
 
                 cp = str(fields.get("cp") or "").strip().upper()
-                delta = _safe_float(fields.get("delta"))
-                gamma = _safe_float(fields.get("gamma"))
-                theta = _safe_float(fields.get("theta"))
-                vega = _safe_float(fields.get("vega"))
-                iv = _safe_float(fields.get("iv"))
-                strike = _safe_float(fields.get("strike"))
+                delta = safe_float(fields.get("delta"))
+                gamma = safe_float(fields.get("gamma"))
+                theta = safe_float(fields.get("theta"))
+                vega = safe_float(fields.get("vega"))
+                iv = safe_float(fields.get("iv"))
+                strike = safe_float(fields.get("strike"))
                 greeks_source = str(
                     fields.get("greeks_source") or fields.get("source") or ""
                 ).strip()

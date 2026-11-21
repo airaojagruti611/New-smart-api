@@ -21,13 +21,15 @@ import json
 import os
 import time
 from dataclasses import asdict
-from typing import Dict, List, Optional
+from typing import Dict, List
 
 import redis
 
 from app.config import load_symbols
 from app.logging_setup import setup_logger
 from app.order_flow import CumVolTradeQty, DepthLevel, OrderFlowDetector, OrderFlowSignal, tick_ts_ms
+from app.redis_store import ensure_group
+from app.utils import safe_float
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 
@@ -47,29 +49,12 @@ LATEST_TTL_SEC = int(os.getenv("ORDERFLOW_LATEST_TTL_SEC", "3600"))
 log = setup_logger("order_flow")
 
 
-def ensure_group(r: redis.Redis, stream: str, group: str) -> None:
-    try:
-        r.xgroup_create(stream, group, id="0", mkstream=True)
-    except redis.exceptions.ResponseError as e:
-        if "BUSYGROUP" not in str(e):
-            raise
-
-
-def _safe_float(v) -> Optional[float]:
-    try:
-        if v is None or v == "":
-            return None
-        return float(v)
-    except Exception:
-        return None
-
-
 def _parse_csv_floats(raw: str) -> List[float]:
     if not raw:
         return []
     out: List[float] = []
     for part in raw.split(","):
-        v = _safe_float(part)
+        v = safe_float(part)
         if v is not None:
             out.append(v)
     return out
@@ -148,9 +133,9 @@ def main() -> None:
                 # LAST traded qty and repeats on quote-only ticks (double count).
                 trade_qty = trade_qty_tracker.update(key, fields.get("vol"))
                 tick_ms = tick_ts_ms(fields, now_ms)
-                bid = _safe_float(fields.get("bid"))
-                ask = _safe_float(fields.get("ask"))
-                ltp = _safe_float(fields.get("ltp"))
+                bid = safe_float(fields.get("bid"))
+                ask = safe_float(fields.get("ask"))
+                ltp = safe_float(fields.get("ltp"))
 
                 bid_sizes = _parse_csv_floats(fields.get("bid_depth5") or "")
                 ask_sizes = _parse_csv_floats(fields.get("ask_depth5") or "")

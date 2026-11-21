@@ -26,6 +26,8 @@ import redis
 from app.logging_setup import setup_logger
 from app.portfolio_exposure import compute_exposure
 from run_icare import ACCOUNT_KEY, CFG, POSITION_OPEN_PREFIX, TOTAL_CAPITAL, load_sectors
+from app.redis_store import load_json_dict
+from app.utils import safe_float
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 LATEST_KEY = os.getenv("PORTFOLIO_EXPOSURE_KEY", "md:portfolio:exposure")
@@ -38,28 +40,10 @@ BIDASK_PREFIX = os.getenv("BIDASK_LATEST_PREFIX", "md:bidask:latest:")
 log = setup_logger("portfolio_exposure")
 
 
-def _load_json(r, key: str) -> dict:
-    raw = r.get(key)
-    if not raw:
-        return {}
-    try:
-        d = json.loads(raw)
-        return d if isinstance(d, dict) else {}
-    except Exception:
-        return {}
-
-
-def _f(v) -> Optional[float]:
-    try:
-        return None if v in (None, "") else float(v)
-    except Exception:
-        return None
-
-
 def load_open_positions(r) -> List[dict]:
     out = []
     for key in r.scan_iter(match=f"{POSITION_OPEN_PREFIX}*", count=500):
-        doc = _load_json(r, key)
+        doc = load_json_dict(r, key)
         if doc:
             out.append(doc)
     return out
@@ -70,13 +54,13 @@ def load_bids(r, positions: List[dict]) -> Dict[str, Optional[float]]:
     for p in positions:
         tsym = str(p.get("tradingsymbol") or "")
         if tsym and tsym not in bids:
-            bids[tsym] = _f(_load_json(r, f"{BIDASK_PREFIX}{tsym}").get("bid"))
+            bids[tsym] = safe_float(load_json_dict(r, f"{BIDASK_PREFIX}{tsym}").get("bid"))
     return bids
 
 
 def run_once(r, sectors: Dict[str, str], now_ms: int) -> dict:
     positions = load_open_positions(r)
-    snap = compute_exposure(positions, load_bids(r, positions), _load_json(r, ACCOUNT_KEY), sectors, CFG,
+    snap = compute_exposure(positions, load_bids(r, positions), load_json_dict(r, ACCOUNT_KEY), sectors, CFG,
                             TOTAL_CAPITAL, now_ms)
     doc = json.dumps(snap, separators=(",", ":"))
     r.set(LATEST_KEY, doc, ex=LATEST_TTL_SEC)

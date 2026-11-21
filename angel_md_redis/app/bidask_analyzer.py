@@ -21,9 +21,9 @@ Redis wiring lives in run_bidask_analyzer.py.
 from __future__ import annotations
 
 import datetime as dt
-from collections import deque
 from dataclasses import dataclass, field
-from typing import Deque, List, Optional, Sequence, Tuple
+from typing import List, Optional, Sequence, Tuple
+from .microstructure import compute_spread, RollingStat
 
 try:
     from zoneinfo import ZoneInfo
@@ -47,26 +47,6 @@ DEPTH_LEVELS = 5
 
 def ist_today() -> str:
     return dt.datetime.now(IST).date().isoformat()
-
-
-@dataclass(frozen=True)
-class SpreadResult:
-    raw_spread: float
-    spread_pct: float
-    mid: float
-
-
-def compute_spread(bid: Optional[float], ask: Optional[float]) -> SpreadResult:
-    """
-    Raw spread = Ask - Bid; Spread% = Raw spread / Mid * 100.
-    Invalid/crossed/missing quotes -> zeroed result (caller should treat as NO_DATA).
-    """
-    if bid is None or ask is None or bid <= 0 or ask <= 0 or ask < bid:
-        return SpreadResult(raw_spread=0.0, spread_pct=0.0, mid=0.0)
-    mid = (bid + ask) / 2.0
-    raw = ask - bid
-    pct = (raw / mid) * 100.0 if mid > 0 else 0.0
-    return SpreadResult(raw_spread=round(raw, 4), spread_pct=round(pct, 4), mid=round(mid, 4))
 
 
 def depth_sum(sizes: Sequence[float], levels: int = DEPTH_LEVELS) -> float:
@@ -137,31 +117,6 @@ def option_spread_baseline(
     if session_avg and session_avg > 0:
         return float(session_avg), "session", 0
     return None, "", 0
-
-
-@dataclass
-class RollingStat:
-    """Fixed-window rolling average (in-memory, per-symbol/contract)."""
-
-    window: int
-    _buf: Deque[float] = field(default_factory=deque, repr=False)
-
-    def __post_init__(self) -> None:
-        self._buf = deque(maxlen=max(1, self.window))
-
-    def push(self, value: float) -> None:
-        if value and value > 0:
-            self._buf.append(value)
-
-    @property
-    def avg(self) -> Optional[float]:
-        if not self._buf:
-            return None
-        return sum(self._buf) / len(self._buf)
-
-    @property
-    def n(self) -> int:
-        return len(self._buf)
 
 
 @dataclass

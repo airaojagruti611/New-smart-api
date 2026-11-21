@@ -35,30 +35,23 @@ No I/O here — Redis wiring lives in run_vacuum_zone.py.
 from __future__ import annotations
 
 import math
-import os
 from dataclasses import asdict, dataclass
 from statistics import median
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from .candle_types import Candle
+from .utils import env_float
 
 
-def _envf(name: str, default: float) -> float:
-    try:
-        return float(os.getenv(name, str(default)))
-    except Exception:
-        return float(default)
-
-
-BIN_PCT = _envf("VACUUM_BIN_PCT", 0.10)            # bin width, % of spot
-LVN_RATIO = _envf("VACUUM_LVN_RATIO", 0.30)        # bin vol < 30% of median traded bin
-MIN_ZONE_PCT = _envf("VACUUM_MIN_ZONE_PCT", 0.20)  # zone must span >= 0.2% of spot
-NEAR_PCT = _envf("VACUUM_NEAR_PCT", 0.50)          # zone edge within 0.5% of spot (spec OI-wall distance)
-LOOKAHEAD_PCT = _envf("VACUUM_LOOKAHEAD_PCT", 1.50)
-WALL_RATIO = _envf("VACUUM_OI_WALL_RATIO", 2.0)
-THIN_RATIO = _envf("VACUUM_OI_THIN_RATIO", 0.5)
-MIN_THIN_STRIKES = int(_envf("VACUUM_MIN_THIN_STRIKES", 2))
-MIN_BARS = int(_envf("VACUUM_MIN_BARS", 30))
+BIN_PCT = env_float("VACUUM_BIN_PCT", 0.10)            # bin width, % of spot
+LVN_RATIO = env_float("VACUUM_LVN_RATIO", 0.30)        # bin vol < 30% of median traded bin
+MIN_ZONE_PCT = env_float("VACUUM_MIN_ZONE_PCT", 0.20)  # zone must span >= 0.2% of spot
+NEAR_PCT = env_float("VACUUM_NEAR_PCT", 0.50)          # zone edge within 0.5% of spot (spec OI-wall distance)
+LOOKAHEAD_PCT = env_float("VACUUM_LOOKAHEAD_PCT", 1.50)
+WALL_RATIO = env_float("VACUUM_OI_WALL_RATIO", 2.0)
+THIN_RATIO = env_float("VACUUM_OI_THIN_RATIO", 0.5)
+MIN_THIN_STRIKES = int(env_float("VACUUM_MIN_THIN_STRIKES", 2))
+MIN_BARS = int(env_float("VACUUM_MIN_BARS", 30))
 
 
 @dataclass(frozen=True)

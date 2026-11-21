@@ -59,6 +59,8 @@ from app.market_structure import swing_points
 from app.option_pricing import IST
 from app.order_executor.market import quote_age_basis_ms
 from app.trade_journal import PaperPosition
+from app.redis_store import load_json_dict
+from app.utils import safe_float
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 POLICY = ExitPolicy.from_env()
@@ -107,29 +109,9 @@ log = setup_logger("exit_engine")
 
 # ── small helpers ──────────────────────────────────────────────────────
 
-def _f(v) -> Optional[float]:
-    try:
-        if v is None or v == "":
-            return None
-        return float(v)
-    except Exception:
-        return None
-
-
 def _s(v) -> Optional[str]:
     s = str(v or "").strip()
     return s or None
-
-
-def _load_json(r: redis.Redis, key: str) -> dict:
-    raw = r.get(key)
-    if not raw:
-        return {}
-    try:
-        data = json.loads(raw)
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
 
 
 def _flag(v) -> Optional[bool]:
@@ -139,13 +121,13 @@ def _flag(v) -> Optional[bool]:
 
 def futures_warmed(doc: dict) -> bool:
     """md:oi:futures doc whose build-up window covers at least half its target span (docs without the field pass)."""
-    span, win = _f(doc.get("window_span_sec")), _f(doc.get("window_sec"))
+    span, win = safe_float(doc.get("window_span_sec")), safe_float(doc.get("window_sec"))
     return span is None or not win or span >= 0.5 * win
 
 
 def fresh(doc: dict, now_ms: int, max_age_ms: int = INPUT_MAX_AGE_MS, field: str = "ts_ms") -> dict:
     """The doc when its timestamp is recent, else {} (treated as missing)."""
-    ts = _f((doc or {}).get(field))
+    ts = safe_float((doc or {}).get(field))
     return doc if ts is not None and is_fresh_ts(int(ts), now_ms, max_age_ms) else {}
 
 
@@ -194,59 +176,59 @@ def swings_since(r: redis.Redis, sym: str, since_ms: int, now_ms: int) -> Tuple[
 
 def build_inputs(r: redis.Redis, pos: PaperPosition, now_ms: int) -> ExitInputs:
     sym, tsym = pos.symbol.upper(), pos.tradingsymbol.upper()
-    ba = _load_json(r, f"{BIDASK_PREFIX}{tsym}")
+    ba = load_json_dict(r, f"{BIDASK_PREFIX}{tsym}")
     q_ok = is_fresh_ts(quote_age_basis_ms(ba), now_ms, QUOTE_MAX_AGE_MS)
-    bid, ask = (_f(ba.get("bid")), _f(ba.get("ask"))) if q_ok else (None, None)
+    bid, ask = (safe_float(ba.get("bid")), safe_float(ba.get("ask"))) if q_ok else (None, None)
     vanished = bool(q_ok and ask and ask > 0 and not (bid and bid > 0))
     if vanished:
         bid = None
-    eq = fresh(_load_json(r, f"{BIDASK_PREFIX}{sym}"), now_ms, QUOTE_MAX_AGE_MS)
-    opt = fresh(_load_json(r, f"{OPTEXIT_PREFIX}{tsym}"), now_ms, QUOTE_MAX_AGE_MS)
+    eq = fresh(load_json_dict(r, f"{BIDASK_PREFIX}{sym}"), now_ms, QUOTE_MAX_AGE_MS)
+    opt = fresh(load_json_dict(r, f"{OPTEXIT_PREFIX}{tsym}"), now_ms, QUOTE_MAX_AGE_MS)
     vanished = vanished or str(opt.get("bids_vanished") or "") == "1"
 
-    tsl = _load_json(r, f"{TSL_STATE_PREFIX}{pos.trade_id}")
+    tsl = load_json_dict(r, f"{TSL_STATE_PREFIX}{pos.trade_id}")
     if str(tsl.get("trade_id") or "") != pos.trade_id or not fresh(tsl, now_ms, TSL_MAX_AGE_MS, "updated_ms"):
         tsl = {}
 
-    imb_c = fresh(_load_json(r, f"{IMBALANCE_PREFIX}{tsym}"), now_ms)
-    imb_u = fresh(_load_json(r, f"{IMBALANCE_PREFIX}{sym}"), now_ms)
-    of_c = fresh(_load_json(r, f"{ORDERFLOW_PREFIX}{tsym}"), now_ms)
-    of_u = fresh(_load_json(r, f"{ORDERFLOW_PREFIX}{sym}"), now_ms)
-    vol_all = _load_json(r, VOLUME_KEY)
+    imb_c = fresh(load_json_dict(r, f"{IMBALANCE_PREFIX}{tsym}"), now_ms)
+    imb_u = fresh(load_json_dict(r, f"{IMBALANCE_PREFIX}{sym}"), now_ms)
+    of_c = fresh(load_json_dict(r, f"{ORDERFLOW_PREFIX}{tsym}"), now_ms)
+    of_u = fresh(load_json_dict(r, f"{ORDERFLOW_PREFIX}{sym}"), now_ms)
+    vol_all = load_json_dict(r, VOLUME_KEY)
     vol = vol_all.get(sym) if isinstance(vol_all.get(sym), dict) else {}
     vol = fresh(vol, now_ms)
-    oi_c = fresh(_load_json(r, f"{OI_PREFIX}{tsym}"), now_ms)
-    fut = fresh(_load_json(r, f"{OI_FUT_PREFIX}{sym}"), now_ms)
+    oi_c = fresh(load_json_dict(r, f"{OI_PREFIX}{tsym}"), now_ms)
+    fut = fresh(load_json_dict(r, f"{OI_FUT_PREFIX}{sym}"), now_ms)
     if fut and not futures_warmed(fut):
         fut = {}                      # derivs poller still filling its window: use the option-chain vote
     if fut:
         und_b, und_src = _s(fut.get("buildup_type") or fut.get("dominant_buildup")), "FUTURES"
     else:
-        oi_u = fresh(_load_json(r, f"{OI_UND_PREFIX}{sym}"), now_ms)
+        oi_u = fresh(load_json_dict(r, f"{OI_UND_PREFIX}{sym}"), now_ms)
         und_b, und_src = _s(oi_u.get("dominant_buildup")), ("OPTION_CHAIN" if oi_u else "")
-    em = fresh(_load_json(r, f"{EM_PREFIX}{sym}"), now_ms)
-    st = fresh(_load_json(r, f"{ST_PREFIX}{sym}"), now_ms)
-    ema = fresh(_load_json(r, f"{EMA_PREFIX}{sym}"), now_ms)
-    comp = fresh(_load_json(r, f"{COMPOSITE_PREFIX}{sym}"), now_ms)
-    gk = fresh(_load_json(r, f"{GREEKS_PREFIX}{tsym}"), now_ms, GREEKS_MAX_AGE_MS)
-    vw = fresh(_load_json(r, f"{VOL_WEAK_PREFIX}{sym}"), now_ms, VOL_WEAK_MAX_AGE_MS)
-    gr = fresh(_load_json(r, f"{GREEKS_REGIME_PREFIX}{sym}"), now_ms)
+    em = fresh(load_json_dict(r, f"{EM_PREFIX}{sym}"), now_ms)
+    st = fresh(load_json_dict(r, f"{ST_PREFIX}{sym}"), now_ms)
+    ema = fresh(load_json_dict(r, f"{EMA_PREFIX}{sym}"), now_ms)
+    comp = fresh(load_json_dict(r, f"{COMPOSITE_PREFIX}{sym}"), now_ms)
+    gk = fresh(load_json_dict(r, f"{GREEKS_PREFIX}{tsym}"), now_ms, GREEKS_MAX_AGE_MS)
+    vw = fresh(load_json_dict(r, f"{VOL_WEAK_PREFIX}{sym}"), now_ms, VOL_WEAK_MAX_AGE_MS)
+    gr = fresh(load_json_dict(r, f"{GREEKS_REGIME_PREFIX}{sym}"), now_ms)
     highs, lows = swings_since(r, sym, pos.entry_ts_ms, now_ms)
-    em_pct = _f(em.get("expected_move_pct"))
+    em_pct = safe_float(em.get("expected_move_pct"))
     vsig = _s(vol.get("signal"))
     return ExitInputs(
         now_ms=now_ms,
         bid=bid, ask=ask,
-        ltp=_f(ba.get("ltp")) if q_ok else None,
-        bid_qty=_f(ba.get("bid_qty")) if q_ok else None,
+        ltp=safe_float(ba.get("ltp")) if q_ok else None,
+        bid_qty=safe_float(ba.get("bid_qty")) if q_ok else None,
         bids_vanished=vanished,
         optexit_status=_s(opt.get("exit_status")),
-        spot=_f(eq.get("mid")) or _f(eq.get("ltp")),
-        tsl_stop=_f(tsl.get("stop")),
+        spot=safe_float(eq.get("mid")) or safe_float(eq.get("ltp")),
+        tsl_stop=safe_float(tsl.get("stop")),
         tsl_activated=bool(tsl.get("activated")) if tsl else None,
         tsl_status=_s(tsl.get("status")),
-        tsl_highest=_f(tsl.get("highest")),
-        tsl_pct=_f(tsl.get("tsl_pct")),
+        tsl_highest=safe_float(tsl.get("highest")),
+        tsl_pct=safe_float(tsl.get("tsl_pct")),
         contract_imbalance=_s(imb_c.get("signal")),
         contract_flow_bias=_s(of_c.get("bias")),
         und_flow_bias=_s(of_u.get("bias")),
@@ -257,24 +239,24 @@ def build_inputs(r: redis.Redis, pos: PaperPosition, now_ms: int) -> ExitInputs:
         und_buildup=und_b,
         und_buildup_source=und_src,
         em_pct=None if em_pct is None else em_pct * 100.0,
-        em_confidence=_f(em.get("confidence")),
-        direction_score=_f(em.get("direction_score")),
+        em_confidence=safe_float(em.get("confidence")),
+        direction_score=safe_float(em.get("direction_score")),
         st_bias=_s(st.get("bias")),
-        ema9=_f(ema.get("ema9")),
-        ema26=_f(ema.get("ema26")),
-        ema_bar_ts_ms=int(_f(ema.get("bar_ts_ms")) or 0) or None,
-        composite_score=_f(comp.get("score")),
+        ema9=safe_float(ema.get("ema9")),
+        ema26=safe_float(ema.get("ema26")),
+        ema_bar_ts_ms=int(safe_float(ema.get("bar_ts_ms")) or 0) or None,
+        composite_score=safe_float(comp.get("score")),
         volume_weak_ce=_flag(vw.get("exit_ce")),
         volume_weak_pe=_flag(vw.get("exit_pe")),
         greeks_regime=_s(gr.get("regime")),
         und_swing_highs=highs,
         und_swing_lows=lows,
         greeks_fresh=bool(gk),
-        delta=_f(gk.get("delta")),
-        gamma=_f(gk.get("gamma")),
-        theta=_f(gk.get("theta")),
-        vega=_f(gk.get("vega")),
-        iv=_f(gk.get("iv")),
+        delta=safe_float(gk.get("delta")),
+        gamma=safe_float(gk.get("gamma")),
+        theta=safe_float(gk.get("theta")),
+        vega=safe_float(gk.get("vega")),
+        iv=safe_float(gk.get("iv")),
         hold_minutes_left=minutes_left(pos, now_ms),
     )
 
@@ -299,7 +281,7 @@ def _event_due(trade_id: str, sig: tuple) -> str:
 def process_position(r: redis.Redis, pos: PaperPosition, now_ms: int, policy: ExitPolicy = POLICY,
                      inp: Optional[ExitInputs] = None) -> Tuple[dict, Optional[dict]]:
     """Evaluate one position; returns (decision doc, EXIT_POSITION command or None)."""
-    sd = _load_json(r, f"{STATE_PREFIX}{pos.trade_id}")
+    sd = load_json_dict(r, f"{STATE_PREFIX}{pos.trade_id}")
     st = ExitState.from_dict(sd) if sd.get("trade_id") == pos.trade_id else None
     inp = inp or build_inputs(r, pos, now_ms)
     st, dec = evaluate(pos, st, inp, policy)
@@ -339,7 +321,7 @@ def process_position(r: redis.Redis, pos: PaperPosition, now_ms: int, policy: Ex
 def run_once(r: redis.Redis, now_ms: int, policy: ExitPolicy = POLICY) -> List[dict]:
     docs = []
     for key in list(r.scan_iter(match=f"{POSITION_OPEN_PREFIX}*", count=500)):
-        d = _load_json(r, key)
+        d = load_json_dict(r, key)
         if not d or "trade_id" not in d:
             continue                        # not a journal position
         try:

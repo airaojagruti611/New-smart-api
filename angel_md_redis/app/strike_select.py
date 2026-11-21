@@ -11,6 +11,7 @@ from .greeks_change import reprice_option
 from .learning_keys import bucket_key, delta_band, em_bucket, ext_bucket_key, ext_dims, strike_bucket
 from .logging_setup import setup_logger
 from .scripmaster import build_atm_option_tokens
+from .utils import env_float
 
 log = setup_logger("strike_select")
 
@@ -56,13 +57,6 @@ def _skip(signal: str, reason: str, spot: float = 0.0, **extra) -> StrikeSelectR
 # --------------------------------------------------------------------------
 # Strike Intelligence Engine (DECISION.MD section A). Pure: no I/O.
 # --------------------------------------------------------------------------
-
-def _envf(name: str, default: float) -> float:
-    try:
-        return float(os.getenv(name, str(default)))
-    except Exception:
-        return float(default)
-
 
 def _band(name: str, default: tuple) -> tuple:
     raw = os.getenv(name, "")
@@ -110,35 +104,35 @@ class StrikeConfig:
     def from_env() -> "StrikeConfig":
         d = StrikeConfig()
         return StrikeConfig(
-            w_liq=_envf("STRIKE_W_LIQUIDITY", d.w_liq),
-            w_em=_envf("STRIKE_W_EM_FIT", d.w_em),
-            w_delta=_envf("STRIKE_W_DELTA", d.w_delta),
-            w_theta=_envf("STRIKE_W_THETA", d.w_theta),
-            w_gamma=_envf("STRIKE_W_GAMMA", d.w_gamma),
-            w_vega=_envf("STRIKE_W_VEGA", d.w_vega),
-            w_learn=_envf("STRIKE_W_LEARNING", d.w_learn),
-            min_liquidity=_envf("STRIKE_MIN_LIQUIDITY", d.min_liquidity),
-            max_spread_pct=_envf("STRIKE_MAX_SPREAD_PCT", d.max_spread_pct),
-            max_age_sec=_envf("STRIKE_MAX_AGE_SEC", d.max_age_sec),
-            min_confidence=_envf("STRIKE_MIN_CONFIDENCE", d.min_confidence),
-            hold_min=_envf("STRIKE_EXPECTED_HOLD_MIN", d.hold_min),
-            trading_min_per_day=_envf("STRIKE_TRADING_MIN_PER_DAY", d.trading_min_per_day),
-            theta_risk_max=_envf("STRIKE_THETA_RISK_MAX", d.theta_risk_max),
-            delta_decay=_envf("STRIKE_DELTA_DECAY", d.delta_decay),
-            exec_no_live=_envf("STRIKE_EXEC_NO_LIVE", d.exec_no_live),
-            exec_weight_in_liq=_envf("STRIKE_EXEC_WEIGHT_IN_LIQ", d.exec_weight_in_liq),
-            oi_target_bonus=_envf("STRIKE_OI_TARGET_BONUS", d.oi_target_bonus),
-            vol_ref=_envf("STRIKE_LIQ_VOL_REF", d.vol_ref),
-            oi_ref=_envf("STRIKE_LIQ_OI_REF", d.oi_ref),
-            iv_contract_pts=_envf("STRIKE_IV_CONTRACT_PTS", d.iv_contract_pts),
-            high_vol_em_pct=_envf("STRIKE_HIGH_VOL_EM_PCT", d.high_vol_em_pct),
-            risk_free=_envf("GREEKS_CHANGE_RISK_FREE_RATE", d.risk_free),
-            carry=_envf("GREEKS_CHANGE_DIVIDEND_OR_CARRY", d.carry),
+            w_liq=env_float("STRIKE_W_LIQUIDITY", d.w_liq),
+            w_em=env_float("STRIKE_W_EM_FIT", d.w_em),
+            w_delta=env_float("STRIKE_W_DELTA", d.w_delta),
+            w_theta=env_float("STRIKE_W_THETA", d.w_theta),
+            w_gamma=env_float("STRIKE_W_GAMMA", d.w_gamma),
+            w_vega=env_float("STRIKE_W_VEGA", d.w_vega),
+            w_learn=env_float("STRIKE_W_LEARNING", d.w_learn),
+            min_liquidity=env_float("STRIKE_MIN_LIQUIDITY", d.min_liquidity),
+            max_spread_pct=env_float("STRIKE_MAX_SPREAD_PCT", d.max_spread_pct),
+            max_age_sec=env_float("STRIKE_MAX_AGE_SEC", d.max_age_sec),
+            min_confidence=env_float("STRIKE_MIN_CONFIDENCE", d.min_confidence),
+            hold_min=env_float("STRIKE_EXPECTED_HOLD_MIN", d.hold_min),
+            trading_min_per_day=env_float("STRIKE_TRADING_MIN_PER_DAY", d.trading_min_per_day),
+            theta_risk_max=env_float("STRIKE_THETA_RISK_MAX", d.theta_risk_max),
+            delta_decay=env_float("STRIKE_DELTA_DECAY", d.delta_decay),
+            exec_no_live=env_float("STRIKE_EXEC_NO_LIVE", d.exec_no_live),
+            exec_weight_in_liq=env_float("STRIKE_EXEC_WEIGHT_IN_LIQ", d.exec_weight_in_liq),
+            oi_target_bonus=env_float("STRIKE_OI_TARGET_BONUS", d.oi_target_bonus),
+            vol_ref=env_float("STRIKE_LIQ_VOL_REF", d.vol_ref),
+            oi_ref=env_float("STRIKE_LIQ_OI_REF", d.oi_ref),
+            iv_contract_pts=env_float("STRIKE_IV_CONTRACT_PTS", d.iv_contract_pts),
+            high_vol_em_pct=env_float("STRIKE_HIGH_VOL_EM_PCT", d.high_vol_em_pct),
+            risk_free=env_float("GREEKS_CHANGE_RISK_FREE_RATE", d.risk_free),
+            carry=env_float("GREEKS_CHANGE_DIVIDEND_OR_CARRY", d.carry),
             band_strong_trend=_band("STRIKE_BAND_STRONG_TREND", d.band_strong_trend),
             band_normal=_band("STRIKE_BAND_NORMAL", d.band_normal),
             band_high_vol=_band("STRIKE_BAND_HIGH_VOL", d.band_high_vol),
             band_expiry_day=_band("STRIKE_BAND_EXPIRY_DAY", d.band_expiry_day),
-            missing_penalty=_envf("STRIKE_MISSING_PENALTY", d.missing_penalty),
+            missing_penalty=env_float("STRIKE_MISSING_PENALTY", d.missing_penalty),
         )
 
     def band_for(self, regime_class: str) -> tuple:

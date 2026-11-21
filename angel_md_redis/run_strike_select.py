@@ -42,6 +42,8 @@ from app.trade_structuring import (
     strike_tier,
     structure_trade,
 )
+from app.redis_store import ensure_group
+from app.utils import safe_float
 
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
@@ -82,23 +84,6 @@ _IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
 log = setup_logger("strike_select")
 
 
-def ensure_group(r: redis.Redis, stream: str, group: str) -> None:
-    try:
-        r.xgroup_create(stream, group, id="0", mkstream=True)
-    except redis.exceptions.ResponseError as e:
-        if "BUSYGROUP" not in str(e):
-            raise
-
-
-def _safe_float(v):
-    try:
-        if v is None or v == "":
-            return None
-        return float(v)
-    except Exception:
-        return None
-
-
 def _load_json(r, key):
     try:
         raw = r.get(key)
@@ -118,7 +103,7 @@ def _years_to_expiry(expiry_iso: str) -> Optional[float]:
 
 
 def _age_sec(doc, now_ms: int) -> float:
-    ts = _safe_float((doc or {}).get("ts_ms"))
+    ts = safe_float((doc or {}).get("ts_ms"))
     return 0.0 if ts is None else max(0.0, (now_ms - ts) / 1000.0)
 
 
@@ -133,7 +118,7 @@ def _gather_quotes(r, sym, spot, df, cfg: StrikeConfig, now_ms: int):
         if not isinstance(row, dict):
             continue
         row = {str(k).lower(): v for k, v in row.items()}  # same normalisation as app/joiner.py
-        st = _safe_float(row.get("strikeprice") or row.get("strike"))
+        st = safe_float(row.get("strikeprice") or row.get("strike"))
         ot = str(row.get("optiontype") or row.get("cp") or "").strip().upper()
         ot = {"C": "CE", "CALL": "CE", "P": "PE", "PUT": "PE"}.get(ot, ot)
         if st is not None and ot:
@@ -144,21 +129,21 @@ def _gather_quotes(r, sym, spot, df, cfg: StrikeConfig, now_ms: int):
         tsym = str(c.get("tradingsymbol") or "")
         g = by_key.get((round(float(c["strike"]), 2), str(c.get("cp") or "").upper()), {})
         q = {
-            "delta": _safe_float(g.get("delta")), "gamma": _safe_float(g.get("gamma")),
-            "theta": _safe_float(g.get("theta")), "vega": _safe_float(g.get("vega")),
-            "iv": _safe_float(g.get("impliedvolatility")),
-            "volume": _safe_float(g.get("tradevolume")),
+            "delta": safe_float(g.get("delta")), "gamma": safe_float(g.get("gamma")),
+            "theta": safe_float(g.get("theta")), "vega": safe_float(g.get("vega")),
+            "iv": safe_float(g.get("impliedvolatility")),
+            "volume": safe_float(g.get("tradevolume")),
         }
         if q["iv"] is not None and q["iv"] > 1.0:
             q["iv"] = q["iv"] / 100.0
         liq = _load_json(r, f"{LIQ_LATEST_PREFIX}{tsym}")
         if liq and _age_sec(liq, now_ms) <= cfg.max_age_sec:
-            q["liquidity"] = _safe_float(liq.get("liquidity_score"))
-            q["oi"] = _safe_float(liq.get("oi"))
+            q["liquidity"] = safe_float(liq.get("liquidity_score"))
+            q["oi"] = safe_float(liq.get("oi"))
         ba = _load_json(r, f"{BIDASK_LATEST_PREFIX}{tsym}")
         if ba and _age_sec(ba, now_ms) <= cfg.max_age_sec:
-            q["premium"] = _safe_float(ba.get("mid"))
-            q["spread_pct"] = _safe_float(ba.get("spread_pct"))
+            q["premium"] = safe_float(ba.get("mid"))
+            q["spread_pct"] = safe_float(ba.get("spread_pct"))
             q["live_bidask"] = q["premium"] is not None and q["spread_pct"] is not None
         quotes[tok] = q
     return quotes, expiry
@@ -171,7 +156,7 @@ def apply_structuring(
     if mode == "off" or result.status != "OK" or result.best is None:
         return result, None, None, None
     em_doc = em_doc or {}
-    ts = _safe_float(em_doc.get("ts_ms"))
+    ts = safe_float(em_doc.get("ts_ms"))
     if ts is None or now_ms - ts > TRADE_STRUCT_EM_MAX_AGE_MS:
         em_doc = {}
     move_pct = move_pct_from_em((em_doc or {}).get("expected_move_pct"))
@@ -180,15 +165,15 @@ def apply_structuring(
         idx = pick_tier_candidate(list(result.top3), tier, cfg)
         if idx is not None:
             result = with_best(result, result.top3[idx])
-    conf = _safe_float(em_doc.get("confidence_adjusted"))
+    conf = safe_float(em_doc.get("confidence_adjusted"))
     if conf is None:
-        conf = _safe_float(em_doc.get("confidence"))
+        conf = safe_float(em_doc.get("confidence"))
     b = result.best
     level_key = "primary_support" if result.side == "CE" else "primary_resistance"
     dec = structure_trade(StructInputs(
         side=result.side, confidence=conf, move_pct=move_pct, delta=b.delta, iv=b.iv,
         entry_premium=b.premium, spot=result.spot,
-        structure_level=_safe_float((oi_doc or {}).get(level_key)),
+        structure_level=safe_float((oi_doc or {}).get(level_key)),
         lot_size=b.lot_size,
     ), cfg)
     if mode == "enforce" and not dec.trade:
@@ -275,13 +260,13 @@ def main():
                     )
                     continue
 
-                spot = _safe_float(fields.get("price"))
+                spot = safe_float(fields.get("price"))
                 if spot is None or spot <= 0:
                     log.info("SKIP invalid_spot symbol=%s price=%r", sym, fields.get("price"))
                     continue
 
                 strength = str(fields.get("strength") or "").strip()
-                oi_target_strike = _safe_float(fields.get("oi_target_strike"))
+                oi_target_strike = safe_float(fields.get("oi_target_strike"))
                 log.debug(
                     "INPUTS symbol=%s signal=%s strength=%s spot=%s oi_target_strike=%s",
                     sym,
@@ -301,9 +286,9 @@ def main():
                         learn_cache["ts"] = time.time()
                     extra = {
                         "regime": str(regime_doc.get("regime") or "").upper(),
-                        "em": _safe_float(em_doc.get("final_expected_move")),
-                        "em_lower": _safe_float(em_doc.get("lower_range")),
-                        "em_upper": _safe_float(em_doc.get("upper_range")),
+                        "em": safe_float(em_doc.get("final_expected_move")),
+                        "em_lower": safe_float(em_doc.get("lower_range")),
+                        "em_upper": safe_float(em_doc.get("upper_range")),
                         "years_to_expiry": _years_to_expiry(expiry_iso) if expiry_iso else None,
                         "iv_view": IV_VIEW,
                         "learning_stats": learn_cache["stats"] if USE_LEARNING else None,

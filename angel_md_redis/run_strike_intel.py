@@ -40,6 +40,8 @@ from app.option_pricing import IST, time_to_expiry_years
 from app.probability_engine import normalize_side
 from app.scripmaster import build_atm_option_tokens, load_scripmaster
 from app.strike_intel import SIEConfig, SIEContext, SIEResult, StrikeCandidate, rank_strikes, select_window
+from app.redis_store import ensure_group, load_json_dict
+from app.utils import safe_float
 
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
@@ -93,34 +95,6 @@ def trigger_is_stale(msg_id, fields: dict, now_ms: int, max_age_ms: int = MAX_SI
     return not is_fresh_ts(trigger_origin_ms(msg_id, fields), now_ms, max_age_ms)
 
 
-def ensure_group(r: redis.Redis, stream: str, group: str) -> None:
-    try:
-        r.xgroup_create(stream, group, id="0", mkstream=True)
-    except redis.exceptions.ResponseError as e:
-        if "BUSYGROUP" not in str(e):
-            raise
-
-
-def _safe_float(v) -> Optional[float]:
-    try:
-        if v is None or v == "":
-            return None
-        return float(v)
-    except Exception:
-        return None
-
-
-def _load_json(r: redis.Redis, key: str) -> dict:
-    raw = r.get(key)
-    if not raw:
-        return {}
-    try:
-        data = json.loads(raw)
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
-
-
 def _s(v) -> str:
     return "" if v is None else str(v)
 
@@ -130,7 +104,7 @@ def build_lot_sizes(df) -> Dict[str, float]:
     d = df[(df["exch_seg"] == "NFO") & (df["instrumenttype"].str.contains("OPT", na=False))]
     out: Dict[str, float] = {}
     for sym, lot in zip(d["symbol"], d["lotsize"]):
-        v = _safe_float(lot)
+        v = safe_float(lot)
         if v and v > 0:
             out[str(sym)] = v
     return out
@@ -147,30 +121,30 @@ def trend_aligned(fields: dict, side: str) -> Optional[bool]:
 
 def load_candidate(r: redis.Redis, contract: dict, lot_sizes: Dict[str, float]) -> StrikeCandidate:
     tsym = str(contract.get("tradingsymbol") or "")
-    g = _load_json(r, f"{GREEKS_PREFIX}{tsym}")
-    b = _load_json(r, f"{BIDASK_PREFIX}{tsym}")
-    lq = _load_json(r, f"{LIQUIDITY_PREFIX}{tsym}")
+    g = load_json_dict(r, f"{GREEKS_PREFIX}{tsym}")
+    b = load_json_dict(r, f"{BIDASK_PREFIX}{tsym}")
+    lq = load_json_dict(r, f"{LIQUIDITY_PREFIX}{tsym}")
 
-    mid = _safe_float(b.get("mid"))
+    mid = safe_float(b.get("mid"))
     return StrikeCandidate(
         tradingsymbol=tsym,
         strike=float(contract.get("strike") or 0.0),
         cp=str(contract.get("cp") or "").upper(),
         token=str(contract.get("token") or ""),
         premium=mid if mid and mid > 0 else None,
-        bid=_safe_float(b.get("bid")),
-        ask=_safe_float(b.get("ask")),
-        spread_pct=_safe_float(b.get("spread_pct")) if mid else None,
-        depth=_safe_float(b.get("depth")),
-        delta=_safe_float(g.get("delta")),
-        gamma=_safe_float(g.get("gamma")),
-        theta_per_day=_safe_float(g.get("theta")),
-        vega_per_point=_safe_float(g.get("vega")),
-        iv=iv_from_percent(_safe_float(g.get("iv"))),
+        bid=safe_float(b.get("bid")),
+        ask=safe_float(b.get("ask")),
+        spread_pct=safe_float(b.get("spread_pct")) if mid else None,
+        depth=safe_float(b.get("depth")),
+        delta=safe_float(g.get("delta")),
+        gamma=safe_float(g.get("gamma")),
+        theta_per_day=safe_float(g.get("theta")),
+        vega_per_point=safe_float(g.get("vega")),
+        iv=iv_from_percent(safe_float(g.get("iv"))),
         greeks_source=str(g.get("greeks_source") or ""),
-        liquidity_score=_safe_float(lq.get("liquidity_score")),
+        liquidity_score=safe_float(lq.get("liquidity_score")),
         liquidity_band=str(lq.get("liquidity_band") or ""),
-        lot_size=_safe_float(lq.get("lot_size")) or lot_sizes.get(tsym),
+        lot_size=safe_float(lq.get("lot_size")) or lot_sizes.get(tsym),
     )
 
 
@@ -295,7 +269,7 @@ def main():
                     log.info("SKIP cooldown symbol=%s age_ms=%s", sym, now_ms - prev)
                     continue
 
-                spot = _safe_float(fields.get("price"))
+                spot = safe_float(fields.get("price"))
                 if spot is None or spot <= 0:
                     log.info("SKIP invalid_spot symbol=%s price=%r", sym, fields.get("price"))
                     continue
@@ -305,13 +279,13 @@ def main():
                     log.info("SKIP no_option_chain symbol=%s", sym)
                     continue
 
-                em = _load_json(r, f"{EXPECTED_MOVE_PREFIX}{sym}")
-                em_pct = _safe_float(em.get("expected_move_pct"))
+                em = load_json_dict(r, f"{EXPECTED_MOVE_PREFIX}{sym}")
+                em_pct = safe_float(em.get("expected_move_pct"))
                 ctx = SIEContext(
                     symbol=sym,
                     side=side,
                     spot=spot,
-                    expected_move=_safe_float(em.get("final_expected_move")),
+                    expected_move=safe_float(em.get("final_expected_move")),
                     em_direction=str(em.get("direction") or ""),
                     em_pct=None if em_pct is None else abs(em_pct) * 100.0,
                     iv_trend=str(em.get("iv_trend") or ""),

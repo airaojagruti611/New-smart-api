@@ -27,11 +27,11 @@ No I/O here — Redis wiring lives in run_slippage_estimator.py.
 from __future__ import annotations
 
 import math
-import os
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from app.order_executor.market import Quote
+from .utils import env_float
 
 Level = Tuple[float, float]     # (price, units)
 
@@ -180,11 +180,7 @@ class SlippagePolicy:
     def from_env() -> "SlippagePolicy":
         d = SlippagePolicy()
 
-        def f(name: str, default: float) -> float:
-            try:
-                return float(os.getenv(name, str(default)))
-            except ValueError:
-                return default
+        f = env_float
 
         return SlippagePolicy(
             policy_pct=f("SLIPPAGE_MAX_PCT", f("EXEC_MAX_SLIPPAGE_PCT", d.policy_pct)),

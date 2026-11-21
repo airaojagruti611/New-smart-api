@@ -19,37 +19,27 @@ No I/O here — Redis wiring lives in run_portfolio_exposure.py.
 
 from __future__ import annotations
 
-import math
 from typing import Dict, List, Mapping, Optional
 
 from app.icare import ICAREConfig
-
-
-def _f(v) -> Optional[float]:
-    try:
-        if v is None or v == "":
-            return None
-        x = float(v)
-    except (TypeError, ValueError):
-        return None
-    return x if math.isfinite(x) else None
+from .utils import finite_float
 
 
 def _delta(pos: dict) -> Optional[float]:
     ctx = pos.get("context") if isinstance(pos.get("context"), dict) else {}
-    d = _f(pos.get("delta"))
-    return d if d is not None else _f(ctx.get("delta"))
+    d = finite_float(pos.get("delta"))
+    return d if d is not None else finite_float(ctx.get("delta"))
 
 
 def position_exposure(pos: dict, bid: Optional[float] = None) -> Dict[str, object]:
     """Exposure of one open position. `bid` is the live option bid (None -> last_premium -> entry)."""
-    qty = _f(pos.get("qty")) or 0.0
-    entry = _f(pos.get("entry_premium")) or 0.0
-    sl = _f(pos.get("sl_premium"))
+    qty = finite_float(pos.get("qty")) or 0.0
+    entry = finite_float(pos.get("entry_premium")) or 0.0
+    sl = finite_float(pos.get("sl_premium"))
     if bid is not None and bid > 0:
         mark, src = bid, "bid"
-    elif _f(pos.get("last_premium")):
-        mark, src = _f(pos.get("last_premium")), "last_premium"
+    elif finite_float(pos.get("last_premium")):
+        mark, src = finite_float(pos.get("last_premium")), "last_premium"
     else:
         mark, src = entry, "entry"
     side = str(pos.get("side") or "").upper()
@@ -105,7 +95,7 @@ def compute_exposure(
     `total_capital` fallback capital when the account has none.
     """
     account = account or {}
-    capital = _f(account.get("total_capital")) or total_capital or 0.0
+    capital = finite_float(account.get("total_capital")) or total_capital or 0.0
     rows = [position_exposure(p, bids.get(str(p.get("tradingsymbol") or ""))) for p in positions]
 
     tot = _bucket()
@@ -138,16 +128,16 @@ def compute_exposure(
             flags.append(f"SECTOR_LIMIT:{k}")
     if "UNMAPPED" in sector_pct:
         flags.append("SECTOR_UNMAPPED")
-    margin_util = _f(account.get("margin_utilization_pct"))
+    margin_util = finite_float(account.get("margin_utilization_pct"))
     util = pct(tot["deployed"])
     if (margin_util if margin_util is not None else util or 0.0) > cfg.max_margin_util_pct:
         flags.append("MARGIN_UTILIZATION_LIMIT")
-    day_pnl = _f(account.get("day_pnl"))
+    day_pnl = finite_float(account.get("day_pnl"))
     if day_pnl is not None and capital > 0 and day_pnl <= -capital * cfg.daily_loss_limit_pct / 100.0:
         flags.append("DAILY_LOSS_LIMIT")
     if any(p["mark_source"] == "entry" and not p["executing"] for p in rows):
         flags.append("STALE_MARKS")
-    acct_ts = int(_f(account.get("ts_ms")) or 0)
+    acct_ts = int(finite_float(account.get("ts_ms")) or 0)
     if not account:
         flags.append("NO_ACCOUNT")
     elif acct_ts <= 0:

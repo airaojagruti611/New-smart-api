@@ -21,8 +21,9 @@ isolation. Redis wiring lives in run_smart_money.py.
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Deque, Dict, List, Optional, Tuple
+from .microstructure import DepthLevel, RollingStat
 
 # ── Config defaults (overridable via constructor args) ─────────────────────
 ANOMALY_WINDOW = 50
@@ -43,35 +44,6 @@ SWEEP_VOL_MULT = 2.0                  # tick volume vs rolling avg tick volume t
 ROUND_LOTS = frozenset({500, 1000, 2500})
 CLUSTER_WINDOW_MS = 200
 CLUSTER_MIN_PRINTS = 2
-
-
-@dataclass(frozen=True)
-class DepthLevel:
-    price: float
-    qty: float
-
-
-@dataclass
-class RollingStat:
-    window: int
-    _buf: Deque[float] = field(default_factory=deque, repr=False)
-
-    def __post_init__(self) -> None:
-        self._buf = deque(maxlen=max(1, self.window))
-
-    def push(self, v: float) -> None:
-        if v and v > 0:
-            self._buf.append(v)
-
-    @property
-    def avg(self) -> Optional[float]:
-        if not self._buf:
-            return None
-        return sum(self._buf) / len(self._buf)
-
-    @property
-    def n(self) -> int:
-        return len(self._buf)
 
 
 # ── A. Size anomaly (wall / iceberg) ────────────────────────────────────────

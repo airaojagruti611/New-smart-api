@@ -43,6 +43,8 @@ from app.bidask_analyzer import (
 from app.config import load_symbols
 from app.logging_setup import setup_logger
 from app.order_flow import tick_ts_ms
+from app.redis_store import ensure_group
+from app.utils import safe_float
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 
@@ -71,29 +73,12 @@ LATEST_TTL_SEC = int(os.getenv("BIDASK_LATEST_TTL_SEC", "120"))
 log = setup_logger("bidask_analyzer")
 
 
-def ensure_group(r: redis.Redis, stream: str, group: str) -> None:
-    try:
-        r.xgroup_create(stream, group, id="0", mkstream=True)
-    except redis.exceptions.ResponseError as e:
-        if "BUSYGROUP" not in str(e):
-            raise
-
-
-def _safe_float(v) -> Optional[float]:
-    try:
-        if v is None or v == "":
-            return None
-        return float(v)
-    except Exception:
-        return None
-
-
 def _parse_depth5(raw: str) -> List[float]:
     if not raw:
         return []
     out: List[float] = []
     for part in raw.split(","):
-        v = _safe_float(part)
+        v = safe_float(part)
         if v is not None:
             out.append(v)
     return out
@@ -114,7 +99,7 @@ def load_spread_hist(r: redis.Redis, key: str) -> List[Dict[str, Any]]:
         if not isinstance(row, dict):
             continue
         date = str(row.get("date") or "").strip()
-        avg = _safe_float(row.get("avg"))
+        avg = safe_float(row.get("avg"))
         n = int(row.get("n") or 0)
         if date and avg and avg > 0:
             out.append({"date": date, "avg": avg, "n": n})
@@ -311,8 +296,8 @@ def main() -> None:
                     key, kind = tsym, "opt"
                     analyzers = opt_analyzers
 
-                bid = _safe_float(fields.get("bid"))
-                ask = _safe_float(fields.get("ask"))
+                bid = safe_float(fields.get("bid"))
+                ask = safe_float(fields.get("ask"))
                 if bid is None or ask is None or bid <= 0 or ask <= 0:
                     log.debug("SKIP no_quote key=%s kind=%s bid=%s ask=%s", key, kind, bid, ask)
                     continue

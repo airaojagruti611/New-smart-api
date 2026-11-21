@@ -38,9 +38,9 @@ run_bidask_imbalance.py.
 
 from __future__ import annotations
 
-from collections import deque
-from dataclasses import dataclass, field
-from typing import Deque, Dict, List, Optional, Tuple
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Tuple
+from .microstructure import DepthLevel, RollingStat
 
 LEVEL_WEIGHTS = [5.0, 3.0, 1.0, 0.0, 0.0]  # L1..L5
 
@@ -57,31 +57,6 @@ LAYERING_MIN_RATIO = 1.02    # every level must have grown at least 2%
 LAYERING_UNIFORMITY_TOL = 0.35  # per-level growth ratios must be within this band of each other
 
 EMA_SPAN = 10  # ticks; alpha = 2/(span+1), matching "persist across 10+ ticks" framing
-
-
-@dataclass(frozen=True)
-class DepthLevel:
-    price: float
-    qty: float
-
-
-@dataclass
-class RollingStat:
-    window: int
-    _buf: Deque[float] = field(default_factory=deque, repr=False)
-
-    def __post_init__(self) -> None:
-        self._buf = deque(maxlen=max(1, self.window))
-
-    def push(self, v: float) -> None:
-        if v and v > 0:
-            self._buf.append(v)
-
-    @property
-    def avg(self) -> Optional[float]:
-        if not self._buf:
-            return None
-        return sum(self._buf) / len(self._buf)
 
 
 def raw_imbalance(total_bid: float, total_ask: float) -> float:

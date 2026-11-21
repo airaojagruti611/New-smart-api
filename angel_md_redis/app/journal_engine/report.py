@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import datetime as dt
 from typing import List, Optional, Sequence
+from ..utils import safe_float
 
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
 
@@ -25,15 +26,8 @@ EXIT_CLASS = {"TRAILING_STOP": "trailing stop", "SL": "fixed stop", "FIXED_SL": 
               "TIME": "time stop", "EOD": "end of day"}
 
 
-def _f(v) -> Optional[float]:
-    try:
-        return None if v is None or v == "" else float(v)
-    except (TypeError, ValueError):
-        return None
-
-
 def ist(ts_ms) -> Optional[str]:
-    t = _f(ts_ms)
+    t = safe_float(ts_ms)
     if not t:
         return None
     return dt.datetime.fromtimestamp(t / 1000.0, IST).strftime("%Y-%m-%d %H:%M:%S IST")
@@ -53,15 +47,15 @@ def premium_summary(entry: float, peak: float, exit_px: float) -> dict:
 
 
 def _change(a, b) -> Optional[float]:
-    a, b = _f(a), _f(b)
+    a, b = safe_float(a), safe_float(b)
     return None if a is None or b is None else round(b - a, 6)
 
 
 def build_report(trade: dict, outcome: dict, counterfactuals: Sequence[dict], snapshots: Sequence[dict],
                  events: Sequence[dict], analogue: Optional[dict] = None, analogue_bucket: str = "") -> dict:
-    entry = _f(trade.get("entry_premium")) or 0.0
-    exit_px = _f(trade.get("exit_premium")) or entry
-    peak = _f(outcome.get("max_premium")) or max(entry, exit_px)
+    entry = safe_float(trade.get("entry_premium")) or 0.0
+    exit_px = safe_float(trade.get("exit_premium")) or entry
+    peak = safe_float(outcome.get("max_premium")) or max(entry, exit_px)
     inside = [s for s in snapshots if s.get("phase") != "POST_EXIT"]
     first, last = (inside[0], inside[-1]) if inside else ({}, {})
     reason = str(trade.get("exit_reason") or "")
@@ -76,19 +70,19 @@ def build_report(trade: dict, outcome: dict, counterfactuals: Sequence[dict], sn
     hyp = [{"policy": c.get("policy"), "exit_px": c.get("exit_px"), "exit_reason": c.get("exit_reason"),
             "net_pct": c.get("net_pct"), "net_pnl": c.get("net_pnl"), "capture_ratio": c.get("capture_ratio"),
             "censored": c.get("censored"), "kind": "HYPOTHETICAL"} for c in counterfactuals]
-    best = max(hyp, key=lambda c: _f(c["net_pct"]) or -1e9) if hyp else None
-    act_net = _f(outcome.get("net_pct"))
+    best = max(hyp, key=lambda c: safe_float(c["net_pct"]) or -1e9) if hyp else None
+    act_net = safe_float(outcome.get("net_pct"))
     better = None
     if best is not None and act_net is not None:
         better = {"policy": best["policy"], "hypothetical_net_pct": best["net_pct"],
-                  "actual_net_pct": act_net, "improvement_pct": round((_f(best["net_pct"]) or 0) - act_net, 4),
-                  "would_capture_more": (_f(best["net_pct"]) or 0) > act_net + 1e-9}
+                  "actual_net_pct": act_net, "improvement_pct": round((safe_float(best["net_pct"]) or 0) - act_net, 4),
+                  "would_capture_more": (safe_float(best["net_pct"]) or 0) > act_net + 1e-9}
     just = {
         "iv_change": _change(first.get("iv"), last.get("iv")),
-        "theta_at_exit": _f(last.get("theta")),
-        "spread_pct_entry": _f(first.get("spread_pct")), "spread_pct_exit": _f(last.get("spread_pct")),
+        "theta_at_exit": safe_float(last.get("theta")),
+        "spread_pct_entry": safe_float(first.get("spread_pct")), "spread_pct_exit": safe_float(last.get("spread_pct")),
         "oi_change": _change(first.get("oi"), last.get("oi")),
-        "liquidity_entry": _f(first.get("liquidity_score")), "liquidity_exit": _f(last.get("liquidity_score")),
+        "liquidity_entry": safe_float(first.get("liquidity_score")), "liquidity_exit": safe_float(last.get("liquidity_score")),
     }
     flags: List[str] = []
     if (just["iv_change"] or 0) < 0:
@@ -104,7 +98,7 @@ def build_report(trade: dict, outcome: dict, counterfactuals: Sequence[dict], sn
         if e.get("event_type") in ("EXIT_REQUEST", "EXIT_TRIGGER"):
             p = e.get("payload_json") or {}
             if isinstance(p, dict):
-                trig_bid = _f(p.get("bid"))
+                trig_bid = safe_float(p.get("bid"))
             break
     fill = {"trigger_bid": trig_bid, "exit_fill": exit_px,
             "slippage_pct": round((exit_px / trig_bid - 1.0) * 100.0, 4) if trig_bid else None}
@@ -120,7 +114,7 @@ def build_report(trade: dict, outcome: dict, counterfactuals: Sequence[dict], sn
         "actual": actual,
         "exit_cause": {"reason": reason, "class": EXIT_CLASS.get(base_reason, "other exit rule")},
         "trend_at_exit": {"trend_strength": trend, "strong": strong, "st_bias": last.get("st_bias"),
-                          "direction_score": _f(last.get("direction_score"))},
+                          "direction_score": safe_float(last.get("direction_score"))},
         "better_alternative": better,
         "exit_justification": just,
         "fill_vs_estimate": fill,

@@ -31,8 +31,9 @@ run_stock_entry_exit.py.
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Deque, Dict, List, Optional
+from .microstructure import classify_trade, compute_spread, DepthLevel, RollingStat
 
 SPREAD_AVG_WINDOW = 20
 SPREAD_EXIT_MULT = 1.5
@@ -50,68 +51,6 @@ WALL_PRICE_RANGE = 0.10
 SWEEP_MIN_LEVELS = 3
 SWEEP_VOL_MULT = 2.0
 TICK_VOL_AVG_WINDOW = 100
-
-
-@dataclass(frozen=True)
-class DepthLevel:
-    price: float
-    qty: float
-
-
-@dataclass(frozen=True)
-class SpreadResult:
-    raw_spread: float
-    spread_pct: float
-    mid: float
-
-
-def compute_spread(bid: Optional[float], ask: Optional[float]) -> SpreadResult:
-    if bid is None or ask is None or bid <= 0 or ask <= 0 or ask < bid:
-        return SpreadResult(0.0, 0.0, 0.0)
-    mid = (bid + ask) / 2.0
-    raw = ask - bid
-    pct = (raw / mid) * 100.0 if mid > 0 else 0.0
-    return SpreadResult(round(raw, 4), round(pct, 4), round(mid, 4))
-
-
-def classify_trade(
-    trade_price: Optional[float],
-    prev_trade_price: Optional[float],
-    bid: Optional[float],
-    ask: Optional[float],
-) -> str:
-    """Quote rule (hit the ask = BUY, hit the bid = SELL), tick-rule fallback."""
-    if trade_price is None or trade_price <= 0:
-        return "NONE"
-    if ask and trade_price >= ask:
-        return "BUY"
-    if bid and trade_price <= bid:
-        return "SELL"
-    if prev_trade_price is not None:
-        if trade_price > prev_trade_price:
-            return "BUY"
-        if trade_price < prev_trade_price:
-            return "SELL"
-    return "NONE"
-
-
-@dataclass
-class RollingStat:
-    window: int
-    _buf: Deque[float] = field(default_factory=deque, repr=False)
-
-    def __post_init__(self) -> None:
-        self._buf = deque(maxlen=max(1, self.window))
-
-    def push(self, v: float) -> None:
-        if v and v > 0:
-            self._buf.append(v)
-
-    @property
-    def avg(self) -> Optional[float]:
-        if not self._buf:
-            return None
-        return sum(self._buf) / len(self._buf)
 
 
 @dataclass(frozen=True)

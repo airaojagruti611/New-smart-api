@@ -20,13 +20,13 @@ Reads keys only (no streams consumed). Run while the pipeline is live:
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import sys
 from collections import defaultdict
 from typing import Dict, List, Optional
 
 from dotenv import load_dotenv
+from app.redis_store import load_json_or_none
 
 load_dotenv()
 
@@ -38,17 +38,6 @@ LIQUIDITY_PREFIX = os.getenv("LIQUIDITY_SCORE_LATEST_PREFIX", "md:liquidity:scor
 BIDASK_PREFIX = os.getenv("BIDASK_LATEST_PREFIX", "md:bidask:latest:")
 EXPECTED_MOVE_PREFIX = os.getenv("EXPECTED_MOVE_LATEST_PREFIX", "md:expected_move:latest:")
 SIE_STRIKES_AROUND = int(os.getenv("SIE_STRIKES_AROUND", "5"))
-
-
-def _load(r: redis.Redis, key: str) -> Optional[dict]:
-    raw = r.get(key)
-    if not raw:
-        return None
-    try:
-        data = json.loads(raw)
-        return data if isinstance(data, dict) else None
-    except Exception:
-        return None
 
 
 def _f(v) -> Optional[float]:
@@ -81,7 +70,7 @@ def main() -> int:
     # (underlying, cp) -> strike -> tradingsymbol, from the greeks keys
     chain: Dict[tuple, Dict[float, str]] = defaultdict(dict)
     for key in r.scan_iter(match=f"{GREEKS_PREFIX}*", count=500):
-        doc = _load(r, key)
+        doc = load_json_or_none(r, key)
         if not doc:
             continue
         und = str(doc.get("underlying") or "").upper()
@@ -98,7 +87,7 @@ def main() -> int:
     # spot per underlying from Module 8 (the liquidity payload carries no spot)
     spots: Dict[str, float] = {}
     for und in {u for (u, _cp) in chain}:
-        spot = _f((_load(r, f"{EXPECTED_MOVE_PREFIX}{und}") or {}).get("spot_price"))
+        spot = _f((load_json_or_none(r, f"{EXPECTED_MOVE_PREFIX}{und}") or {}).get("spot_price"))
         if spot:
             spots[und] = spot
 

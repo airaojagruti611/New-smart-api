@@ -31,6 +31,14 @@ def api_failed(body: dict | None) -> bool:
     return False
 
 
+def is_rate_limited(body: dict | None) -> bool:
+    """Angel answers over-limit calls with HTTP 403 + plain text "exceeding access rate"."""
+    if not body or not isinstance(body, dict):
+        return False
+    msg = str(body.get("message") or body.get("msg") or "").lower()
+    return "access rate" in msg or body.get("http_status") == 429
+
+
 def api_error_text(body: dict | None) -> str:
     if not body or not isinstance(body, dict):
         return "empty"

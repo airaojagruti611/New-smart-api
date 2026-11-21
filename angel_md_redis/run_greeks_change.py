@@ -37,6 +37,8 @@ import time
 from typing import List, Optional
 
 import redis
+from app.redis_store import ensure_group, load_json_or_none
+from app.utils import safe_float
 
 try:
     from zoneinfo import ZoneInfo
@@ -87,34 +89,6 @@ DIVIDEND_OR_CARRY = float(os.getenv("GREEKS_CHANGE_DIVIDEND_OR_CARRY", "0.0"))
 EXPIRY_CLOSE_HHMM = os.getenv("EXPIRY_CLOSE_HHMM", "15:30")
 
 log = setup_logger("greeks_change")
-
-
-def ensure_group(r: redis.Redis, stream: str, group: str) -> None:
-    try:
-        r.xgroup_create(stream, group, id="0", mkstream=True)
-    except redis.exceptions.ResponseError as e:
-        if "BUSYGROUP" not in str(e):
-            raise
-
-
-def _safe_float(v) -> Optional[float]:
-    try:
-        if v is None or v == "":
-            return None
-        return float(v)
-    except Exception:
-        return None
-
-
-def _load_json(r: redis.Redis, key: str) -> Optional[dict]:
-    raw = r.get(key)
-    if not raw:
-        return None
-    try:
-        data = json.loads(raw)
-        return data if isinstance(data, dict) else None
-    except Exception:
-        return None
 
 
 def _parse_flag_list(raw) -> List[str]:
@@ -182,7 +156,7 @@ def _candidate_from_strike_select(doc: dict, expiry_fallback: str) -> Optional[d
     if str(doc.get("status") or "").strip().upper() != "OK":
         return None
     tsym = str(doc.get("tradingsymbol") or "").strip().upper()
-    strike = _safe_float(doc.get("strike"))
+    strike = safe_float(doc.get("strike"))
     side = str(doc.get("side") or "").strip().upper()
     if not tsym or strike is None or side not in ("CE", "PE"):
         return None
@@ -190,7 +164,7 @@ def _candidate_from_strike_select(doc: dict, expiry_fallback: str) -> Optional[d
         "tradingsymbol": tsym,
         "strike": strike,
         "option_type": side,
-        "spot": _safe_float(doc.get("spot")),
+        "spot": safe_float(doc.get("spot")),
         "expiry": str(doc.get("expiry") or expiry_fallback).strip(),
         "origin": "strike_select",
     }
@@ -200,7 +174,7 @@ def _candidate_from_strikeflow(doc: dict, expiry: str) -> Optional[dict]:
     if str(doc.get("status") or "").strip().upper() != "OK":
         return None
     tsym = str(doc.get("chosen_tradingsymbol") or "").strip().upper()
-    strike = _safe_float(doc.get("chosen_strike"))
+    strike = safe_float(doc.get("chosen_strike"))
     side = str(doc.get("chosen_cp") or "").strip().upper()
     if not tsym or strike is None or side not in ("CE", "PE"):
         return None
@@ -208,7 +182,7 @@ def _candidate_from_strikeflow(doc: dict, expiry: str) -> Optional[dict]:
         "tradingsymbol": tsym,
         "strike": strike,
         "option_type": side,
-        "spot": _safe_float(doc.get("spot")),
+        "spot": safe_float(doc.get("spot")),
         "expiry": expiry,
         "origin": "strikeflow",
     }
@@ -221,9 +195,9 @@ def _candidate_from_atm_phase(
     preferred = "CE" if family != "bearish" else "PE"
     sides = [preferred, "PE" if preferred == "CE" else "CE"]
     for side in sides:
-        gp = _load_json(r, f"{GREEKS_PHASE_UNDERLYING_PREFIX}{sym}:{side}") or {}
+        gp = load_json_or_none(r, f"{GREEKS_PHASE_UNDERLYING_PREFIX}{sym}:{side}") or {}
         tsym = str(gp.get("tradingsymbol") or "").strip().upper()
-        strike = _safe_float(gp.get("strike")) or _strike_from_tsym(tsym)
+        strike = safe_float(gp.get("strike")) or _strike_from_tsym(tsym)
         option_type = str(gp.get("cp") or gp.get("side") or side).strip().upper()
         if not tsym or strike is None or option_type not in ("CE", "PE"):
             continue
@@ -246,12 +220,12 @@ def resolve_candidate(
 ) -> Optional[dict]:
     expiry = str(r.hget(ACTIVE_EXPIRY_HASH, sym) or "").strip()
     ss = _candidate_from_strike_select(
-        _load_json(r, f"{STRIKE_SELECT_LATEST_PREFIX}{sym}") or {}, expiry
+        load_json_or_none(r, f"{STRIKE_SELECT_LATEST_PREFIX}{sym}") or {}, expiry
     )
     if ss:
         return ss
     sf = _candidate_from_strikeflow(
-        _load_json(r, f"{STRIKEFLOW_LATEST_PREFIX}{sym}") or {}, expiry
+        load_json_or_none(r, f"{STRIKEFLOW_LATEST_PREFIX}{sym}") or {}, expiry
     )
     if sf:
         return sf
@@ -291,14 +265,14 @@ def main() -> None:
                     continue
 
                 em_doc = dict(fields)
-                latest_em = _load_json(r, f"{EXPECTED_MOVE_LATEST_PREFIX}{sym}")
+                latest_em = load_json_or_none(r, f"{EXPECTED_MOVE_LATEST_PREFIX}{sym}")
                 if latest_em:
                     em_doc.update(latest_em)
 
-                spot = _safe_float(em_doc.get("spot_price") or em_doc.get("spot"))
-                expected_move = _safe_float(em_doc.get("final_expected_move"))
+                spot = safe_float(em_doc.get("spot_price") or em_doc.get("spot"))
+                expected_move = safe_float(em_doc.get("final_expected_move"))
                 if expected_move is None:
-                    expected_move = _safe_float(em_doc.get("expected_move"))
+                    expected_move = safe_float(em_doc.get("expected_move"))
                 if expected_move is not None:
                     expected_move = abs(expected_move)
                 direction = str(em_doc.get("direction") or "")
@@ -315,20 +289,20 @@ def main() -> None:
                 if spot is None:
                     spot = cand.get("spot")
 
-                gp_doc = _load_json(r, f"{GREEKS_PHASE_LATEST_PREFIX}{tsym}") or {}
-                current_iv = iv_from_percent(_safe_float(gp_doc.get("iv")))
-                observed_delta = _safe_float(gp_doc.get("delta"))
-                observed_gamma = _safe_float(gp_doc.get("gamma"))
-                observed_theta = _safe_float(gp_doc.get("theta"))
-                observed_vega = _safe_float(gp_doc.get("vega"))
+                gp_doc = load_json_or_none(r, f"{GREEKS_PHASE_LATEST_PREFIX}{tsym}") or {}
+                current_iv = iv_from_percent(safe_float(gp_doc.get("iv")))
+                observed_delta = safe_float(gp_doc.get("delta"))
+                observed_gamma = safe_float(gp_doc.get("gamma"))
+                observed_theta = safe_float(gp_doc.get("theta"))
+                observed_vega = safe_float(gp_doc.get("vega"))
                 observed_greeks_source = str(
                     gp_doc.get("greeks_source") or gp_doc.get("source") or ""
                 ).strip() or "unavailable"
                 if strike is None:
-                    strike = _safe_float(gp_doc.get("strike")) or _strike_from_tsym(tsym)
+                    strike = safe_float(gp_doc.get("strike")) or _strike_from_tsym(tsym)
 
-                ba_doc = _load_json(r, f"{BIDASK_LATEST_PREFIX}{tsym}") or {}
-                observed_premium = _safe_float(ba_doc.get("mid"))
+                ba_doc = load_json_or_none(r, f"{BIDASK_LATEST_PREFIX}{tsym}") or {}
+                observed_premium = safe_float(ba_doc.get("mid"))
 
                 time_to_expiry = _time_to_expiry_years(expiry_iso) if expiry_iso else None
 

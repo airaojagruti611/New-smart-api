@@ -27,6 +27,8 @@ from app import addons as A
 from app.candle_io import parse_candle_fields, read_last_candles_multi
 from app.candle_types import Candle
 from app.config import load_symbols
+from app.redis_store import ensure_group
+from app.utils import safe_float
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 IN_1M = os.getenv("STREAM_CANDLES_1M", "md:candles:1m")
@@ -87,22 +89,13 @@ def load_sectors(path: str = SECTORS_FILE) -> Dict[str, str]:
     return {str(k).upper(): str(v) for k, v in data.items() if not str(k).startswith("_")}
 
 
-def _num(v) -> Optional[float]:
-    try:
-        if v is None or v == "":
-            return None
-        return float(v)
-    except Exception:
-        return None
-
-
 def parse_tick(fields: dict) -> dict:
     """Subset of an md:ticks:eq entry; circuit fields come from ws_producer SNAP_QUOTE (empty if the feed omits them)."""
     return {
-        "ltp": _num(fields.get("ltp")), "prev_close": _num(fields.get("c")), "open": _num(fields.get("o")),
-        "cum_vol": _num(fields.get("vol")), "tbq": _num(fields.get("tbq")), "tsq": _num(fields.get("tsq")),
-        "upper": _num(fields.get("upper_circuit_limit") or fields.get("upper_circuit")),
-        "lower": _num(fields.get("lower_circuit_limit") or fields.get("lower_circuit")),
+        "ltp": safe_float(fields.get("ltp")), "prev_close": safe_float(fields.get("c")), "open": safe_float(fields.get("o")),
+        "cum_vol": safe_float(fields.get("vol")), "tbq": safe_float(fields.get("tbq")), "tsq": safe_float(fields.get("tsq")),
+        "upper": safe_float(fields.get("upper_circuit_limit") or fields.get("upper_circuit")),
+        "lower": safe_float(fields.get("lower_circuit_limit") or fields.get("lower_circuit")),
     }
 
 
@@ -250,19 +243,11 @@ class AddonsEngine:
         return doc
 
 
-def ensure_group(r, stream: str, group: str) -> None:
-    try:
-        r.xgroup_create(stream, group, id="$", mkstream=True)
-    except redis.exceptions.ResponseError as e:
-        if "BUSYGROUP" not in str(e):
-            raise
-
-
 def main() -> None:
     symbols = ({s.strip().upper() for s in _SYMS_ENV.split(",") if s.strip()} if _SYMS_ENV
                else set(load_symbols()))
     r = redis.from_url(REDIS_URL, decode_responses=True)
-    ensure_group(r, IN_1M, GROUP)
+    ensure_group(r, IN_1M, GROUP, start_id="$")
     eng = AddonsEngine(r, symbols, load_sectors())
     eng.seed()
     print(f"[ADDONS] reading {IN_1M}, writing {OUT_STREAM} + {LATEST_PREFIX}*, symbols={len(symbols)}")

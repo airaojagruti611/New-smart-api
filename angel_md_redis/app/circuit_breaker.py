@@ -40,6 +40,7 @@ from dataclasses import dataclass, replace
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 from app.order_executor.charges import ChargeRates, charges, load_rates
+from .utils import env_float
 
 # ── states ───────────────────────────────────────────────────────────────────
 ARMED, WARNING = "ARMED", "WARNING"
@@ -92,13 +93,6 @@ def _f(v, d: float = 0.0) -> float:
     except (TypeError, ValueError):
         return d
     return x if math.isfinite(x) else d
-
-
-def _env_f(name: str, default: float) -> float:
-    try:
-        return float(os.getenv(name, str(default)))
-    except ValueError:
-        return default
 
 
 def _env_choice(name: str, default: str, allowed: Sequence[str]) -> str:
@@ -154,7 +148,7 @@ class CircuitConfig:
     @staticmethod
     def from_env() -> "CircuitConfig":
         d = CircuitConfig()
-        g = _env_f
+        g = env_float
         ops = tuple(sorted(o.strip().lower() for o in os.getenv("CB_OPERATORS", "").split(",") if o.strip()))
         return CircuitConfig(
             daily_loss_cap=g("CB_DAILY_LOSS_CAP", d.daily_loss_cap),

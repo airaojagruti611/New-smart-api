@@ -44,7 +44,9 @@ import time
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from app import derivs as D
+from app.angel_rest import is_rate_limited
 from app.logging_setup import setup_logger
+from app.utils import env_float
 
 log = setup_logger("derivs_poller")
 
@@ -52,25 +54,18 @@ QUOTE_URL = "https://apiconnect.angelone.in/rest/secure/angelbroking/market/v1/q
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
 
 
-def _env_f(name: str, default: float) -> float:
-    try:
-        return float(os.getenv(name, str(default)))
-    except ValueError:
-        return default
-
-
 def _env_b(name: str, default: bool) -> bool:
     return str(os.getenv(name, "1" if default else "0")).strip().lower() in ("1", "true", "yes", "on")
 
 
-POLL_SEC = _env_f("DERIVS_POLL_SEC", 60)
-REQ_SLEEP_SEC = _env_f("DERIVS_REQ_SLEEP_SEC", 1.1)
-RATE_LIMIT_BACKOFF_SEC = _env_f("DERIVS_RATE_LIMIT_BACKOFF_SEC", 3)
-MAX_TOKENS = int(_env_f("DERIVS_MAX_TOKENS", D.MAX_TOKENS_PER_REQUEST))
+POLL_SEC = env_float("DERIVS_POLL_SEC", 60)
+REQ_SLEEP_SEC = env_float("DERIVS_REQ_SLEEP_SEC", 1.1)
+RATE_LIMIT_BACKOFF_SEC = env_float("DERIVS_RATE_LIMIT_BACKOFF_SEC", 3)
+MAX_TOKENS = int(env_float("DERIVS_MAX_TOKENS", D.MAX_TOKENS_PER_REQUEST))
 POLL_OFF_HOURS = _env_b("DERIVS_POLL_OFF_HOURS", False)
 ENABLE_FUT = _env_b("DERIVS_ENABLE_FUTURES", True)
 ENABLE_VIX = _env_b("DERIVS_ENABLE_VIX", True)
-KEY_TTL_SEC = int(_env_f("DERIVS_KEY_TTL_SEC", 86400))
+KEY_TTL_SEC = int(env_float("DERIVS_KEY_TTL_SEC", 86400))
 FUT_PREFIX = os.getenv("OI_FUTURES_LATEST_PREFIX", "md:oi:futures:latest:")
 VIX_KEY = os.getenv("DERIVS_VIX_KEY", "md:vix:latest")
 STATUS_STREAM = os.getenv("DERIVS_STATUS_STREAM", "md:derivs:cycle")   # one entry per cycle (health)
@@ -80,11 +75,11 @@ AUTH_ERROR_CODES = {"AG8001", "AG8002", "AG8003"}   # invalid / expired / missin
 
 def config_from_env() -> D.DerivsConfig:
     return D.DerivsConfig(
-        oi_chg_pct_min=_env_f("DERIVS_OI_CHG_PCT_MIN", 0.5),
-        price_chg_pct_min=_env_f("DERIVS_PRICE_CHG_PCT_MIN", 0.05),
-        window_sec=_env_f("DERIVS_WINDOW_SEC", 300),
-        roll_days=int(_env_f("DERIVS_FUT_ROLL_DAYS", 3)),
-        months=int(_env_f("DERIVS_FUT_MONTHS", 2)),
+        oi_chg_pct_min=env_float("DERIVS_OI_CHG_PCT_MIN", 0.5),
+        price_chg_pct_min=env_float("DERIVS_PRICE_CHG_PCT_MIN", 0.05),
+        window_sec=env_float("DERIVS_WINDOW_SEC", 300),
+        roll_days=int(env_float("DERIVS_FUT_ROLL_DAYS", 3)),
+        months=int(env_float("DERIVS_FUT_MONTHS", 2)),
     )
 
 
@@ -97,14 +92,6 @@ def in_market_hours(now: Optional[dt.datetime] = None) -> bool:
     if now.weekday() >= 5:
         return False
     return "09:15" <= now.strftime("%H:%M") < "15:30"
-
-
-def is_rate_limited(body: Optional[dict]) -> bool:
-    """Angel answers over-limit calls with HTTP 403 / "exceeding access rate"."""
-    if not isinstance(body, dict):
-        return False
-    msg = str(body.get("message") or body.get("msg") or "").lower()
-    return "access rate" in msg or "exceeding" in msg or body.get("http_status") == 429
 
 
 def error_code(body: Optional[dict]) -> str:

@@ -31,8 +31,9 @@ in run_order_flow.py.
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Deque, Dict, List, Optional, Tuple
+from .microstructure import classify_trade, DepthLevel, RollingStat
 
 # ── Config defaults ──────────────────────────────────────────────────────
 DIRECTION_WINDOW = 50
@@ -47,59 +48,6 @@ LEVEL_HOLD_CONFIRM_DIST_MULT = 3.0   # must move this many x tol away to confirm
 REFRESH_WINDOW = 50
 REFRESH_FAST_MULT = 0.7             # interval < 0.7x avg -> ACTIVE_DEFENSE
 REFRESH_SLOW_MULT = 1.5             # interval > 1.5x avg -> PASSIVE
-
-
-@dataclass(frozen=True)
-class DepthLevel:
-    price: float
-    qty: float
-
-
-@dataclass
-class RollingStat:
-    window: int
-    _buf: Deque[float] = field(default_factory=deque, repr=False)
-
-    def __post_init__(self) -> None:
-        self._buf = deque(maxlen=max(1, self.window))
-
-    def push(self, v: float) -> None:
-        if v and v > 0:
-            self._buf.append(v)
-
-    @property
-    def avg(self) -> Optional[float]:
-        if not self._buf:
-            return None
-        return sum(self._buf) / len(self._buf)
-
-
-# ── Trade classification (quote rule + tick-rule fallback) ────────────────
-
-def classify_trade(
-    trade_price: Optional[float],
-    prev_trade_price: Optional[float],
-    bid: Optional[float],
-    ask: Optional[float],
-) -> str:
-    """
-    Buy pressure  = trades that hit the ask (aggressive buyer lifting offers)
-    Sell pressure = trades that hit the bid (aggressive seller hitting bids)
-    Falls back to the tick rule (price vs previous print) when the trade
-    prints inside the spread and can't be quote-classified.
-    """
-    if trade_price is None or trade_price <= 0:
-        return "NONE"
-    if ask and trade_price >= ask:
-        return "BUY"
-    if bid and trade_price <= bid:
-        return "SELL"
-    if prev_trade_price is not None:
-        if trade_price > prev_trade_price:
-            return "BUY"
-        if trade_price < prev_trade_price:
-            return "SELL"
-    return "NONE"
 
 
 @dataclass(frozen=True)

@@ -120,7 +120,7 @@ Stop everything:
 .\stop_all.ps1
 ```
 
-Restart only after `stop_all.ps1`. Do not start the old per-stream archivers (`run_archiver_all.py`, `run_archiver_candles_*.py`, `run_archiver_signals_csv.py`) at the same time — they share the same Redis consumer group as `run_archiver_layers.py`.
+Restart only after `stop_all.ps1`. Do not start the old per-stream archivers (`run_archiver_all.py`, `run_archiver_signals_csv.py`) at the same time — they share the same Redis consumer group as `run_archiver_layers.py`.
 
 ### Option B — All services at once (Linux / Git Bash / WSL)
 
@@ -131,12 +131,16 @@ chmod +x run_all.sh
 ./run_all.sh
 ```
 
-Logs go to `logs/YYYY-MM-DD/`.  
-Stop everything:
+Logs go to `logs/YYYY-MM-DD/` (override the base folder with `LOG_DIR`).  
+Stop everything (SIGTERM, then SIGKILL after `STOP_TIMEOUT`, default 20 s; pid files from every date folder are found):
 
 ```bash
-kill $(cat logs/$(date +%F)/pids/*.pid)
+./stop_all.sh            # stop all workers
+./stop_all.sh --check    # list running workers only
 ```
+
+Both launchers refuse to start while workers from a previous run are still alive
+(set `ALLOW_DUPLICATE_START=1` to override). `.\stop_all.ps1 -Check` lists running workers on Windows.
 
 ### Option C — Manual (separate terminals)
 
@@ -300,7 +304,7 @@ Archive one stream only (example):
 python run_archiver_layers.py greeks_change
 ```
 
-Do **not** also start `run_archiver_all.py`, `run_archiver_candles_*.py`, or `run_archiver_signals_csv.py`.
+Do **not** also start `run_archiver_all.py` or `run_archiver_signals_csv.py`. To archive a single stream, pass its name instead (e.g. `python run_archiver_layers.py candles_5m`; `list` shows all names).
 
 ---
 
@@ -575,10 +579,54 @@ Start **producer first**; signal workers need candles/ticks flowing (market hour
 
 ## Stop services
 
-- Windows launcher: `.\stop_all.ps1`
+- Windows launcher: `.\stop_all.ps1` (`-Check` to list running workers)
+- Linux launcher: `./stop_all.sh` (`--check` to list running workers)
 - Manual: `Ctrl+C` in each terminal
 - Redis: `docker compose down`
-- `run_all.sh`: kill PIDs as shown in Step 6B
+
+---
+
+## Freshness & safety settings (QA fixes, 2026-10-05)
+
+Every consumer group starts at id `0`, so a worker replays stream history on
+first start. Decision-path workers judge age from the **source** (Redis stream
+id time, `bar_ts_ms`, `signal_ts_ms`, quote tick time) and ACK + skip anything
+older than these limits:
+
+| Env var | Default | Where |
+|---|---|---|
+| `LEVEL_MAX_BAR_AGE_SEC` | 120 | level_entry: older bars only warm up state, never signal |
+| `ENTRY_MAX_SIGNAL_AGE_SEC` | 120 | entry_trigger / momentum_confirm |
+| `STRIKE_INTEL_MAX_SIGNAL_AGE_SEC` | 120 | strike_intel (also starts the chain clock `signal_ts_ms` at the break bar) |
+| `PROB_MAX_SIGNAL_AGE_SEC` / `RANK_MAX_SIGNAL_AGE_SEC` / `ICARE_MAX_SIGNAL_AGE_SEC` | 60 | probability / ranking / ICARE |
+| `RANK_CANDIDATE_TTL_SEC` | 60 | ranking book, measured from signal time |
+| `EXEC_COMMAND_TTL_SEC` | 5 | executor: age of the md:icare message |
+| `EXEC_MAX_SIGNAL_AGE_SEC` | 60 | executor: age of the chain origin (`signal_ts_ms`) |
+| `EXEC_EXIT_QUOTE_MAX_AGE_SEC` | 30 | live/paper exits: after this, price off the last known bid (an SL exit never stalls) |
+| `JOURNAL_MAX_FILL_AGE_SEC` / `JOURNAL_MAX_QUOTE_AGE_SEC` | 120 / 30 | journal (shadow mode only; real fills are always booked) |
+| `GREEKS_MAX_AGE_SEC` | 180 | joiner (older broker greeks → local Black-Scholes) |
+| `COMPOSITE_OVERRIDE_MAX_AGE_SEC` | 60 | composite FORCE_EXIT (held contracts only) |
+| `OI_BOOK_MAX_AGE_SEC` | 22500 | OI book keeps the whole session |
+| `EQ_TICK_HEARTBEAT_SEC` | 5 | producer re-emits an unchanged equity book |
+
+Other behaviour changes:
+
+- **Shadow mode never writes `md:exec:fill`**; every fill carries `exec_mode` and the
+  journal opens positions only from fills of its own mode.
+- **Live exits:** the journal publishes `md:exec:exit_request`; the executor works a
+  SELL LIMIT ladder (never market) and confirms via `md:exec:exit_fill`. A live position
+  stays in `md:position:open:*` with `exit_pending` until the sell is confirmed.
+  `EXEC_EXIT_ENABLED=1` (default) is required by the live gate.
+- In paper/live the journal **never discards a real fill**: a fill that breaks a rule (≤ SL,
+  after the EOD cut-off, stale) is opened with `opened_forced` and exited immediately.
+- Quote age is measured from `recv_ts_ms` (local receive time) on `md:bidask:latest:*`.
+- ICARE `expected_value` is now **net of round-trip charges** (`gross_ev`, `charges` also published).
+- Daily pivots reject degenerate / after-close / out-of-date daily bars and keep the existing levels.
+
+**After deploying these fixes:** candles already in Redis use the old timestamps
+(Angel history stamped at bar start, epoch-aligned 10m/30m). Before the next session
+clear the candle/pivot streams (or `FLUSHDB` on a dev box) and re-run
+`python run_history_bootstrap.py`.
 
 ---
 

@@ -13,16 +13,9 @@ import threading
 import time
 
 from app.angel_auth import login
-from app.config import ANGEL_API_KEY, ANGEL_CLIENT_CODE, load_symbols
+from app.config import ANGEL_API_KEY, ANGEL_CLIENT_CODE, GREEKS_POLL_SEC, load_symbols
 from app.greeks_poller import GreeksPoller
 from app.ws_producer import MarketDataProducer
-
-try:
-    from app.config import GREEKS_POLL_SEC
-except Exception:
-    GREEKS_POLL_SEC = 5
-
-PER_REQUEST_SLEEP = 0.12
 
 
 def poll_loop(poller: GreeksPoller, active_expiry_fn, poll_sec: float = GREEKS_POLL_SEC, max_cycles: int = 0) -> int:
@@ -31,7 +24,7 @@ def poll_loop(poller: GreeksPoller, active_expiry_fn, poll_sec: float = GREEKS_P
     while not max_cycles or cycles < max_cycles:
         active = dict(active_expiry_fn() or {})
         if active:
-            ok = poller.poll_once(active_expiry=active, per_request_sleep=PER_REQUEST_SLEEP)
+            ok = poller.poll_once(active_expiry=active)
             print(f"[GREEKS] poll cycle ok={ok}/{len(active)} underlyings")
         cycles += 1
         if max_cycles and cycles >= max_cycles:

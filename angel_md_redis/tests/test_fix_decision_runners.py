@@ -23,6 +23,12 @@ class FakeRedis:
     def get(self, k):
         return self.kv.get(k)
 
+    def sadd(self, k, *ms):
+        self.sets.setdefault(k, set()).update(ms)
+
+    def sismember(self, k, m):
+        return int(m in self.sets.get(k, set()))
+
     def set(self, k, v, ex=None):
         self.kv[k] = v
 

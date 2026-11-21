@@ -32,6 +32,7 @@ from typing import Dict, FrozenSet, Optional, Tuple
 from app.order_executor.market import Quote
 from app.slippage_calibration import CalibrationConfig, bucket_key, join_fill
 from app.slippage_estimator import check_quote, estimate_slippage
+from .utils import env_float
 
 URGENT = "URGENT"
 NORMAL = "NORMAL"
@@ -55,11 +56,7 @@ class ExitSlippageConfig:
     def from_env() -> "ExitSlippageConfig":
         d = ExitSlippageConfig()
 
-        def f(name: str, default: float) -> float:
-            try:
-                return float(os.getenv(name, str(default)))
-            except ValueError:
-                return default
+        f = env_float
 
         age = f("SLIPPAGE_EXIT_MAX_QUOTE_AGE_SEC",
                 f("SLIPPAGE_MAX_QUOTE_AGE_SEC", f("EXEC_MAX_QUOTE_AGE_SEC", d.max_quote_age_ms / 1000.0)))

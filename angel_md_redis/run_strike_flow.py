@@ -32,7 +32,7 @@ from __future__ import annotations
 import json
 import os
 import time
-from typing import Dict, List, Optional
+from typing import Dict, List
 
 import redis
 
@@ -48,6 +48,8 @@ from app.strike_flow import (
     select_strike,
     vol_oi_ratio,
 )
+from app.redis_store import ensure_group, load_json_or_none
+from app.utils import safe_float
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 
@@ -75,34 +77,6 @@ BOOK_MAX_AGE_MS = env_ms("STRIKEFLOW_BOOK_MAX_AGE_SEC", 120)
 SWEEP_MAX_AGE_MS = env_ms("STRIKEFLOW_SWEEP_MAX_AGE_SEC", 30)
 
 log = setup_logger("strike_flow")
-
-
-def ensure_group(r: redis.Redis, stream: str, group: str) -> None:
-    try:
-        r.xgroup_create(stream, group, id="0", mkstream=True)
-    except redis.exceptions.ResponseError as e:
-        if "BUSYGROUP" not in str(e):
-            raise
-
-
-def _safe_float(v) -> Optional[float]:
-    try:
-        if v is None or v == "":
-            return None
-        return float(v)
-    except Exception:
-        return None
-
-
-def _load_json(r: redis.Redis, key: str) -> Optional[dict]:
-    raw = r.get(key)
-    if not raw:
-        return None
-    try:
-        data = json.loads(raw)
-        return data if isinstance(data, dict) else None
-    except Exception:
-        return None
 
 
 class ContractState:
@@ -182,7 +156,7 @@ def main() -> None:
                         sym = str(fields.get("symbol") or "").strip().upper()
                         if not sym or sym not in symbols:
                             continue
-                        ltp = _safe_float(fields.get("ltp"))
+                        ltp = safe_float(fields.get("ltp"))
                         if ltp:
                             spot_by_sym[sym] = ltp
                             spot_ts_by_sym[sym] = tick_ts_ms(fields, int(time.time() * 1000)) or 0
@@ -194,12 +168,12 @@ def main() -> None:
                     if not und or not tsym or und not in symbols:
                         continue
 
-                    strike = _safe_float(fields.get("strike")) or 0.0
+                    strike = safe_float(fields.get("strike")) or 0.0
                     cp = str(fields.get("cp") or "").strip().upper()
-                    vol = _safe_float(fields.get("vol")) or 0.0
-                    oi = _safe_float(fields.get("oi")) or 0.0
-                    bid = _safe_float(fields.get("bid")) or 0.0
-                    ask = _safe_float(fields.get("ask")) or 0.0
+                    vol = safe_float(fields.get("vol")) or 0.0
+                    oi = safe_float(fields.get("oi")) or 0.0
+                    bid = safe_float(fields.get("bid")) or 0.0
+                    ask = safe_float(fields.get("ask")) or 0.0
 
                     book = contracts_by_underlying.setdefault(und, {})
                     st = book.setdefault(tsym, ContractState())
@@ -245,7 +219,7 @@ def main() -> None:
             pcr = pcr_tracker.setdefault(und, PutCallRatioTracker())
             pcr.update(call_vol, put_vol)
 
-            bias_doc = _load_json(r, f"{ORDERFLOW_LATEST_PREFIX}{und}")
+            bias_doc = load_json_or_none(r, f"{ORDERFLOW_LATEST_PREFIX}{und}")
             bias = str((bias_doc or {}).get("bias") or "NEUTRAL")
 
             candidates: List[StrikeCandidate] = []
@@ -256,18 +230,18 @@ def main() -> None:
                 voi = vol_oi_ratio(st.vol, st.oi)
                 voi_class = classify_vol_oi(voi)
 
-                sm_doc = _load_json(r, f"{SMARTMONEY_LATEST_PREFIX}{tsym}") or {}
+                sm_doc = load_json_or_none(r, f"{SMARTMONEY_LATEST_PREFIX}{tsym}") or {}
                 sweep_signal = str(sm_doc.get("sweep_signal") or "NONE")
                 sweep_confirmed = (
                     str(sm_doc.get("sweep_confirmed") or "0") == "1"
                     and is_fresh_payload(sm_doc, now_ms, SWEEP_MAX_AGE_MS)
                 )
 
-                ba_doc = _load_json(r, f"{BIDASK_LATEST_PREFIX}{tsym}") or {}
-                spread_pct = _safe_float(ba_doc.get("spread_pct")) or 0.0
-                spread_ratio = _safe_float(ba_doc.get("spread_ratio"))
+                ba_doc = load_json_or_none(r, f"{BIDASK_LATEST_PREFIX}{tsym}") or {}
+                spread_pct = safe_float(ba_doc.get("spread_pct")) or 0.0
+                spread_ratio = safe_float(ba_doc.get("spread_ratio"))
 
-                of_doc = _load_json(r, f"{ORDERFLOW_LATEST_PREFIX}{tsym}") or {}
+                of_doc = load_json_or_none(r, f"{ORDERFLOW_LATEST_PREFIX}{tsym}") or {}
                 refresh_events = []
                 try:
                     refresh_events = json.loads(of_doc.get("refresh_events") or "[]")

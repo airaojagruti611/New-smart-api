@@ -3,14 +3,7 @@ import time
 from app.angel_auth import login
 from app.redis_store import RedisStore
 from app.greeks_poller import GreeksPoller
-
-try:
-    from app.config import GREEKS_POLL_SEC
-except Exception:
-    GREEKS_POLL_SEC = 5  # seconds between polling cycles
-
-# Sleep between each underlying REST call to avoid rate limits
-PER_REQUEST_SLEEP = 0.12
+from app.config import GREEKS_POLL_SEC
 
 
 def main():
@@ -38,7 +31,7 @@ def main():
                 print(f"[GREEKS] active_expiry ready: {active}")
                 waiting_logged = False
 
-            ok = poller.poll_once(active_expiry=active, per_request_sleep=PER_REQUEST_SLEEP)
+            ok = poller.poll_once(active_expiry=active)
             print(f"[GREEKS] poll cycle ok={ok}/{len(active)} underlyings")
 
             time.sleep(GREEKS_POLL_SEC)

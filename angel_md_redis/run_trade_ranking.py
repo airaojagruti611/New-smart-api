@@ -65,6 +65,8 @@ from run_adaptive_tsl import CFG as TSL_CFG
 from run_adaptive_tsl import Inputs, build_snapshot
 from run_icare import CFG as ICARE_CFG
 from run_icare import liquidity_max_lots, load_journal_daily, load_positions, load_sectors, portfolio_state
+from app.redis_store import ensure_group
+from app.utils import safe_float
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 MODE = os.getenv("RANK_MODE", "shadow").strip().lower()
@@ -135,23 +137,6 @@ log = setup_logger("trade_ranking")
 
 # ── helpers ─────────────────────────────────────────────────────────────
 
-def ensure_group(r: redis.Redis, stream: str, group: str) -> None:
-    try:
-        r.xgroup_create(stream, group, id="0", mkstream=True)
-    except redis.exceptions.ResponseError as e:
-        if "BUSYGROUP" not in str(e):
-            raise
-
-
-def _f(v) -> Optional[float]:
-    try:
-        if v is None or v == "":
-            return None
-        return float(v)
-    except Exception:
-        return None
-
-
 def _s(v) -> Optional[str]:
     v = "" if v is None else str(v).strip()
     return v or None
@@ -166,7 +151,7 @@ def _json(raw, default):
 
 
 def fresh(doc: dict, now_ms: int, max_age_ms: int) -> dict:
-    ts = _f(doc.get("ts_ms")) if doc else None
+    ts = safe_float(doc.get("ts_ms")) if doc else None
     return doc if ts is not None and now_ms - ts <= max_age_ms else {}
 
 
@@ -187,7 +172,7 @@ def em_fit_from_top(prob: dict) -> Optional[float]:
     tsym = prob.get("tradingsymbol")
     for row in _json(prob.get("top"), []):
         if isinstance(row, dict) and row.get("tradingsymbol") == tsym:
-            return _f((row.get("components") or {}).get("em_fit"))
+            return safe_float((row.get("components") or {}).get("em_fit"))
     return None
 
 
@@ -227,7 +212,7 @@ def build_candidate(prob: dict, inp: Inputs, sectors: Dict[str, str]) -> Candida
     tsl_pct, tsl_rule = propose_tsl(snap, side, TSL_CFG)
     trend_label, vol_band = trend_vol(snap, side, TSL_CFG)
     try:
-        hist_samples = int(_f(prob.get("history_samples")) or 0)
+        hist_samples = int(safe_float(prob.get("history_samples")) or 0)
     except Exception:
         hist_samples = 0
 
@@ -236,41 +221,41 @@ def build_candidate(prob: dict, inp: Inputs, sectors: Dict[str, str]) -> Candida
         side=side,
         tradingsymbol=tsym,
         candidate_id=candidate_id(prob),
-        ts_ms=int(_f(prob.get("ts_ms")) or 0),
-        strike=_f(prob.get("strike")),
+        ts_ms=int(safe_float(prob.get("ts_ms")) or 0),
+        strike=safe_float(prob.get("strike")),
         expiry=str(prob.get("expiry") or ""),
-        probability=_f(prob.get("probability")),
+        probability=safe_float(prob.get("probability")),
         probability_decision=str(prob.get("decision") or ""),
-        p_oi=_f(prob.get("p_oi")),
-        indicator_score=_f(ind.get("score")),
+        p_oi=safe_float(prob.get("p_oi")),
+        indicator_score=safe_float(ind.get("score")),
         volume_signal=vol_sig or _s(prob.get("entry_volume_signal")),
         volume_surge=bool(vol_sig and vol_sig.lower().startswith("strong")),
         regime=_s(regime.get("regime")),
         market_phase=_s(prob.get("market_phase")),
-        execution_quality=_f(prob.get("execution_quality")),
+        execution_quality=safe_float(prob.get("execution_quality")),
         imbalance=_s(imb.get("signal")),
         oi_positioning=_s(oi.get("positioning")) or _s(prob.get("entry_oi_positioning")),
-        greeks_score=_f(prob.get("greeks_score")),
-        liquidity_score=_f(liq.get("liquidity_score")),
+        greeks_score=safe_float(prob.get("greeks_score")),
+        liquidity_score=safe_float(liq.get("liquidity_score")),
         liquidity_band=str(liq.get("liquidity_band") or ""),
-        spread_pct=_f(ba.get("spread_pct")),
-        strike_score=_f(prob.get("strike_score")),
+        spread_pct=safe_float(ba.get("spread_pct")),
+        strike_score=safe_float(prob.get("strike_score")),
         em_fit=em_fit_from_top(prob),
         em_direction=_s(em.get("direction")) or _s(prob.get("em_direction")),
-        em_direction_score=_f(em.get("direction_score")),
-        em_confidence=_f(em.get("confidence")) if em else _f(prob.get("em_confidence")),
+        em_direction_score=safe_float(em.get("direction_score")),
+        em_confidence=safe_float(em.get("confidence")) if em else safe_float(prob.get("em_confidence")),
         htf_bias=_s(htf.get("bias")),
         st_bias=_s(st.get("bias")),
         amd_phase=_s(greeks.get("phase")),
-        premium=_f(ba.get("mid")) or _f(prob.get("premium")),
-        lot_size=_f(prob.get("lot_size")),
-        projected_gain=_f(prob.get("projected_premium_gain")),
-        projected_gain_iv_down=_f(prob.get("projected_premium_gain_iv_down")),
-        adverse_change=_f(prob.get("projected_premium_change_adverse")),
+        premium=safe_float(ba.get("mid")) or safe_float(prob.get("premium")),
+        lot_size=safe_float(prob.get("lot_size")),
+        projected_gain=safe_float(prob.get("projected_premium_gain")),
+        projected_gain_iv_down=safe_float(prob.get("projected_premium_gain_iv_down")),
+        adverse_change=safe_float(prob.get("projected_premium_change_adverse")),
         history_samples=hist_samples,
-        history_win_rate=_f(prob.get("history_win_rate")),
-        history_avg_win_pct=_f(prob.get("history_avg_win_pct")),
-        history_avg_loss_pct=_f(prob.get("history_avg_loss_pct")),
+        history_win_rate=safe_float(prob.get("history_win_rate")),
+        history_avg_win_pct=safe_float(prob.get("history_avg_win_pct")),
+        history_avg_loss_pct=safe_float(prob.get("history_avg_loss_pct")),
         liquidity_max_lots=liquidity_max_lots(liq),
         tsl_pct=tsl_pct,
         tsl_rule=tsl_rule,
@@ -382,7 +367,7 @@ def build_payload(res: RankResult, prob: dict, now_ms: int, emit: bool, flags: L
 
 def entry_signal_ms(entry: dict) -> Optional[int]:
     """Signal (origin) time of a book entry; None (-> expired) when unknown."""
-    v = _f(entry.get("signal_ms"))
+    v = safe_float(entry.get("signal_ms"))
     if v is not None and v > 0:
         return int(v)
     return ts_field_ms(entry.get("prob") if isinstance(entry.get("prob"), dict) else None, "signal_ts_ms")

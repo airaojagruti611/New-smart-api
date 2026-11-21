@@ -26,6 +26,7 @@ from app.capital_alloc import (
 from app.config import load_symbols
 from app.logging_setup import setup_logger
 from app.risk_management import risk_lot_from_env
+from app.redis_store import ensure_group
 
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
@@ -73,14 +74,6 @@ CFG = CapitalConfig(
 )
 
 log = setup_logger("capital_alloc")
-
-
-def ensure_group(r: redis.Redis, stream: str, group: str) -> None:
-    try:
-        r.xgroup_create(stream, group, id="0", mkstream=True)
-    except redis.exceptions.ResponseError as e:
-        if "BUSYGROUP" not in str(e):
-            raise
 
 
 def _load_regime(r: redis.Redis) -> dict:

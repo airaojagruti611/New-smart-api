@@ -27,6 +27,8 @@ from app.candle_types import Candle
 from app.config import load_symbols
 from app.htf_trend_filter import IST, htf_trend_bias
 from app.logging_setup import setup_logger
+from app.redis_store import ensure_group
+from app.utils import safe_float, safe_int
 
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
@@ -47,40 +49,14 @@ BOOTSTRAP_COUNT = int(os.getenv("HTF_BOOTSTRAP_COUNT", "50000"))
 log = setup_logger("htf_trend")
 
 
-def ensure_group(r: redis.Redis, stream: str, group: str) -> None:
-    try:
-        r.xgroup_create(stream, group, id="0", mkstream=True)
-    except redis.exceptions.ResponseError as e:
-        if "BUSYGROUP" not in str(e):
-            raise
-
-
-def _safe_float(v) -> Optional[float]:
-    try:
-        if v is None or v == "":
-            return None
-        return float(v)
-    except Exception:
-        return None
-
-
-def _safe_int(v) -> Optional[int]:
-    try:
-        if v is None or v == "":
-            return None
-        return int(float(v))
-    except Exception:
-        return None
-
-
 def _parse_1d(fields: dict) -> Optional[Tuple[str, Candle]]:
     sym = str(fields.get("symbol") or "").strip().upper()
-    ts_ms = _safe_int(fields.get("ts_ms"))
-    o = _safe_float(fields.get("o"))
-    h = _safe_float(fields.get("h"))
-    l = _safe_float(fields.get("l"))
-    c = _safe_float(fields.get("c"))
-    v = _safe_float(fields.get("v")) or 0.0
+    ts_ms = safe_int(fields.get("ts_ms"))
+    o = safe_float(fields.get("o"))
+    h = safe_float(fields.get("h"))
+    l = safe_float(fields.get("l"))
+    c = safe_float(fields.get("c"))
+    v = safe_float(fields.get("v")) or 0.0
     if not sym or ts_ms is None or o is None or h is None or l is None or c is None:
         return None
     return sym, Candle(ts_ms=ts_ms, o=o, h=h, l=l, c=c, v=v)

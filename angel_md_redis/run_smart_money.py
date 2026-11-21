@@ -20,7 +20,7 @@ from __future__ import annotations
 import json
 import os
 import time
-from typing import Dict, List, Optional
+from typing import Dict, List
 
 import redis
 
@@ -28,6 +28,8 @@ from app.config import load_symbols
 from app.logging_setup import setup_logger
 from app.order_flow import CumVolTradeQty, tick_ts_ms
 from app.smart_money import DepthLevel, SmartMoneyDetector, SmartMoneySignal
+from app.redis_store import ensure_group
+from app.utils import safe_float
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 
@@ -46,29 +48,12 @@ LATEST_TTL_SEC = int(os.getenv("SMARTMONEY_LATEST_TTL_SEC", "3600"))
 log = setup_logger("smart_money")
 
 
-def ensure_group(r: redis.Redis, stream: str, group: str) -> None:
-    try:
-        r.xgroup_create(stream, group, id="0", mkstream=True)
-    except redis.exceptions.ResponseError as e:
-        if "BUSYGROUP" not in str(e):
-            raise
-
-
-def _safe_float(v) -> Optional[float]:
-    try:
-        if v is None or v == "":
-            return None
-        return float(v)
-    except Exception:
-        return None
-
-
 def _parse_csv_floats(raw: str) -> List[float]:
     if not raw:
         return []
     out: List[float] = []
     for part in raw.split(","):
-        v = _safe_float(part)
+        v = safe_float(part)
         if v is not None:
             out.append(v)
     return out
@@ -143,11 +128,11 @@ def main() -> None:
                         continue
                     key, kind = tsym, "opt"
 
-                bid_price = _safe_float(fields.get("bid"))
-                ask_price = _safe_float(fields.get("ask"))
-                bid_size = _safe_float(fields.get("bid_sz"))
-                ask_size = _safe_float(fields.get("ask_sz"))
-                ltp = _safe_float(fields.get("ltp"))
+                bid_price = safe_float(fields.get("bid"))
+                ask_price = safe_float(fields.get("ask"))
+                bid_size = safe_float(fields.get("bid_sz"))
+                ask_size = safe_float(fields.get("ask_sz"))
+                ltp = safe_float(fields.get("ltp"))
 
                 # Tick volume = delta of cumulative day volume (NOT ltq, which
                 # repeats on quote-only ticks). delta == 0 -> quote-only update:

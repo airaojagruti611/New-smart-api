@@ -4,21 +4,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
-
-
-def _f(v) -> Optional[float]:
-    try:
-        if v is None or v == "":
-            return None
-        return float(v)
-    except Exception:
-        return None
+from ..utils import safe_float
 
 
 def _csv(raw) -> List[float]:
     out = []
     for x in str(raw or "").split(","):
-        v = _f(x.strip())
+        v = safe_float(x.strip())
         if v is not None:
             out.append(v)
     return out
@@ -85,7 +77,7 @@ RECV_TIME_FIELDS = ("recv_ts_ms", "eval_ts_ms", "ts_recv")
 def quote_recv_ms(doc: dict) -> Optional[int]:
     """Local receive / write time of a md:bidask:latest payload, when it carries one."""
     for k in RECV_TIME_FIELDS:
-        v = _f((doc or {}).get(k))
+        v = safe_float((doc or {}).get(k))
         if v and v > 0:
             return int(v)
     return None
@@ -93,7 +85,7 @@ def quote_recv_ms(doc: dict) -> Optional[int]:
 
 def quote_age_basis_ms(doc: dict) -> Optional[int]:
     """Receive time when present, else the tick ts_ms (None = no time at all)."""
-    t = quote_recv_ms(doc) or int(_f((doc or {}).get("ts_ms")) or 0)
+    t = quote_recv_ms(doc) or int(safe_float((doc or {}).get("ts_ms")) or 0)
     return t or None
 
 
@@ -103,12 +95,12 @@ def quote_from_bidask(doc: dict) -> Optional[Quote]:
         return None
     return Quote(
         recv_ts_ms=quote_recv_ms(doc),
-        ts_ms=int(_f(doc.get("ts_ms")) or 0),
-        bid=_f(doc.get("bid")),
-        ask=_f(doc.get("ask")),
-        bid_qty=_f(doc.get("bid_qty")),
-        ask_qty=_f(doc.get("ask_qty")),
-        ltp=_f(doc.get("ltp")),
+        ts_ms=int(safe_float(doc.get("ts_ms")) or 0),
+        bid=safe_float(doc.get("bid")),
+        ask=safe_float(doc.get("ask")),
+        bid_qty=safe_float(doc.get("bid_qty")),
+        ask_qty=safe_float(doc.get("ask_qty")),
+        ltp=safe_float(doc.get("ltp")),
         bid_levels=_levels(doc.get("bid_depth5_px"), doc.get("bid_depth5")),
         ask_levels=_levels(doc.get("ask_depth5_px"), doc.get("ask_depth5")),
     )

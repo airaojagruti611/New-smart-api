@@ -48,6 +48,7 @@ import math
 import os
 from dataclasses import asdict, dataclass, field
 from typing import Dict, List, Mapping, Optional, Tuple
+from ..utils import env_float, finite_float
 
 MODES = ("enforce", "shadow", "off")
 CANDIDATE_SET_REASONS = frozenset({"NO_ELIGIBLE_CANDIDATES", "NO_AFFORDABLE_CANDIDATE"})
@@ -55,16 +56,6 @@ CANDIDATE_BLOCK_REASONS = frozenset({"SCORE_BELOW_REGIME_MIN", "POSITION_COUNT_L
 CANDIDATE_BLOCK_PREFIXES = ("NO_WHOLE_LOT_",)
 VOL_REASON_PREFIX = "VOL_REGIME_"
 _RANK = {"APPROVE": 0, "REDUCE_SIZE": 1, "WAIT": 2, "REJECT": 3}
-
-
-def _f(v) -> Optional[float]:
-    try:
-        if v is None or v == "":
-            return None
-        x = float(v)
-    except (TypeError, ValueError):
-        return None
-    return x if math.isfinite(x) else None
 
 
 @dataclass(frozen=True)
@@ -81,11 +72,7 @@ class PIGateConfig:
         mode = os.getenv("PI_GATE_MODE", d.mode).strip().lower()
         on_stale = os.getenv("PI_GATE_ON_STALE", d.on_stale).strip().lower()
 
-        def f(name: str, default: float) -> float:
-            try:
-                return float(os.getenv(name, str(default)))
-            except ValueError:
-                return default
+        f = env_float
 
         return PIGateConfig(
             mode=mode if mode in MODES else d.mode,
@@ -100,7 +87,7 @@ def fresh_doc(doc, now_ms: int, max_age_sec: float) -> Optional[dict]:
     """The doc when it is a dict whose ts_ms is within max_age_sec (<= 0: any age); else None."""
     if not isinstance(doc, dict):
         return None
-    ts = _f(doc.get("ts_ms"))
+    ts = finite_float(doc.get("ts_ms"))
     if ts is None or ts <= 0:
         return None
     if max_age_sec > 0 and now_ms - ts > max_age_sec * 1000.0:
@@ -202,10 +189,10 @@ def evaluate_gate(
 
     if vol is not None:
         regime = str(vol.get("regime") or "").upper()
-        rm = _f(vol.get("risk_multiplier"))
+        rm = finite_float(vol.get("risk_multiplier"))
         if rm is not None:
             risk_mult = round(min(max(rm, 0.0), 1.0), 4)
-        min_score = _f(vol.get("min_score"))
+        min_score = finite_float(vol.get("min_score"))
         if vol.get("allow_new_entries") is False:
             block.append("portfolio_intel_entries_disabled")
             pi_reasons.append("ALLOW_NEW_ENTRIES_FALSE")
@@ -239,7 +226,7 @@ def evaluate_gate(
                     hold = hold or rd == "WAIT"
                 elif rd in ("APPROVE", "REDUCE_SIZE"):
                     same = (str(row.get("tradingsymbol") or "") == (tradingsymbol or "")) and bool(tradingsymbol)
-                    lots = _f(row.get("lots"))
+                    lots = finite_float(row.get("lots"))
                     if same and lots is not None and lots >= 1:
                         max_lots = int(math.floor(lots))
 
@@ -272,7 +259,7 @@ def regime_min_score(vol_raw, configured: float, now_ms: int, cfg: PIGateConfig 
     if cfg.mode != "enforce":
         return None
     vol = fresh_doc(vol_raw, now_ms, cfg.max_age_sec)
-    ms = _f(vol.get("min_score")) if vol else None
+    ms = finite_float(vol.get("min_score")) if vol else None
     if ms is None or ms <= configured:
         return None
     return ms

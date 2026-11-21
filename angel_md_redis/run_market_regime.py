@@ -5,6 +5,7 @@ import time
 import redis
 
 from app.market_regime_detector import MarketRegimeDetector
+from app.redis_store import ensure_group
 
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
@@ -17,14 +18,6 @@ CONSUMER = os.getenv("REGIME_CONSUMER", "regime-1")
 INTERVAL_SEC = int(os.getenv("REGIME_INTERVAL_SEC", "60"))
 
 LATEST_KEY = os.getenv("REGIME_LATEST_KEY", "md:regime:latest")
-
-
-def ensure_group(r: redis.Redis, stream: str, group: str):
-    try:
-        r.xgroup_create(stream, group, id="0", mkstream=True)
-    except redis.exceptions.ResponseError as e:
-        if "BUSYGROUP" not in str(e):
-            raise
 
 
 def to_payload(ts_ms: int, result):

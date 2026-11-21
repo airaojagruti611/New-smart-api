@@ -26,6 +26,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence
+from .utils import finite_float
 
 
 @dataclass(frozen=True)
@@ -74,28 +75,28 @@ def join_fill(estimate: dict, report: dict, cfg: CalibrationConfig = Calibration
     """
     entry = estimate.get("entry") or {}
     side = str(entry.get("side") or "BUY").upper()
-    fill = _f(report.get("average_fill_price"))
-    filled = _f(report.get("filled_qty")) or 0.0
+    fill = finite_float(report.get("average_fill_price"))
+    filled = finite_float(report.get("filled_qty")) or 0.0
     if fill is None or filled <= 0:
         return None
-    ref_decision = _f(entry.get("best_price")) or (_f(entry.get("best_ask")) if side == "BUY" else _f(entry.get("best_bid")))
+    ref_decision = finite_float(entry.get("best_price")) or (finite_float(entry.get("best_ask")) if side == "BUY" else finite_float(entry.get("best_bid")))
     act = actual_slippage(side, fill, ref_decision)
     if act is None:
         return None
-    raw_unit = _f(entry.get("slippage_per_unit"))
+    raw_unit = finite_float(entry.get("slippage_per_unit"))
     raw_unit = 0.0 if raw_unit is None else raw_unit           # depth-walk model only
-    est_unit = raw_unit + ref_decision * (_f(estimate.get("calibration_bias_pct")) or 0.0) / 100.0
+    est_unit = raw_unit + ref_decision * (finite_float(estimate.get("calibration_bias_pct")) or 0.0) / 100.0
     est_pct = est_unit / ref_decision * 100.0
-    sub_ref = _f(report.get("reference_price"))
+    sub_ref = finite_float(report.get("reference_price"))
     at_submit = actual_slippage(side, fill, sub_ref)
-    mid = _f(entry.get("mid"))
-    depth_units = (_f(entry.get("filled_qty")) or 0.0) + (_f(entry.get("unfilled_qty")) or 0.0)
+    mid = finite_float(entry.get("mid"))
+    depth_units = (finite_float(entry.get("filled_qty")) or 0.0) + (finite_float(entry.get("unfilled_qty")) or 0.0)
     return {
         "trade_id": report.get("trade_id"),
         "tradingsymbol": report.get("option_symbol") or estimate.get("tradingsymbol"),
         "side": side,
         # the bucket chosen at estimate time (its bias was applied), else rebuilt from the estimate
-        "bucket": estimate.get("bucket") or bucket_key(side, _f(entry.get("spread_pct")), ref_decision, filled,
+        "bucket": estimate.get("bucket") or bucket_key(side, finite_float(entry.get("spread_pct")), ref_decision, filled,
                                                        depth_units or None, cfg),
         "reference_decision": ref_decision,
         "reference_submit": sub_ref,
@@ -109,9 +110,9 @@ def join_fill(estimate: dict, report: dict, cfg: CalibrationConfig = Calibration
         "model_error_pct": round(act["pct"] - raw_unit / ref_decision * 100.0, 4),   # recalibration input
         "mid_to_fill": round((fill - mid) if side == "BUY" else (mid - fill), 4) if mid else None,
         "improvement": act["per_unit"] < 0,
-        "partial": (_f(report.get("remaining_lots")) or 0) > 0,
+        "partial": (finite_float(report.get("remaining_lots")) or 0) > 0,
         "charges": (report.get("charges") or {}).get("total") if isinstance(report.get("charges"), dict)
-        else _f(report.get("charges")),
+        else finite_float(report.get("charges")),
     }
 
 
@@ -161,13 +162,3 @@ def recalibrate(errors: Sequence[float], cfg: CalibrationConfig = CalibrationCon
     else:
         out["status"] = "REJECTED_OUT_OF_SAMPLE"
     return out
-
-
-def _f(v) -> Optional[float]:
-    try:
-        if v is None or v == "":
-            return None
-        x = float(v)
-    except (TypeError, ValueError):
-        return None
-    return x if math.isfinite(x) else None

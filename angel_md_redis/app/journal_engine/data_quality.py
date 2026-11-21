@@ -20,17 +20,11 @@ from __future__ import annotations
 
 from collections import Counter
 from typing import List, Optional, Sequence
+from ..utils import safe_float
 
 ERROR = "ERROR"
 WARN = "WARN"
 EXCLUDING = {"NO_SNAPSHOTS", "NON_MONOTONIC_TS", "CONTRACT_MISMATCH", "EXIT_QTY_MISMATCH"}
-
-
-def _f(v) -> Optional[float]:
-    try:
-        return None if v is None or v == "" else float(v)
-    except (TypeError, ValueError):
-        return None
 
 
 def issue(check: str, detail: str, ts_ms: Optional[int] = None, severity: Optional[str] = None) -> dict:
@@ -42,8 +36,8 @@ def check_trade(trade: dict, snapshots: Sequence[dict], events: Sequence[dict], 
                 book_tol_pct: float = 1.0) -> List[dict]:
     out: List[dict] = []
     tsym = str(trade.get("tradingsymbol") or "")
-    entry_ts = int(_f(trade.get("entry_ts_ms")) or 0)
-    exit_ts = int(_f(trade.get("exit_ts_ms")) or 0)
+    entry_ts = int(safe_float(trade.get("entry_ts_ms")) or 0)
+    exit_ts = int(safe_float(trade.get("exit_ts_ms")) or 0)
     inside = [s for s in snapshots if str(s.get("phase") or "") != "POST_EXIT"]
     if exit_ts and entry_ts and exit_ts < entry_ts:
         out.append(issue("NON_MONOTONIC_TS", f"exit {exit_ts} before entry {entry_ts}", exit_ts))
@@ -61,14 +55,14 @@ def check_trade(trade: dict, snapshots: Sequence[dict], events: Sequence[dict], 
             if prev is not None and ts - prev > gap_sec * 1000 and str(s.get("phase") or "") != "POST_EXIT":
                 out.append(issue("SNAPSHOT_GAP", f"{(ts - prev) / 1000:.1f}s without a snapshot", prev))
             prev = ts
-        stale = sum(1 for s in snapshots if int(_f(s.get("stale")) or 0))
+        stale = sum(1 for s in snapshots if int(safe_float(s.get("stale")) or 0))
         if stale:
             out.append(issue("STALE_QUOTES", f"{stale} of {len(snapshots)} snapshots had a stale quote"))
-        nobid = sum(1 for s in snapshots if _f(s.get("bid")) is None)
+        nobid = sum(1 for s in snapshots if safe_float(s.get("bid")) is None)
         if nobid:
             out.append(issue("MISSING_BID", f"{nobid} snapshots without a bid"))
-        entry_px = _f(trade.get("entry_premium"))
-        b, a = _f(inside[0].get("bid")), _f(inside[0].get("ask"))
+        entry_px = safe_float(trade.get("entry_premium"))
+        b, a = safe_float(inside[0].get("bid")), safe_float(inside[0].get("ask"))
         if entry_px and b and a and abs(int(inside[0]["ts_ms"]) - entry_ts) <= gap_sec * 1000:
             if entry_px < b * (1 - book_tol_pct / 100.0) or entry_px > a * (1 + book_tol_pct / 100.0):
                 out.append(issue("ENTRY_OUTSIDE_BOOK", f"entry {entry_px} vs book {b}/{a}", entry_ts))
@@ -80,7 +74,7 @@ def check_trade(trade: dict, snapshots: Sequence[dict], events: Sequence[dict], 
     dups = [k for k, c in Counter(fill_ids).items() if c > 1]
     if dups:
         out.append(issue("DUPLICATE_FILL", f"fill ids recorded more than once: {dups}"))
-    q_in, q_out = _f(trade.get("qty")), _f(trade.get("exit_qty"))
+    q_in, q_out = safe_float(trade.get("qty")), safe_float(trade.get("exit_qty"))
     if q_in and q_out is not None and abs(q_in - q_out) > 1e-6:
         out.append(issue("EXIT_QTY_MISMATCH", f"entered {q_in} exited {q_out}"))
     return out

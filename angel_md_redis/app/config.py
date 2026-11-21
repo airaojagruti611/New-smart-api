@@ -2,6 +2,8 @@ import os
 from pathlib import Path
 from dotenv import load_dotenv
 
+from .utils import env_float, env_int
+
 # Prefer local angel_md_redis/.env, then fall back to workspace ../.env
 # (this repo keeps credentials in smartapi_new/.env).
 _BASE = Path(__file__).resolve().parent.parent
@@ -13,20 +15,8 @@ load_dotenv(override=False)  # cwd fallback
 BASE_DIR = _BASE
 SYMBOLS_FILE = BASE_DIR / "symbols.txt"
 
-def env_int(name: str, default: int) -> int:
-    try:
-        return int(os.getenv(name, str(default)))
-    except:
-        return default
-
 def env_str(name: str, default: str = "") -> str:
     return (os.getenv(name, default) or "").strip()
-
-def env_float(name: str, default: float) -> float:
-    try:
-        return float(os.getenv(name, str(default)))
-    except Exception:
-        return default
 
 ANGEL_API_KEY = env_str("ANGEL_API_KEY")
 ANGEL_CLIENT_CODE = env_str("ANGEL_CLIENT_CODE")
@@ -55,6 +45,9 @@ STREAM_MAXLEN_GREEKS = env_int("STREAM_MAXLEN_GREEKS", 100_000)
 STREAM_MAXLEN_FEATURES = env_int("STREAM_MAXLEN_FEATURES", 8_000_000)
 
 GREEKS_POLL_SEC = env_int("GREEKS_POLL_SEC", 30)
+# optionGreek is rate limited (~1 req/s); 0.12s between underlyings got 403s.
+GREEKS_PER_REQUEST_SLEEP = env_float("GREEKS_PER_REQUEST_SLEEP", 1.1)
+GREEKS_RATE_LIMIT_BACKOFF_SEC = env_float("GREEKS_RATE_LIMIT_BACKOFF_SEC", 3.0)
 RISK_FREE_RATE = env_float("RISK_FREE_RATE", 0.065)
 GREEKS_DIVIDEND_YIELD = env_float("GREEKS_DIVIDEND_YIELD", 0.0)
 

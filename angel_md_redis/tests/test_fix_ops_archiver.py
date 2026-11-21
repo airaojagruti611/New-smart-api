@@ -24,6 +24,7 @@ import redis  # noqa: E402
 
 from app import archiver as parquet_mod  # noqa: E402
 from app import csv_archiver as csv_mod  # noqa: E402
+from app import stream_archiver as base_mod  # noqa: E402
 
 try:
     import pyarrow.parquet as pq  # noqa: E402
@@ -241,7 +242,7 @@ class _Base:
 @unittest.skipIf(pq is None, "pyarrow not installed")
 class ParquetArchiverOpsTest(_Base, unittest.TestCase):
     def make(self, fake):
-        with mock.patch.object(parquet_mod.redis, "from_url", return_value=fake):
+        with mock.patch.object(base_mod.redis, "from_url", return_value=fake):
             return parquet_mod.StreamParquetArchiver(
                 stream=STREAM, group=GROUP, consumer=CONSUMER, out_dir=str(self.out),
                 batch_size=700, read_count=300, flush_sec=10, partition_by_symbol=True,
@@ -253,7 +254,7 @@ class ParquetArchiverOpsTest(_Base, unittest.TestCase):
 
 class CsvArchiverOpsTest(_Base, unittest.TestCase):
     def make(self, fake):
-        with mock.patch.object(csv_mod.redis, "from_url", return_value=fake):
+        with mock.patch.object(base_mod.redis, "from_url", return_value=fake):
             return csv_mod.StreamCsvArchiver(
                 stream=STREAM, group=GROUP, consumer=CONSUMER, out_dir=str(self.out),
                 batch_size=700, read_count=300, flush_sec=10, partition_by_symbol=True,
@@ -276,7 +277,7 @@ class ArchiverLayersStreamsTest(unittest.TestCase):
 
     def test_archiving_missing_stream_is_harmless(self):
         fake = FakeRedis()
-        with mock.patch.object(parquet_mod.redis, "from_url", return_value=fake):
+        with mock.patch.object(base_mod.redis, "from_url", return_value=fake):
             arch = parquet_mod.StreamParquetArchiver(
                 stream="md:exec:exit_request", group=GROUP, consumer="c",
                 out_dir=tempfile.mkdtemp(),

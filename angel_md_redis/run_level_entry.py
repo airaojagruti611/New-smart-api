@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import os
 import time
-from typing import Dict, Optional
+from typing import Dict
 
 import redis
 
@@ -21,6 +21,8 @@ from app.candle_io import read_last_candles
 from app.freshness import env_ms
 from app.level_entry import LevelBreakTracker, parse_pivots_payload
 from app.logging_setup import setup_logger
+from app.redis_store import ensure_group
+from app.utils import safe_float, safe_int
 
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
@@ -41,32 +43,6 @@ CONSUMER = os.getenv("LEVEL_ENTRY_CONSUMER", "level-entry-1")
 MAX_BAR_AGE_MS = env_ms("LEVEL_MAX_BAR_AGE_SEC", 120)
 
 log = setup_logger("level_entry")
-
-
-def ensure_group(r: redis.Redis, stream: str, group: str) -> None:
-    try:
-        r.xgroup_create(stream, group, id="0", mkstream=True)
-    except redis.exceptions.ResponseError as e:
-        if "BUSYGROUP" not in str(e):
-            raise
-
-
-def _safe_float(v) -> Optional[float]:
-    try:
-        if v is None or v == "":
-            return None
-        return float(v)
-    except Exception:
-        return None
-
-
-def _safe_int(v) -> Optional[int]:
-    try:
-        if v is None or v == "":
-            return None
-        return int(float(v))
-    except Exception:
-        return None
 
 
 def _load_pivots(r: redis.Redis, symbol: str):
@@ -132,8 +108,8 @@ def main():
                     log.debug("SKIP unknown_symbol id=%s symbol=%r", msg_id, sym)
                     continue
 
-                close = _safe_float(fields.get("c"))
-                bar_ts = _safe_int(fields.get("ts_ms"))
+                close = safe_float(fields.get("c"))
+                bar_ts = safe_int(fields.get("ts_ms"))
                 if close is None:
                     log.debug("SKIP bad_close symbol=%s c=%r", sym, fields.get("c"))
                     continue

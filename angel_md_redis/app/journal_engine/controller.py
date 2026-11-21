@@ -37,6 +37,7 @@ from .exit_replay import (CostFn, ExitPolicy, Leg, ReplayResult, TradePath, eval
                           profit_lock_policy, replay)
 from .path import IN_TRADE, POST_EXIT, excursions, merge_journal_marks, points_from_rows, post_exit_analysis
 from .report import IST, build_report
+from ..utils import safe_float
 
 OPEN = "OPEN"
 CLOSED = "CLOSED"          # exited, post-exit observation running
@@ -44,13 +45,6 @@ FINAL = "FINAL"            # analysed
 
 SIGNAL_LINK_MS = 10 * 60_000
 PREDICT_TARGETS = ("hit_fixed_stop", "exceptional")
-
-
-def _f(v) -> Optional[float]:
-    try:
-        return None if v is None or v == "" else float(v)
-    except (TypeError, ValueError):
-        return None
 
 
 def build_policies(cfg: EngineConfig) -> List[ExitPolicy]:
@@ -102,7 +96,7 @@ class JournalController:
             ev = db.events(t["trade_id"], "TSL_ADJUST")
             if ev:
                 p = decode(ev[-1]).get("payload_json") or {}
-                self.last_stop[t["trade_id"]] = _f(p.get("new_stop"))
+                self.last_stop[t["trade_id"]] = safe_float(p.get("new_stop"))
 
     # ── lookup ──
     def open_trade_for(self, tsym: str) -> Optional[dict]:
@@ -121,14 +115,14 @@ class JournalController:
             return
         tsym = str(fields.get("tradingsymbol") or "")
         if tsym:
-            ts = int(_f(fields.get("ts_ms")) or now_ms)
+            ts = int(safe_float(fields.get("ts_ms")) or now_ms)
             self.pending_signals[tsym] = (ts, msg_id, dict(fields))
 
     def on_entry_fill(self, fields: dict, msg_id: str, now_ms: int) -> None:
         tsym = str(fields.get("tradingsymbol") or "")
         ref = str(fields.get("exec_trade_id") or msg_id)
         t = self.open_trade_for(tsym)
-        ts = int(_f(fields.get("ts_ms")) or now_ms)
+        ts = int(safe_float(fields.get("ts_ms")) or now_ms)
         if t is None:
             self.pending_fills.setdefault(tsym, []).append((ts, ref, dict(fields)))
             return
@@ -144,10 +138,10 @@ class JournalController:
         tsym = str(pos.get("tradingsymbol") or "")
         existing = self.db.trade(tid)
         if existing:
-            if existing["status"] == OPEN and (abs((_f(pos.get("qty")) or 0) - (existing["qty"] or 0)) > 1e-9 or
-                                               abs((_f(pos.get("entry_premium")) or 0) - (existing["entry_premium"] or 0)) > 1e-9):
-                self.db.update_trade(tid, {"qty": _f(pos.get("qty")), "lots": int(_f(pos.get("lots")) or 0),
-                                           "entry_premium": _f(pos.get("entry_premium")), "updated_ms": now_ms})
+            if existing["status"] == OPEN and (abs((safe_float(pos.get("qty")) or 0) - (existing["qty"] or 0)) > 1e-9 or
+                                               abs((safe_float(pos.get("entry_premium")) or 0) - (existing["entry_premium"] or 0)) > 1e-9):
+                self.db.update_trade(tid, {"qty": safe_float(pos.get("qty")), "lots": int(safe_float(pos.get("lots")) or 0),
+                                           "entry_premium": safe_float(pos.get("entry_premium")), "updated_ms": now_ms})
                 self.db.add_event(tid, now_ms, "FILL_MERGED", "journal",
                                   {"qty": pos.get("qty"), "avg_entry": pos.get("entry_premium")},
                                   f"{pos.get('qty')}@{pos.get('entry_premium')}", tsym, now_ms)
@@ -161,28 +155,28 @@ class JournalController:
         ctx = pos.get("context") if isinstance(pos.get("context"), dict) else \
             {k: pos.get(k) for k in ("market_phase", "probability", "trade_score", "grade", "risk_class",
                                      "chain_id", "parent_trade_id", "reentry_no", "exec_trade_id") if k in pos}
-        entry_ts = int(_f(pos.get("entry_ts_ms")) or now_ms)
+        entry_ts = int(safe_float(pos.get("entry_ts_ms")) or now_ms)
         sig = self.pending_signals.pop(tsym, None)
         sig = sig if sig and 0 <= entry_ts - sig[0] <= SIGNAL_LINK_MS else None
         params = dict(self.params_fn())
         self.db.insert_trade({
             "trade_id": tid, "symbol": pos.get("symbol"), "tradingsymbol": tsym, "side": pos.get("side"),
-            "strike": _f(pos.get("strike")), "lot_size": _f(pos.get("lot_size")), "lots": int(_f(pos.get("lots")) or 0),
-            "qty": _f(pos.get("qty")), "entry_ts_ms": entry_ts, "entry_premium": _f(pos.get("entry_premium")),
-            "sl_premium": _f(pos.get("sl_premium")), "target_premium": _f(pos.get("target_premium")),
-            "time_stop_ms": int(_f(pos.get("time_stop_ms")) or 0) or None,
+            "strike": safe_float(pos.get("strike")), "lot_size": safe_float(pos.get("lot_size")), "lots": int(safe_float(pos.get("lots")) or 0),
+            "qty": safe_float(pos.get("qty")), "entry_ts_ms": entry_ts, "entry_premium": safe_float(pos.get("entry_premium")),
+            "sl_premium": safe_float(pos.get("sl_premium")), "target_premium": safe_float(pos.get("target_premium")),
+            "time_stop_ms": int(safe_float(pos.get("time_stop_ms")) or 0) or None,
             "exec_mode": pos.get("exec_mode") or pos.get("mode"), "status": OPEN,
             "signal_id": sig[1] if sig else None,
             "order_ids": [ctx.get("exec_trade_id")] if ctx.get("exec_trade_id") else [],
             "chain_id": ctx.get("chain_id") or None, "parent_trade_id": ctx.get("parent_trade_id") or None,
-            "reentry_no": int(_f(ctx.get("reentry_no")) or 0),
+            "reentry_no": int(safe_float(ctx.get("reentry_no")) or 0),
             "strategy_version": self.cfg.strategy_version or params.get("strategy_version"),
             "model_version": self.model_version, "regime": regime or None, "context_json": ctx,
             "created_ms": now_ms, "updated_ms": now_ms,
         })
         self.db.set_parameters({
-            "trade_id": tid, "captured_ms": now_ms, "sl_premium": _f(pos.get("sl_premium")),
-            "target_premium": _f(pos.get("target_premium")), "time_stop_ms": int(_f(pos.get("time_stop_ms")) or 0),
+            "trade_id": tid, "captured_ms": now_ms, "sl_premium": safe_float(pos.get("sl_premium")),
+            "target_premium": safe_float(pos.get("target_premium")), "time_stop_ms": int(safe_float(pos.get("time_stop_ms")) or 0),
             "tsl_mode": params.get("TSL_MODE"), "tsl_rule": params.get("tsl_rule"),
             "strategy_version": self.cfg.strategy_version or params.get("strategy_version"),
             "model_versions_json": {"exit_probability": self.model_version, "rank_mode": ctx.get("rank_mode"),
@@ -245,7 +239,7 @@ class JournalController:
         """md:tsl:state doc -> TSL_ADJUST event when the stop moved. True when recorded."""
         if not tsl or str(tsl.get("trade_id") or "") != trade_id:
             return False
-        new = _f(tsl.get("stop"))
+        new = safe_float(tsl.get("stop"))
         prev = self.last_stop.get(trade_id)
         if new is None or (prev is not None and abs(new - prev) < 1e-9):
             return False
@@ -261,14 +255,14 @@ class JournalController:
     def on_exit_request(self, fields: dict, msg_id: str, now_ms: int) -> None:
         tid = str(fields.get("trade_id") or "")
         if tid and self.db.trade(tid):
-            self.db.add_event(tid, int(_f(fields.get("ts_ms")) or now_ms), "EXIT_REQUEST", "journal", dict(fields),
+            self.db.add_event(tid, int(safe_float(fields.get("ts_ms")) or now_ms), "EXIT_REQUEST", "journal", dict(fields),
                               msg_id, fields.get("tradingsymbol"), now_ms)
 
     def on_exit_fill(self, fields: dict, msg_id: str, now_ms: int) -> None:
         tid = str(fields.get("trade_id") or "")
         if tid and self.db.trade(tid):
             ref = str(fields.get("order_id") or fields.get("exec_trade_id") or msg_id)
-            if not self.db.add_event(tid, int(_f(fields.get("ts_ms")) or now_ms), "EXIT_FILL", "exec", dict(fields),
+            if not self.db.add_event(tid, int(safe_float(fields.get("ts_ms")) or now_ms), "EXIT_FILL", "exec", dict(fields),
                                      ref, fields.get("tradingsymbol"), now_ms):
                 self.dq(tid, "DUPLICATE_FILL", f"exit fill {ref} delivered again", now_ms, now_ms)
 
@@ -283,14 +277,14 @@ class JournalController:
                                                                      "parent_trade_id", "reentry_no")}),
                            now_ms, regime, source="journal_late")
             self.dq(tid, "LATE_REGISTRATION", "trade first seen at close: no in-trade snapshots", now_ms, now_ms)
-        self.db.add_event(tid, int(_f(rec.get("exit_ts_ms")) or now_ms), "CLOSE", "journal", dict(rec), msg_id,
+        self.db.add_event(tid, int(safe_float(rec.get("exit_ts_ms")) or now_ms), "CLOSE", "journal", dict(rec), msg_id,
                           rec.get("tradingsymbol"), now_ms)
         if still_open:
             return None
         closes = [decode(e)["payload_json"] for e in self.db.events(tid, "CLOSE")]
-        qty = sum(_f(c.get("qty")) or 0.0 for c in closes)
-        exit_px = (sum((_f(c.get("exit_premium")) or 0.0) * (_f(c.get("qty")) or 0.0) for c in closes) / qty) if qty else None
-        exit_ts = max(int(_f(c.get("exit_ts_ms")) or 0) for c in closes)
+        qty = sum(safe_float(c.get("qty")) or 0.0 for c in closes)
+        exit_px = (sum((safe_float(c.get("exit_premium")) or 0.0) * (safe_float(c.get("qty")) or 0.0) for c in closes) / qty) if qty else None
+        exit_ts = max(int(safe_float(c.get("exit_ts_ms")) or 0) for c in closes)
         t = self.db.trade(tid)
         until = min(exit_ts + int(self.cfg.post_exit_min * 60_000), eod_ts_ms(exit_ts, self.cfg.post_exit_eod_hhmm))
         self.db.update_trade(tid, {
@@ -299,7 +293,7 @@ class JournalController:
             "holding_sec": round((exit_ts - int(t["entry_ts_ms"] or exit_ts)) / 1000.0, 3),
             "post_exit_until_ms": max(until, exit_ts), "updated_ms": now_ms,
             # the entered quantity is the sum of what was closed (merged fills included)
-            "qty": max(_f(t.get("qty")) or 0.0, qty)})
+            "qty": max(safe_float(t.get("qty")) or 0.0, qty)})
         self.last_stop.pop(tid, None)
         return tid
 
@@ -328,7 +322,7 @@ class JournalController:
         closes = [e["payload_json"] for e in events if e["event_type"] == "CLOSE"]
         entry, entry_ts = float(t["entry_premium"]), int(t["entry_ts_ms"])
         exit_ts = int(t["exit_ts_ms"] or now_ms)
-        exit_px = _f(t["exit_premium"]) or entry
+        exit_px = safe_float(t["exit_premium"]) or entry
         points = points_from_rows(snaps)
         exc = excursions([p for p in points if p.phase != POST_EXIT], entry, entry_ts, exit_ts)
         for c in closes:
@@ -348,9 +342,9 @@ class JournalController:
                        flags=",".join(row["flags"]), hypothetical=1)
             self.db.add_counterfactual(row)
             labels[pol.name] = EP.label_trade(tp, pol, res, self.cfg.milestones)
-        gross = sum(_f(c.get("gross_pnl", c.get("pnl"))) or 0.0 for c in closes)
-        net = sum(_f(c.get("pnl")) or 0.0 for c in closes)
-        chg = sum(_f(c.get("charges")) or 0.0 for c in closes)
+        gross = sum(safe_float(c.get("gross_pnl", c.get("pnl"))) or 0.0 for c in closes)
+        net = sum(safe_float(c.get("pnl")) or 0.0 for c in closes)
+        chg = sum(safe_float(c.get("charges")) or 0.0 for c in closes)
         notional = entry * float(t["qty"] or 0.0)
         net_pct = round(net / notional * 100.0, 4) if notional else None
         gross_pct = round((exit_px / entry - 1.0) * 100.0, 4)

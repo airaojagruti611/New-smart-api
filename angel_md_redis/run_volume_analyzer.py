@@ -37,6 +37,7 @@ from app.config import load_symbols
 from app.volume_analyzer import VolumeAnalyzer, VolumeResult
 from app.volume_weakening import WINDOW as WEAK_WINDOW
 from app.volume_weakening import VolumeBar, WeakeningResult, assess
+from app.redis_store import ensure_group
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 IN_1M = os.getenv("STREAM_CANDLES_1M", "md:candles:1m")
@@ -85,16 +86,6 @@ def _load_tracked_symbols() -> Set[str]:
     if _VOLUME_SYMBOLS_ENV:
         return {s.strip().upper() for s in _VOLUME_SYMBOLS_ENV.split(",") if s.strip()}
     return set(load_symbols())
-
-
-def ensure_group(r: redis.Redis, stream: str, group: str) -> None:
-    # "$" = new messages only. History is seeded via read_last_candles so we
-    # do not replay the whole 1m stream into md:volume:signal on first start.
-    try:
-        r.xgroup_create(stream, group, id="$", mkstream=True)
-    except redis.exceptions.ResponseError as e:
-        if "BUSYGROUP" not in str(e):
-            raise
 
 
 def to_stream_payload(symbol: str, candle: Candle, result: VolumeResult) -> Dict[str, str]:
@@ -148,7 +139,7 @@ def _analyze_closed_bar(
 def main() -> None:
     symbols = _load_tracked_symbols()
     r = redis.from_url(REDIS_URL, decode_responses=True)
-    ensure_group(r, IN_1M, GROUP)
+    ensure_group(r, IN_1M, GROUP, start_id="$")
 
     analyzers: Dict[str, VolumeAnalyzer] = {}
     last_bar_ts: Dict[str, int] = {}

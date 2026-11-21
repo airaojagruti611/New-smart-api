@@ -19,22 +19,12 @@ participation).
 
 from __future__ import annotations
 
-import math
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from app.portfolio_intel.config import IntelConfig
+from ..utils import finite_float
 
 PricePoint = Tuple[int, float]          # (ts_ms, price)
-
-
-def _f(v) -> Optional[float]:
-    try:
-        if v is None or v == "":
-            return None
-        x = float(v)
-    except (TypeError, ValueError):
-        return None
-    return x if math.isfinite(x) else None
 
 
 def adv_dec(advancing: int, declining: int, unchanged: int = 0) -> Dict[str, object]:
@@ -72,14 +62,14 @@ def observation(doc: Optional[Mapping], now_ms: int, cfg: IntelConfig) -> Dict[s
     """
     if not doc:
         return {"status": "MISSING"}
-    ltp, prev = _f(doc.get("ltp")), _f(doc.get("c"))
-    ts = _f(doc.get("ts_recv")) or _f(doc.get("ts_ms"))
+    ltp, prev = finite_float(doc.get("ltp")), finite_float(doc.get("c"))
+    ts = finite_float(doc.get("ts_recv")) or finite_float(doc.get("ts_ms"))
     if ltp is None or ltp <= 0 or prev is None or prev <= 0:
         return {"status": "INVALID", "ts_ms": ts}
     if ts is None or now_ms - ts > cfg.fresh_max_age_sec * 1000.0:
         return {"status": "STALE", "ts_ms": ts}
     return {"status": "FRESH", "ts_ms": int(ts), "ltp": ltp, "prev_close": prev,
-            "chg_pct": (ltp / prev - 1.0) * 100.0, "tbq": _f(doc.get("tbq")), "tsq": _f(doc.get("tsq"))}
+            "chg_pct": (ltp / prev - 1.0) * 100.0, "tbq": finite_float(doc.get("tbq")), "tsq": finite_float(doc.get("tsq"))}
 
 
 def price_at(history: Sequence[PricePoint], at_ms: int) -> Optional[float]:

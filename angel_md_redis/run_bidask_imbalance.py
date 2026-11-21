@@ -17,13 +17,15 @@ from __future__ import annotations
 import json
 import os
 import time
-from typing import Dict, List, Optional
+from typing import Dict, List
 
 import redis
 
 from app.bidask_imbalance import DepthLevel, ImbalanceDetector, ImbalanceResult
 from app.config import load_symbols
 from app.logging_setup import setup_logger
+from app.redis_store import ensure_group
+from app.utils import safe_float
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 EQ_STREAM = os.getenv("STREAM_EQ", "md:ticks:eq")
@@ -41,29 +43,12 @@ LATEST_TTL_SEC = int(os.getenv("IMBALANCE_LATEST_TTL_SEC", "3600"))
 log = setup_logger("bidask_imbalance")
 
 
-def ensure_group(r: redis.Redis, stream: str, group: str) -> None:
-    try:
-        r.xgroup_create(stream, group, id="0", mkstream=True)
-    except redis.exceptions.ResponseError as e:
-        if "BUSYGROUP" not in str(e):
-            raise
-
-
-def _safe_float(v) -> Optional[float]:
-    try:
-        if v is None or v == "":
-            return None
-        return float(v)
-    except Exception:
-        return None
-
-
 def _parse_csv_floats(raw: str) -> List[float]:
     if not raw:
         return []
     out: List[float] = []
     for part in raw.split(","):
-        v = _safe_float(part)
+        v = safe_float(part)
         if v is not None:
             out.append(v)
     return out
@@ -151,7 +136,7 @@ def main() -> None:
                     log.debug("SKIP no_depth key=%s kind=%s", key, kind)
                     continue
 
-                trade_price = _safe_float(fields.get("ltp"))
+                trade_price = safe_float(fields.get("ltp"))
 
                 if key not in detectors:
                     detectors[key] = ImbalanceDetector()

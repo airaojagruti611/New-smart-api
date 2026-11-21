@@ -28,7 +28,7 @@ from __future__ import annotations
 import json
 import os
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Tuple
 
 import redis
 
@@ -47,6 +47,8 @@ from app.composite_score import (
 from app.config import load_symbols
 from app.freshness import env_ms, is_fresh_payload
 from app.logging_setup import setup_logger
+from app.redis_store import ensure_group, load_json_or_none
+from app.utils import safe_float
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 EQ_STREAM = os.getenv("STREAM_EQ", "md:ticks:eq")
@@ -76,34 +78,6 @@ LATEST_TTL_SEC = int(os.getenv("COMPOSITE_LATEST_TTL_SEC", "3600"))
 log = setup_logger("composite_score")
 
 
-def ensure_group(r: redis.Redis, stream: str, group: str) -> None:
-    try:
-        r.xgroup_create(stream, group, id="0", mkstream=True)
-    except redis.exceptions.ResponseError as e:
-        if "BUSYGROUP" not in str(e):
-            raise
-
-
-def _safe_float(v) -> Optional[float]:
-    try:
-        if v is None or v == "":
-            return None
-        return float(v)
-    except Exception:
-        return None
-
-
-def _load_json(r: redis.Redis, key: str) -> Optional[dict]:
-    raw = r.get(key)
-    if not raw:
-        return None
-    try:
-        data = json.loads(raw)
-        return data if isinstance(data, dict) else None
-    except Exception:
-        return None
-
-
 def held_positions_by_underlying(r: redis.Redis) -> Dict[str, List[dict]]:
     """Open paper positions (md:position:open:{TSYM}, written by
     run_trade_journal.py as a PaperPosition JSON) grouped by underlying."""
@@ -111,7 +85,7 @@ def held_positions_by_underlying(r: redis.Redis) -> Dict[str, List[dict]]:
     for key in r.scan_iter(match=f"{POSITION_OPEN_PREFIX}*", count=500):
         key = key.decode() if isinstance(key, bytes) else str(key)
         tsym = key[len(POSITION_OPEN_PREFIX):].strip().upper()
-        doc = _load_json(r, key) or {}
+        doc = load_json_or_none(r, key) or {}
         und = str(doc.get("symbol") or "").strip().upper()
         if not tsym or not und:
             continue
@@ -142,7 +116,7 @@ def liquidity_override(r: redis.Redis, positions: List[dict], now_ms: int, max_a
         cp = _tsym_cp(tsym)
         if side in ("CE", "PE") and cp and cp != side:
             continue
-        oe_doc = _load_json(r, f"{OPTEXIT_LATEST_PREFIX}{tsym}")
+        oe_doc = load_json_or_none(r, f"{OPTEXIT_LATEST_PREFIX}{tsym}")
         if oe_doc and is_fresh_payload(oe_doc, now_ms, max_age_ms):
             status = str(oe_doc.get("exit_status") or "")
             if status in ("EXIT_NOW", "ALREADY_TRAPPED"):
@@ -153,7 +127,7 @@ def liquidity_override(r: redis.Redis, positions: List[dict], now_ms: int, max_a
         cp = _tsym_cp(tsym)
         if side in ("CE", "PE") and cp and cp != side:
             continue
-        gp_doc = _load_json(r, f"{GREEKS_PHASE_LATEST_PREFIX}{tsym}")
+        gp_doc = load_json_or_none(r, f"{GREEKS_PHASE_LATEST_PREFIX}{tsym}")
         if gp_doc and is_fresh_payload(gp_doc, now_ms, max_age_ms):
             if str(gp_doc.get("phase") or "") == "DISTRIBUTION":
                 return True, f"{tsym}:GREEKS_DISTRIBUTION", pos
@@ -196,7 +170,7 @@ def main() -> None:
                         sym = str(fields.get("symbol") or "").strip().upper()
                         if not sym or sym not in symbols:
                             continue
-                        ltp = _safe_float(fields.get("ltp"))
+                        ltp = safe_float(fields.get("ltp"))
                         if ltp:
                             spot_by_sym[sym] = ltp
                         continue
@@ -220,11 +194,11 @@ def main() -> None:
         for sym in symbols:
             spot = spot_by_sym.get(sym)
 
-            imb_doc = _load_json(r, f"{IMBALANCE_LATEST_PREFIX}{sym}") or {}
-            of_doc = _load_json(r, f"{ORDERFLOW_LATEST_PREFIX}{sym}") or {}
-            sm_doc = _load_json(r, f"{SMARTMONEY_LATEST_PREFIX}{sym}") or {}
-            ba_doc = _load_json(r, f"{BIDASK_LATEST_PREFIX}{sym}") or {}
-            sf_doc = _load_json(r, f"{STRIKEFLOW_LATEST_PREFIX}{sym}") or {}
+            imb_doc = load_json_or_none(r, f"{IMBALANCE_LATEST_PREFIX}{sym}") or {}
+            of_doc = load_json_or_none(r, f"{ORDERFLOW_LATEST_PREFIX}{sym}") or {}
+            sm_doc = load_json_or_none(r, f"{SMARTMONEY_LATEST_PREFIX}{sym}") or {}
+            ba_doc = load_json_or_none(r, f"{BIDASK_LATEST_PREFIX}{sym}") or {}
+            sf_doc = load_json_or_none(r, f"{STRIKEFLOW_LATEST_PREFIX}{sym}") or {}
 
             if not any((imb_doc, of_doc, sm_doc, ba_doc, sf_doc)):
                 continue  # nothing upstream has produced data for this symbol yet
@@ -236,7 +210,7 @@ def main() -> None:
                 supports, resistances = [], []
 
             components = {
-                "imbalance": imbalance_component(_safe_float(imb_doc.get("final_score"))),
+                "imbalance": imbalance_component(safe_float(imb_doc.get("final_score"))),
                 "net_delta": net_delta_component(of_doc.get("bias")),
                 "smart_money": smart_money_component(sm_doc.get("composite")),
                 "spread_health": spread_health_component(ba_doc.get("signal")),

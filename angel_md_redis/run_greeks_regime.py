@@ -33,6 +33,7 @@ import redis
 from app.config import load_symbols
 from app.greeks_regime import GreeksRegimeTracker, RegimeResult, RegimeSnapshot, SideGreeks
 from app.logging_setup import setup_logger
+from app.utils import safe_float
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 GREEKS_PHASE_UNDERLYING_PREFIX = os.getenv("GREEKS_PHASE_UNDERLYING_PREFIX", "md:greeks:phase:underlying:latest:")
@@ -53,15 +54,6 @@ MAX_INPUT_AGE_MS = int(float(os.getenv("GREEKS_REGIME_MAX_INPUT_AGE_SEC", "120")
 log = setup_logger("greeks_regime")
 
 
-def _f(v) -> Optional[float]:
-    try:
-        if v is None or v == "":
-            return None
-        return float(v)
-    except Exception:
-        return None
-
-
 def _load_json(r: redis.Redis, key: str) -> dict:
     try:
         raw = r.get(key)
@@ -72,7 +64,7 @@ def _load_json(r: redis.Redis, key: str) -> dict:
 
 
 def _fresh(doc: dict, now_ms: int) -> dict:
-    ts = _f(doc.get("ts_ms"))
+    ts = safe_float(doc.get("ts_ms"))
     if not doc or ts is None or now_ms - ts > MAX_INPUT_AGE_MS:
         return {}
     return doc
@@ -85,10 +77,10 @@ def side_greeks(r: redis.Redis, doc: dict, now_ms: int) -> SideGreeks:
     oi = None
     if tsym:
         oi_doc = _fresh(_load_json(r, f"{OI_LATEST_PREFIX}{tsym}"), now_ms)
-        oi = _f(oi_doc.get("open_interest"))
+        oi = safe_float(oi_doc.get("open_interest"))
     return SideGreeks(
-        tradingsymbol=tsym, delta=_f(doc.get("delta")), gamma=_f(doc.get("gamma")),
-        theta=_f(doc.get("theta")), vega=_f(doc.get("vega")), iv=_f(doc.get("iv")), oi=oi,
+        tradingsymbol=tsym, delta=safe_float(doc.get("delta")), gamma=safe_float(doc.get("gamma")),
+        theta=safe_float(doc.get("theta")), vega=safe_float(doc.get("vega")), iv=safe_float(doc.get("iv")), oi=oi,
     )
 
 
@@ -97,9 +89,9 @@ def build_snapshot(r: redis.Redis, sym: str, now_ms: int) -> Optional[RegimeSnap
     pe = _fresh(_load_json(r, f"{GREEKS_PHASE_UNDERLYING_PREFIX}{sym}:PE"), now_ms)
     if not ce and not pe:
         return None
-    spot = _f(_fresh(_load_json(r, f"{OI_UNDERLYING_LATEST_PREFIX}{sym}"), now_ms).get("spot"))
+    spot = safe_float(_fresh(_load_json(r, f"{OI_UNDERLYING_LATEST_PREFIX}{sym}"), now_ms).get("spot"))
     if spot is None:
-        spot = _f(_fresh(_load_json(r, f"{BIDASK_LATEST_PREFIX}{sym}"), now_ms).get("mid"))
+        spot = safe_float(_fresh(_load_json(r, f"{BIDASK_LATEST_PREFIX}{sym}"), now_ms).get("mid"))
     return RegimeSnapshot(ts_ms=now_ms, spot=spot, ce=side_greeks(r, ce, now_ms), pe=side_greeks(r, pe, now_ms))
 
 

@@ -18,6 +18,8 @@ from app.config import load_symbols
 from app.entry_trigger import entry_trigger
 from app.freshness import env_ms, is_fresh_ts, is_stale_message, ts_field_ms
 from app.logging_setup import setup_logger
+from app.redis_store import ensure_group
+from app.utils import safe_float, safe_int
 
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
@@ -49,32 +51,6 @@ MAX_SIGNAL_AGE_MS = env_ms("ENTRY_MAX_SIGNAL_AGE_SEC", 120)
 log = setup_logger("entry_trigger")
 
 
-def ensure_group(r: redis.Redis, stream: str, group: str) -> None:
-    try:
-        r.xgroup_create(stream, group, id="0", mkstream=True)
-    except redis.exceptions.ResponseError as e:
-        if "BUSYGROUP" not in str(e):
-            raise
-
-
-def _safe_int(v):
-    try:
-        if v is None or v == "":
-            return None
-        return int(float(v))
-    except Exception:
-        return None
-
-
-def _safe_float_local(v):
-    try:
-        if v is None or v == "":
-            return None
-        return float(v)
-    except Exception:
-        return None
-
-
 def _load_latest(r: redis.Redis, key: str) -> dict | None:
     raw = r.get(key)
     if not raw:
@@ -90,7 +66,7 @@ def _load_latest(r: redis.Redis, key: str) -> dict | None:
 def _is_fresh(payload: dict | None, now_ms: int) -> bool:
     if not payload:
         return False
-    ts = _safe_int(payload.get("ts_ms"))
+    ts = safe_int(payload.get("ts_ms"))
     if ts is None:
         return False
     return (now_ms - ts) <= MAX_AGE_MS
@@ -202,8 +178,8 @@ def process_level_message(r, msg_id, fields: dict, now_ms: int, symbols) -> dict
     # Volume gate requires a fresh volume reading; stale volume fails the gate.
     volume_signal = raw_volume_signal if fresh_vol else ""
     oi_positioning = str(oi.get("positioning") or "").strip()
-    oi_resistance = _safe_float_local(oi.get("primary_resistance"))
-    oi_support = _safe_float_local(oi.get("primary_support"))
+    oi_resistance = safe_float(oi.get("primary_resistance"))
+    oi_support = safe_float(oi.get("primary_support"))
     level = str(fields.get("level") or "").strip()
     strength = str(fields.get("strength") or "").strip()
 

@@ -83,6 +83,7 @@ from app.logging_setup import setup_logger
 from app.portfolio_intel.gate import GateResult, PIGateConfig, evaluate_gate
 from app.option_pricing import IST
 from app.probability_engine import signal_is_stale, signal_origin_ms
+from app.redis_store import ensure_group, load_json_dict
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 
@@ -154,14 +155,6 @@ PI_GATE_CFG = PIGateConfig.from_env()
 log = setup_logger("icare")
 
 
-def ensure_group(r: redis.Redis, stream: str, group: str) -> None:
-    try:
-        r.xgroup_create(stream, group, id="0", mkstream=True)
-    except redis.exceptions.ResponseError as e:
-        if "BUSYGROUP" not in str(e):
-            raise
-
-
 def _f(v) -> Optional[float]:
     """float, or None when missing / unparseable / NaN / inf."""
     try:
@@ -171,17 +164,6 @@ def _f(v) -> Optional[float]:
     except Exception:
         return None
     return x if math.isfinite(x) else None
-
-
-def _load_json(r: redis.Redis, key: str) -> dict:
-    raw = r.get(key)
-    if not raw:
-        return {}
-    try:
-        data = json.loads(raw)
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
 
 
 def load_sectors(path: Path = SECTORS_FILE) -> Dict[str, str]:
@@ -195,7 +177,7 @@ def load_sectors(path: Path = SECTORS_FILE) -> Dict[str, str]:
 def load_positions(r: redis.Redis, exec_mode: str = EXEC_MODE) -> List[dict]:
     out = []
     for key in r.scan_iter(match=f"{POSITION_OPEN_PREFIX}*", count=500):
-        doc = _load_json(r, key)
+        doc = load_json_dict(r, key)
         if doc:
             out.append(doc)
     if exec_mode in ("paper", "live"):
@@ -204,7 +186,7 @@ def load_positions(r: redis.Redis, exec_mode: str = EXEC_MODE) -> List[dict]:
         # Spec §18.8: it also RESERVES its approved margin and stop risk (from the executor's
         # copy of the ICARE approval), so the same funds are never allocated twice.
         for tid, sym in (r.hgetall(EXEC_ACTIVE_KEY) or {}).items():
-            out.append(executing_entry(tid, sym, _load_json(r, f"{EXEC_ICARE_COPY_PREFIX}{tid}")))
+            out.append(executing_entry(tid, sym, load_json_dict(r, f"{EXEC_ICARE_COPY_PREFIX}{tid}")))
     return out
 
 
@@ -307,7 +289,7 @@ def kill_switch_on(r: redis.Redis) -> bool:
 
 def load_portfolio(r: redis.Redis, sectors: Dict[str, str], now_ms: int) -> tuple[PortfolioState, List[str], List[dict]]:
     positions = load_positions(r)
-    pf, flags = portfolio_state(_load_json(r, ACCOUNT_KEY), positions, sectors, now_ms,
+    pf, flags = portfolio_state(load_json_dict(r, ACCOUNT_KEY), positions, sectors, now_ms,
                                 journal_daily=load_journal_daily(r, now_ms), kill_switch=kill_switch_on(r))
     return pf, flags, positions
 
@@ -398,7 +380,7 @@ class CorrelationCache:
             self.loaded_ms = now_ms
         # The 1-minute matrix is re-read every call (one small key) and used only when fresh.
         self.model = CorrelationModel(self.returns, self.sectors, self.cfg,
-                                      intraday=intraday_pairs(_load_json(r, CORR_MATRIX_KEY), now_ms, self.cfg))
+                                      intraday=intraday_pairs(load_json_dict(r, CORR_MATRIX_KEY), now_ms, self.cfg))
         return self.model
 
 
@@ -418,7 +400,7 @@ def pi_gate(r: redis.Redis, symbol: str, side: str, tradingsymbol: str, now_ms: 
     cfg = cfg or PI_GATE_CFG
     if cfg.mode == "off":
         return evaluate_gate(None, None, symbol, side, tradingsymbol, now_ms, cfg)
-    return evaluate_gate(_load_json(r, PI_INTEL_KEY) or None, _load_json(r, VOL_REGIME_KEY) or None,
+    return evaluate_gate(load_json_dict(r, PI_INTEL_KEY) or None, load_json_dict(r, VOL_REGIME_KEY) or None,
                          symbol, side, tradingsymbol, now_ms, cfg)
 
 
@@ -541,7 +523,7 @@ def handle_message(
     correlated, corr_detail = correlation_for(sym, str(fields.get("side") or ""), positions, model)
     gate = pi_gate(r, sym, str(fields.get("side") or "").upper(), tsym, now_ms)
     flags = flags + gate.flags
-    inp = build_inputs(fields, _load_json(r, f"{LIQUIDITY_PREFIX}{tsym}"), sectors, blocked, fo_banned,
+    inp = build_inputs(fields, load_json_dict(r, f"{LIQUIDITY_PREFIX}{tsym}"), sectors, blocked, fo_banned,
                        market=market_vol(r, now_ms), now_ms=now_ms, correlated=correlated, gate=gate)
     log.debug("LOGIC_IN symbol=%s inputs=%s portfolio=%s", sym, inp, pf)
 

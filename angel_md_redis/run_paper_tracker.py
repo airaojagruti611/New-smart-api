@@ -20,6 +20,7 @@ from app.logging_setup import setup_logger
 from app.trade_outcome import (
     PaperConfig, PaperTrade, close_trade, exit_reason, is_session_end, on_spot, on_tick, open_trade,
 )
+from app.redis_store import ensure_group
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 SEL_STREAM = os.getenv("STREAM_STRIKE_SELECT", "md:strike:select")
@@ -39,14 +40,6 @@ def _f(v):
         return float(v) if v not in (None, "") else None
     except ValueError:
         return None
-
-
-def ensure_group(r, stream, group):
-    try:
-        r.xgroup_create(stream, group, id="$", mkstream=True)  # new signals only; never replay history
-    except redis.exceptions.ResponseError as e:
-        if "BUSYGROUP" not in str(e):
-            raise
 
 
 def _persist(r, t: PaperTrade):
@@ -83,7 +76,7 @@ def apply_spot_ticks(open_t: dict, msgs) -> None:
 
 def main():
     r = redis.from_url(REDIS_URL, decode_responses=True)
-    ensure_group(r, SEL_STREAM, GROUP)
+    ensure_group(r, SEL_STREAM, GROUP, start_id="$")
     open_t = _load(r)
     last_id = f"{int(time.time() * 1000)}-0"
     eq_last_id = last_id

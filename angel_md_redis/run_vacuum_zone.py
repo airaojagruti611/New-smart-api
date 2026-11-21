@@ -30,6 +30,7 @@ from app.candle_io import read_last_candles_multi
 from app.config import load_symbols
 from app.logging_setup import setup_logger
 from app.vacuum_zone import VacuumResult, detect
+from app.utils import safe_float
 
 try:
     from zoneinfo import ZoneInfo
@@ -55,15 +56,6 @@ MAX_SPOT_AGE_MS = int(float(os.getenv("VACUUM_MAX_SPOT_AGE_SEC", "120")) * 1000)
 log = setup_logger("vacuum_zone")
 
 
-def _f(v) -> Optional[float]:
-    try:
-        if v is None or v == "":
-            return None
-        return float(v)
-    except Exception:
-        return None
-
-
 def load_strike_oi(r: redis.Redis, now_ms: int) -> Dict[str, Dict[float, float]]:
     """underlying -> strike -> call OI + put OI, from fresh md:oi:latest:* docs."""
     out: Dict[str, Dict[float, float]] = {}
@@ -74,12 +66,12 @@ def load_strike_oi(r: redis.Redis, now_ms: int) -> Dict[str, Dict[float, float]]
             continue
         if not isinstance(doc, dict):
             continue
-        ts = _f(doc.get("ts_ms"))
+        ts = safe_float(doc.get("ts_ms"))
         if ts is None or now_ms - ts > MAX_OI_AGE_MS:
             continue
         und = str(doc.get("underlying") or "").strip().upper()
-        strike = _f(doc.get("strike"))
-        oi = _f(doc.get("open_interest"))
+        strike = safe_float(doc.get("strike"))
+        oi = safe_float(doc.get("open_interest"))
         if not und or strike is None or strike <= 0 or oi is None:
             continue
         book = out.setdefault(und, {})
@@ -133,9 +125,9 @@ def main() -> None:
                 spot = None
                 try:
                     ba = json.loads(r.get(f"{BIDASK_LATEST_PREFIX}{sym}") or "{}")
-                    ts = _f(ba.get("ts_ms"))
+                    ts = safe_float(ba.get("ts_ms"))
                     if ts is not None and now_ms - ts <= MAX_SPOT_AGE_MS:
-                        spot = _f(ba.get("mid"))
+                        spot = safe_float(ba.get("mid"))
                 except Exception:
                     spot = None
                 if spot is None and cs:

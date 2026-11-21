@@ -80,6 +80,8 @@ from app.trade_journal import (
     tsl_journal_fields,
     update_stats,
 )
+from app.redis_store import ensure_group, load_json_dict
+from app.utils import safe_float
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 
@@ -119,34 +121,6 @@ EXIT_ENGINE_MAX_AGE_MS = env_ms("JOURNAL_EXIT_ENGINE_MAX_AGE_SEC", 15)
 log = setup_logger("trade_journal")
 
 
-def ensure_group(r: redis.Redis, stream: str, group: str) -> None:
-    try:
-        r.xgroup_create(stream, group, id="0", mkstream=True)
-    except redis.exceptions.ResponseError as e:
-        if "BUSYGROUP" not in str(e):
-            raise
-
-
-def _f(v) -> Optional[float]:
-    try:
-        if v is None or v == "":
-            return None
-        return float(v)
-    except Exception:
-        return None
-
-
-def _load_json(r: redis.Redis, key: str) -> dict:
-    raw = r.get(key)
-    if not raw:
-        return {}
-    try:
-        data = json.loads(raw)
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
-
-
 def is_eod(now: dt.datetime, hhmm: str = EOD_HHMM) -> bool:
     hh, mm = (int(x) for x in hhmm.split(":"))
     return (now.hour, now.minute) >= (hh, mm)
@@ -159,9 +133,9 @@ def save_position(r: redis.Redis, pos: PaperPosition) -> None:
 def record_close(r: redis.Redis, rec: dict, today: str) -> None:
     r.xadd(OUT_STREAM, {k: "" if v is None else str(v) for k, v in rec.items()}, maxlen=OUT_MAXLEN, approximate=True)
     r.set(f"{CLOSED_PREFIX}{rec['trade_id']}", json.dumps(rec, separators=(",", ":"), default=str), ex=3 * 86400)
-    stats = update_stats(_load_json(r, STATS_KEY), rec)
+    stats = update_stats(load_json_dict(r, STATS_KEY), rec)
     r.set(STATS_KEY, json.dumps(stats, separators=(",", ":")))
-    daily = _load_json(r, f"{DAILY_PREFIX}{today}") or {"realized_pnl": 0.0, "trades": 0, "wins": 0}
+    daily = load_json_dict(r, f"{DAILY_PREFIX}{today}") or {"realized_pnl": 0.0, "trades": 0, "wins": 0}
     daily["realized_pnl"] = round(float(daily.get("realized_pnl") or 0.0) + float(rec["pnl"]), 2)
     daily["trades"] = int(daily.get("trades") or 0) + 1
     daily["wins"] = int(daily.get("wins") or 0) + int(rec["win"])
@@ -177,7 +151,7 @@ def with_ranking(r: redis.Redis, fields: dict) -> dict:
     if fields.get("rank_decision"):
         return fields
     key = f"{RANKING_LATEST_PREFIX}{str(fields.get('symbol') or '').upper()}:{str(fields.get('side') or '').upper()}"
-    rk = _load_json(r, key)
+    rk = load_json_dict(r, key)
     if not rk or rk.get("tradingsymbol") != fields.get("tradingsymbol"):
         return fields
     return dict(fields, **{k: str(rk.get(k) or "") for k in RANK_FIELDS})
@@ -185,7 +159,7 @@ def with_ranking(r: redis.Redis, fields: dict) -> dict:
 
 def fresh_quote(r: redis.Redis, tsym: str, now_ms: int) -> dict:
     """md:bidask:latest:{TSYM} when its ts_ms is <= JOURNAL_MAX_QUOTE_AGE_SEC old, else {}."""
-    ba = _load_json(r, f"{BIDASK_PREFIX}{tsym}")
+    ba = load_json_dict(r, f"{BIDASK_PREFIX}{tsym}")
     return ba if is_fresh_ts(quote_age_basis_ms(ba), now_ms, MAX_QUOTE_AGE_MS) else {}
 
 
@@ -212,14 +186,14 @@ def handle_fill(r: redis.Redis, fields: dict, now_ms: int, msg_id: Optional[str]
         violations.append("STALE_FILL")
     if is_eod(dt.datetime.now(IST)):
         violations.append("AFTER_EOD")
-    pos = open_position(with_ranking(r, fields), _f(fields.get("fill_price")) or 0.0, now_ms, exec_mode=mode, force=True)
+    pos = open_position(with_ranking(r, fields), safe_float(fields.get("fill_price")) or 0.0, now_ms, exec_mode=mode, force=True)
     if pos is None:
         log.error("UNOPENABLE_FILL tsym=%s fill=%s lots=%s — check the fill message", tsym,
                   fields.get("fill_price"), fields.get("recommended_lots"))
         return None
     pos = with_forced(pos, violations)
     key = f"{POSITION_OPEN_PREFIX}{tsym}"
-    existing = _load_json(r, key)
+    existing = load_json_dict(r, key)
     if existing and "trade_id" in existing:
         pos = merge_fill(PaperPosition.from_dict(existing), pos)
         log.warning("FILL_MERGED %s into %s qty=%s avg=%s", exec_tid, pos.trade_id, pos.qty, pos.entry_premium)
@@ -228,7 +202,7 @@ def handle_fill(r: redis.Redis, fields: dict, now_ms: int, msg_id: Optional[str]
              pos.entry_premium, pos.sl_premium, pos.opened_forced)
     if pos.opened_forced and not pos.exit_pending:
         reason = "FORCED_" + pos.opened_forced.split(":", 1)[1].split(",")[0]
-        bid = _f(fresh_quote(r, tsym, now_ms).get("bid"))
+        bid = safe_float(fresh_quote(r, tsym, now_ms).get("bid"))
         execute_exit(r, key, pos, reason, bid, now_ms, mode, {})
     return pos
 
@@ -252,7 +226,7 @@ def handle_approval(r: redis.Redis, fields: dict, now_ms: int, msg_id: Optional[
     if not tsym or r.exists(f"{POSITION_OPEN_PREFIX}{tsym}"):
         log.info("SKIP already_open tsym=%s", tsym)
         return
-    fill = _f(fresh_quote(r, tsym, now_ms).get("ask"))
+    fill = safe_float(fresh_quote(r, tsym, now_ms).get("ask"))
     if not fill:
         log.info("SKIP stale_or_missing_quote tsym=%s", tsym)
         return
@@ -267,7 +241,7 @@ def handle_approval(r: redis.Redis, fields: dict, now_ms: int, msg_id: Optional[
 
 def entry_charges(pos: PaperPosition) -> float:
     """Executor-reported charges when the entry came from md:exec:fill, else a one-order estimate."""
-    reported = _f(pos.context.get("entry_charges"))
+    reported = safe_float(pos.context.get("entry_charges"))
     if reported is not None:
         return reported
     return charges("BUY", pos.entry_premium * pos.qty, 1, RATES)["total"]
@@ -277,8 +251,8 @@ def shadow_exec_fields(r: redis.Redis, pos: PaperPosition, rec: dict) -> dict:
     """EXEC_MODE=shadow: attach the executor's simulated execution of the same approval."""
     if rec.get("exec_execution_status"):
         return {}
-    rep = _load_json(r, f"{EXEC_LATEST_PREFIX}tsym:{pos.tradingsymbol}")
-    if not rep or abs(int(_f(rep.get("signal_ts_ms")) or 0) - pos.entry_ts_ms) > EXEC_ATTACH_MAX_MS:
+    rep = load_json_dict(r, f"{EXEC_LATEST_PREFIX}tsym:{pos.tradingsymbol}")
+    if not rep or abs(int(safe_float(rep.get("signal_ts_ms")) or 0) - pos.entry_ts_ms) > EXEC_ATTACH_MAX_MS:
         return {}
     return exec_fields(rep)
 
@@ -311,20 +285,20 @@ def mark_all(r: redis.Redis, now_ms: int, mode: Optional[str] = None) -> None:
     now = dt.datetime.now(IST)
     eod = is_eod(now)
     for key in list(r.scan_iter(match=f"{POSITION_OPEN_PREFIX}*", count=500)):
-        doc = _load_json(r, key)
+        doc = load_json_dict(r, key)
         if not doc or "trade_id" not in doc:
             continue  # not a paper position (e.g. manual entry for liquidity module)
         pos = PaperPosition.from_dict(doc)
-        bid = _f(fresh_quote(r, pos.tradingsymbol, now_ms).get("bid"))     # stale bid = no mark / no SL test
+        bid = safe_float(fresh_quote(r, pos.tradingsymbol, now_ms).get("bid"))     # stale bid = no mark / no SL test
         pos = mark(pos, bid, now_ms)
-        xd = _load_json(r, f"{EXIT_DECISION_PREFIX}{pos.trade_id}")
+        xd = load_json_dict(r, f"{EXIT_DECISION_PREFIX}{pos.trade_id}")
         if mode == "live" and pos.exit_pending:
             # SELL working at the broker: the position stays open until md:exec:exit_fill confirms it
             if now_ms - pos.exit_requested_ms >= EXIT_RETRY_MS:
                 pos = request_exit(r, pos, pos.exit_pending, now_ms, mode, bid, xd)
             save_position(r, pos)
             continue
-        tsl = _load_json(r, f"{TSL_STATE_PREFIX}{pos.trade_id}")
+        tsl = load_json_dict(r, f"{TSL_STATE_PREFIX}{pos.trade_id}")
         force, use_target = tsl_exit_decision(tsl, pos.trade_id, now_ms, TSL_MODE, TSL_MAX_AGE_MS)
         if force is None:
             # Exit Order Module (EXIT_ENGINE_MODE=active only); SL is still checked first
@@ -367,7 +341,7 @@ def handle_exit_fill(r: redis.Redis, fields: dict, now_ms: int, mode: Optional[s
         return None
     tsym = str(fields.get("tradingsymbol") or "")
     key = f"{POSITION_OPEN_PREFIX}{tsym}"
-    doc = _load_json(r, key)
+    doc = load_json_dict(r, key)
     if not doc or str(doc.get("trade_id")) != str(fields.get("trade_id")):
         log.warning("EXIT_FILL without open position trade=%s tsym=%s", fields.get("trade_id"), tsym)
         return None
@@ -376,13 +350,13 @@ def handle_exit_fill(r: redis.Redis, fields: dict, now_ms: int, mode: Optional[s
     rec = None
     if closed is not None:
         share = closed.qty / (pos.orig_qty or pos.qty)
-        sell_ch = _f(fields.get("charges"))
+        sell_ch = safe_float(fields.get("charges"))
         if sell_ch is None:
             sell_ch = charges("SELL", px * closed.qty, 1, RATES)["total"]
         else:
-            sell_ch *= closed.qty / max(_f(fields.get("filled_qty")) or closed.qty, closed.qty)
-        tsl = _load_json(r, f"{TSL_STATE_PREFIX}{pos.trade_id}")
-        xd = _load_json(r, f"{EXIT_DECISION_PREFIX}{pos.trade_id}")
+            sell_ch *= closed.qty / max(safe_float(fields.get("filled_qty")) or closed.qty, closed.qty)
+        tsl = load_json_dict(r, f"{TSL_STATE_PREFIX}{pos.trade_id}")
+        xd = load_json_dict(r, f"{EXIT_DECISION_PREFIX}{pos.trade_id}")
         rec = _close(r, key, closed, px, now_ms, pos.exit_pending or str(fields.get("reason") or "EXIT"), tsl,
                      sell_ch, entry_charges(pos) * share, mode, delete=remaining is None, xd=xd)
         log.info("LIVE_CLOSE %s reason=%s qty=%s exit=%s pnl=%s", tsym, rec["exit_reason"], closed.qty, px, rec["pnl"])

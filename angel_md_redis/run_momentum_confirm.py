@@ -9,6 +9,8 @@ from app.config import load_symbols
 from app.indicator_score import compute_indicator_score
 from app.logging_setup import setup_logger
 from app.momentum_confirm import momentum_confirm
+from app.redis_store import ensure_group
+from app.utils import safe_int
 
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
@@ -34,23 +36,6 @@ MAX_AGE_MS = int(os.getenv("MOMENTUM_MAX_AGE_MS", "120000"))
 log = setup_logger("momentum_confirm")
 
 
-def ensure_group(r: redis.Redis, stream: str, group: str) -> None:
-    try:
-        r.xgroup_create(stream, group, id="0", mkstream=True)
-    except redis.exceptions.ResponseError as e:
-        if "BUSYGROUP" not in str(e):
-            raise
-
-
-def _safe_int(v):
-    try:
-        if v is None or v == "":
-            return None
-        return int(float(v))
-    except Exception:
-        return None
-
-
 def _load_latest(r: redis.Redis, key: str) -> dict | None:
     raw = r.get(key)
     if not raw:
@@ -66,7 +51,7 @@ def _load_latest(r: redis.Redis, key: str) -> dict | None:
 def _is_fresh(payload: dict | None, now_ms: int) -> bool:
     if not payload:
         return False
-    ts = _safe_int(payload.get("ts_ms"))
+    ts = safe_int(payload.get("ts_ms"))
     if ts is None:
         return False
     return (now_ms - ts) <= MAX_AGE_MS

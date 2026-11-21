@@ -1,7 +1,10 @@
+import math
+import os
 import time
 import uuid
 import socket
 import uuid as uuidlib
+from typing import Optional
 
 _PUBLIC_IP = None
 
@@ -80,11 +83,40 @@ def get_mac(default="") -> str:
     except:
         return default
 
-def safe_float(x):
+def safe_float(v) -> Optional[float]:
+    """float(v), or None for None / "" / anything unparseable."""
     try:
-        return float(x)
-    except:
+        if v is None or v == "":
+            return None
+        return float(v)
+    except Exception:
         return None
+
+def finite_float(v) -> Optional[float]:
+    """Like safe_float, but NaN / inf also map to None."""
+    x = safe_float(v)
+    return x if x is not None and math.isfinite(x) else None
+
+def safe_int(v) -> Optional[int]:
+    """int(float(v)), or None for None / "" / anything unparseable."""
+    try:
+        if v is None or v == "":
+            return None
+        return int(float(v))
+    except Exception:
+        return None
+
+def env_float(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, str(default)))
+    except Exception:
+        return default
+
+def env_int(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, str(default)))
+    except Exception:
+        return default
 
 def paise_to_rupees(x):
     try:

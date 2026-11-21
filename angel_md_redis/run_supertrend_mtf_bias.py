@@ -10,6 +10,7 @@ from app.candle_types import Candle
 from app.config import load_symbols
 from app.logging_setup import setup_logger
 from app.trend_filter import mtf_supertrend_bias
+from app.redis_store import ensure_group
 
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
@@ -32,14 +33,6 @@ ST_MAJORITY = int(os.getenv("ST_MAJORITY", "3"))
 WINDOW = int(os.getenv("ST_WINDOW_BARS", "250"))
 
 log = setup_logger("st_bias")
-
-
-def ensure_group(r: redis.Redis, stream: str, group: str) -> None:
-    try:
-        r.xgroup_create(stream, group, id="0", mkstream=True)
-    except redis.exceptions.ResponseError as e:
-        if "BUSYGROUP" not in str(e):
-            raise
 
 
 def _parse_candle(fields: dict) -> Candle | None:

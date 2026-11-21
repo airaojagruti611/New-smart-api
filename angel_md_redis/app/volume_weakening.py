@@ -25,21 +25,14 @@ No I/O here — run_volume_analyzer.py publishes md:exit:volume_weakening.
 
 from __future__ import annotations
 
-import os
 from dataclasses import asdict, dataclass
 from typing import List, Optional, Sequence
+from .utils import env_float
 
 
-def _envf(name: str, default: float) -> float:
-    try:
-        return float(os.getenv(name, str(default)))
-    except Exception:
-        return float(default)
-
-
-WINDOW = int(_envf("VOLUME_WEAK_WINDOW", 3))
-FADE_SURGE = _envf("VOLUME_WEAK_FADE_SURGE", 0.8)
-SHARE_DROP_PTS = _envf("VOLUME_WEAK_SHARE_DROP_PTS", 10.0)
+WINDOW = int(env_float("VOLUME_WEAK_WINDOW", 3))
+FADE_SURGE = env_float("VOLUME_WEAK_FADE_SURGE", 0.8)
+SHARE_DROP_PTS = env_float("VOLUME_WEAK_SHARE_DROP_PTS", 10.0)
 
 
 @dataclass(frozen=True)

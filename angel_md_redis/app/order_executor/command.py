@@ -12,15 +12,7 @@ from app.freshness import stream_id_ms, ts_field_ms
 
 from .config import ExecConfig
 from .market import Quote
-
-
-def _f(v) -> Optional[float]:
-    try:
-        if v is None or v == "":
-            return None
-        return float(v)
-    except Exception:
-        return None
+from ..utils import safe_float
 
 
 @dataclass(frozen=True)
@@ -73,8 +65,8 @@ def signal_time_ms(icare: dict, source_id: str) -> int:
 
 def build_command(icare: dict, trade_id: str, source_id: str, spec: Optional[dict], cfg: ExecConfig) -> ExecCommand:
     spec = spec or {}
-    premium = _f(icare.get("premium"))
-    sl = _f(icare.get("stop_loss_premium"))
+    premium = safe_float(icare.get("premium"))
+    sl = safe_float(icare.get("stop_loss_premium"))
     return ExecCommand(
         trade_id=trade_id,
         source_id=source_id,
@@ -83,24 +75,24 @@ def build_command(icare: dict, trade_id: str, source_id: str, spec: Optional[dic
         tradingsymbol=str(icare.get("tradingsymbol") or "").upper(),
         side=str(icare.get("side") or "").upper(),
         direction="BUY",
-        strike=_f(icare.get("strike")) or 0.0,
-        requested_lots=int(_f(icare.get("recommended_lots")) or 0),
-        lot_size=_f(icare.get("lot_size")) or _f(spec.get("lot_size")) or 0.0,
+        strike=safe_float(icare.get("strike")) or 0.0,
+        requested_lots=int(safe_float(icare.get("recommended_lots")) or 0),
+        lot_size=safe_float(icare.get("lot_size")) or safe_float(spec.get("lot_size")) or 0.0,
         signal_premium=premium,
         sl_premium=sl,
-        target_premium=_f(icare.get("target_premium")),
-        max_risk_amount=_f(icare.get("max_risk_allowed")),
-        allocated_capital=_f(icare.get("max_capital")),
+        target_premium=safe_float(icare.get("target_premium")),
+        max_risk_amount=safe_float(icare.get("max_risk_allowed")),
+        allocated_capital=safe_float(icare.get("max_capital")),
         # GROSS EV per lot: ICARE's expected_value is net of charges and the partial-fill check
         # subtracts per-order brokerage itself (no double count)
-        ev_per_lot=_f(icare.get("gross_ev")) if _f(icare.get("gross_ev")) is not None else _f(icare.get("expected_value")),
+        ev_per_lot=safe_float(icare.get("gross_ev")) if safe_float(icare.get("gross_ev")) is not None else safe_float(icare.get("expected_value")),
         rank=str(icare.get("rank") or ""),
-        trade_score=_f(icare.get("trade_score")),
-        probability=_f(icare.get("probability")),
+        trade_score=safe_float(icare.get("trade_score")),
+        probability=safe_float(icare.get("probability")),
         recommended_sl_pct=round((premium - sl) / premium * 100.0, 2) if premium and sl is not None else None,
-        recommended_tsl_pct=_f(icare.get("trailing_stop_pct")),
-        tick=_f(spec.get("tick")) or 0.05,
-        freeze_qty=_f(spec.get("freeze_qty")),
+        recommended_tsl_pct=safe_float(icare.get("trailing_stop_pct")),
+        tick=safe_float(spec.get("tick")) or 0.05,
+        freeze_qty=safe_float(spec.get("freeze_qty")),
         stock_option=str(spec.get("kind") or "OPTSTK") == "OPTSTK",
         expiry=str(spec.get("expiry") or icare.get("expiry") or ""),
         max_slippage_pct=cfg.max_slippage_pct,

@@ -10,8 +10,10 @@ from .config import (
     STREAM_OPT,
     RISK_FREE_RATE,
     GREEKS_DIVIDEND_YIELD,
+    GREEKS_PER_REQUEST_SLEEP,
+    GREEKS_RATE_LIMIT_BACKOFF_SEC,
 )
-from .angel_rest import api_error_text, api_failed, fetch_option_greeks
+from .angel_rest import api_error_text, api_failed, fetch_option_greeks, is_rate_limited
 from .option_pricing import greeks_from_market_premium, time_to_expiry_years
 from .utils import now_ms, safe_float
 from .logging_setup import setup_logger
@@ -163,7 +165,12 @@ class GreeksPoller:
             })
         return out
 
-    def poll_once(self, active_expiry: Dict[str, str], per_request_sleep: float = 0.12) -> int:
+    def poll_once(
+        self,
+        active_expiry: Dict[str, str],
+        per_request_sleep: float = GREEKS_PER_REQUEST_SLEEP,
+        rate_limit_backoff: float = GREEKS_RATE_LIMIT_BACKOFF_SEC,
+    ) -> int:
         """
         active_expiry: {"IOC":"2026-01-27", ...}
         Writes:
@@ -183,6 +190,15 @@ class GreeksPoller:
                     res = fetch_option_greeks(
                         self.auth_token, underlying, expirydate, smart_api=self.smart_api
                     )
+                    if is_rate_limited(res):
+                        log.info(
+                            "GREEKS_RATE_LIMITED underlying=%s backoff=%.1fs then one retry",
+                            underlying, rate_limit_backoff,
+                        )
+                        time.sleep(rate_limit_backoff)
+                        res = fetch_option_greeks(
+                            self.auth_token, underlying, expirydate, smart_api=self.smart_api
+                        )
                     data_list = res.get("data") if isinstance(res, dict) else None
                     if not api_failed(res) and isinstance(data_list, list) and data_list:
                         self._publish(underlying, expiry_iso, data_list, source="broker_api")

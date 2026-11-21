@@ -64,6 +64,8 @@ from app.probability_engine import (
     volume_surge_flag,
 )
 from app.trade_journal import pick_bucket
+from app.redis_store import ensure_group, load_json_dict
+from app.utils import safe_float
 
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
@@ -106,34 +108,6 @@ FORWARD_FIELDS = (
 log = setup_logger("probability")
 
 
-def ensure_group(r: redis.Redis, stream: str, group: str) -> None:
-    try:
-        r.xgroup_create(stream, group, id="0", mkstream=True)
-    except redis.exceptions.ResponseError as e:
-        if "BUSYGROUP" not in str(e):
-            raise
-
-
-def _safe_float(v) -> Optional[float]:
-    try:
-        if v is None or v == "":
-            return None
-        return float(v)
-    except Exception:
-        return None
-
-
-def _load_json(r: redis.Redis, key: str) -> dict:
-    raw = r.get(key)
-    if not raw:
-        return {}
-    try:
-        data = json.loads(raw)
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
-
-
 def _vote(value: Optional[str], bull: str, bear: str, side: str) -> Optional[bool]:
     v = (value or "").strip().upper()
     if v == bull:
@@ -150,7 +124,7 @@ def confluence_votes(sie: dict, composite: dict, side: str) -> list:
         vol_vote = side == "CE"
     elif "BEARISH" in vol:
         vol_vote = side == "PE"
-    comp = _safe_float(composite.get("score"))
+    comp = safe_float(composite.get("score"))
     comp_vote = None if comp is None or comp == 0 else ((comp > 0) == (side == "CE"))
     aligned = sie.get("entry_aligned")
     return [
@@ -185,16 +159,16 @@ def build_inputs(
     inp = ProbabilityInputs(
         symbol=sym,
         confluence=confluence_score(confluence_votes(sie, composite, side)),
-        direction=signed_to_score(_safe_float(sie.get("em_direction_score")), side),
+        direction=signed_to_score(safe_float(sie.get("em_direction_score")), side),
         intensity=intensity_score(
-            sie.get("entry_volume_signal"), side, surge, _safe_float(sie.get("em_confidence"))
+            sie.get("entry_volume_signal"), side, surge, safe_float(sie.get("em_confidence"))
         ),
         amd=amd_score(phase_doc.get("phase")),
         historical=historical_score(summary["win_rate"], summary["samples"], min_samples),
         oi=oi_score(sie.get("entry_oi_positioning"), side),
-        liquidity=_safe_float(sie.get("liquidity_score")),
-        greeks=_safe_float(sie.get("greeks_score")),
-        spread_pct=_safe_float(sie.get("spread_pct")),
+        liquidity=safe_float(sie.get("liquidity_score")),
+        greeks=safe_float(sie.get("greeks_score")),
+        spread_pct=safe_float(sie.get("spread_pct")),
         regime="SIDEWAYS" if is_sideways(str(sie.get("em_direction") or ""), regime) else str(regime.get("regime") or ""),
         historical_samples=summary["samples"],
         option_liquidity_band=str(sie.get("liquidity_band") or ""),
@@ -286,8 +260,8 @@ def handle_message(
     tsym = str(fields.get("tradingsymbol") or "")
     inp, bucket, summary = build_inputs(
         fields,
-        _load_json(r, f"{COMPOSITE_PREFIX}{sym}"),
-        _load_json(r, f"{GREEKS_PREFIX}{tsym}"),
+        load_json_dict(r, f"{COMPOSITE_PREFIX}{sym}"),
+        load_json_dict(r, f"{GREEKS_PREFIX}{tsym}"),
         regime,
         stats,
         FILTERS.min_historical_samples,
@@ -320,8 +294,8 @@ def main():
 
         now_ms = int(time.time() * 1000)
         ack_ids = []
-        regime = _load_json(r, REGIME_LATEST_KEY)
-        stats = _load_json(r, JOURNAL_STATS_KEY)
+        regime = load_json_dict(r, REGIME_LATEST_KEY)
+        stats = load_json_dict(r, JOURNAL_STATS_KEY)
 
         for _stream, msgs in resp:
             for msg_id, fields in msgs:

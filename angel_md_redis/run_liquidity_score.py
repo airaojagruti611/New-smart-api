@@ -50,6 +50,8 @@ from app.liquidity_score import (
 from app.freshness import env_ms
 from app.logging_setup import setup_logger
 from app.order_flow import prune_stale_book, tick_ts_ms
+from app.redis_store import ensure_group, load_json_or_none
+from app.utils import safe_float
 
 log = setup_logger("liquidity_score")
 
@@ -81,40 +83,12 @@ BOOK_MAX_AGE_MS = env_ms("LIQUIDITY_SCORE_BOOK_MAX_AGE_SEC", 120)
 SCRIPMASTER_PATH = Path(os.getenv("SCRIPMASTER_PATH") or (BASE_DIR / "OpenAPIScripMaster.json"))
 
 
-def ensure_group(r: redis.Redis, stream: str, group: str) -> None:
-    try:
-        r.xgroup_create(stream, group, id="0", mkstream=True)
-    except redis.exceptions.ResponseError as e:
-        if "BUSYGROUP" not in str(e):
-            raise
-
-
-def _safe_float(v) -> Optional[float]:
-    try:
-        if v is None or v == "":
-            return None
-        return float(v)
-    except Exception:
-        return None
-
-
-def _load_json(r: redis.Redis, key: str) -> Optional[dict]:
-    raw = r.get(key)
-    if not raw:
-        return None
-    try:
-        data = json.loads(raw)
-        return data if isinstance(data, dict) else None
-    except Exception:
-        return None
-
-
 def _parse_csv_floats(raw: str) -> List[float]:
     if not raw:
         return []
     out = []
     for part in raw.split(","):
-        v = _safe_float(part)
+        v = safe_float(part)
         if v is not None:
             out.append(v)
     return out
@@ -125,10 +99,10 @@ def _open_position(r: redis.Redis, tsym: str) -> Optional[dict]:
     Live fill, if the execution layer writes one.
     Expected JSON: {qty|quantity|lots > 0, optional entry_spot|spot}.
     """
-    doc = _load_json(r, f"{POSITION_OPEN_PREFIX}{tsym}")
+    doc = load_json_or_none(r, f"{POSITION_OPEN_PREFIX}{tsym}")
     if not doc:
         return None
-    qty = _safe_float(doc.get("qty") or doc.get("quantity") or doc.get("lots"))
+    qty = safe_float(doc.get("qty") or doc.get("quantity") or doc.get("lots"))
     if qty is None or qty <= 0:
         return None
     return doc
@@ -156,7 +130,7 @@ def load_option_lot_sizes(path: Path) -> Dict[str, float]:
         if "OPT" not in inst:
             continue
         sym = str(row.get("symbol") or "").strip().upper()
-        lot = _safe_float(row.get("lotsize"))
+        lot = safe_float(row.get("lotsize"))
         if sym and lot and lot > 0:
             out[sym] = lot
     log.info("loaded %d option lot sizes from %s", len(out), path)
@@ -278,15 +252,15 @@ def main() -> None:
                         sym = str(fields.get("symbol") or "").strip().upper()
                         if not sym or sym not in symbols:
                             continue
-                        ltp = _safe_float(fields.get("ltp"))
+                        ltp = safe_float(fields.get("ltp"))
                         if ltp:
                             spot_by_sym[sym] = ltp
                             spot_ts_by_sym[sym] = tick_ts_ms(fields, int(time.time() * 1000)) or 0
                             today = dt.date.today().isoformat()
                             held = session_spot_by_sym.get(sym)
                             if not held or held[0] != today:
-                                cached = _load_json(r, f"{SESSION_SPOT_PREFIX}{sym}") or {}
-                                if cached.get("date") == today and _safe_float(cached.get("spot")):
+                                cached = load_json_or_none(r, f"{SESSION_SPOT_PREFIX}{sym}") or {}
+                                if cached.get("date") == today and safe_float(cached.get("spot")):
                                     session_spot_by_sym[sym] = (today, float(cached["spot"]))
                                 else:
                                     session_spot_by_sym[sym] = (today, ltp)
@@ -302,11 +276,11 @@ def main() -> None:
                     if not und or not tsym or und not in symbols:
                         continue
 
-                    oi = _safe_float(fields.get("oi")) or 0.0
-                    cum_vol = _safe_float(fields.get("vol")) or 0.0
-                    strike = _safe_float(fields.get("strike")) or 0.0
+                    oi = safe_float(fields.get("oi")) or 0.0
+                    cum_vol = safe_float(fields.get("vol")) or 0.0
+                    strike = safe_float(fields.get("strike")) or 0.0
                     cp = str(fields.get("cp") or "").strip().upper()
-                    ltp = _safe_float(fields.get("ltp")) or 0.0
+                    ltp = safe_float(fields.get("ltp")) or 0.0
                     bid_sizes = _parse_csv_floats(fields.get("bid_depth5") or "")
 
                     book = book_by_underlying.setdefault(und, {})
@@ -346,7 +320,7 @@ def main() -> None:
             prev_spot = prev_spot_by_sym.get(und)
             prev_spot_by_sym[und] = spot
 
-            of_doc = _load_json(r, f"{ORDERFLOW_LATEST_PREFIX}{und}") or {}
+            of_doc = load_json_or_none(r, f"{ORDERFLOW_LATEST_PREFIX}{und}") or {}
             of_bias = str(of_doc.get("bias") or "").upper()
             net_delta_flattening = net_delta_is_flattening(of_bias, last_of_bias.get(und))
             if of_bias in ("UP", "DOWN"):
@@ -382,17 +356,17 @@ def main() -> None:
                 if st.strike <= 0 or not st.cp:
                     continue
 
-                bidask_doc = _load_json(r, f"{BIDASK_LATEST_PREFIX}{tsym}") or {}
-                spread_ratio = _safe_float(bidask_doc.get("spread_ratio"))
+                bidask_doc = load_json_or_none(r, f"{BIDASK_LATEST_PREFIX}{tsym}") or {}
+                spread_ratio = safe_float(bidask_doc.get("spread_ratio"))
 
                 pos_doc = _open_position(r, tsym)
                 in_position = pos_doc is not None
                 if in_position:
-                    entry_spot = _safe_float(
+                    entry_spot = safe_float(
                         pos_doc.get("entry_spot") or pos_doc.get("spot") or pos_doc.get("entry_price")
                     )
                     qty = float(
-                        _safe_float(pos_doc.get("qty") or pos_doc.get("quantity") or pos_doc.get("lots")) or 0
+                        safe_float(pos_doc.get("qty") or pos_doc.get("quantity") or pos_doc.get("lots")) or 0
                     )
                     if tsym not in position_entry_spot:
                         position_entry_spot[tsym] = (entry_spot or spot, qty)

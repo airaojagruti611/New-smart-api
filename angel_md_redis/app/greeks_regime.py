@@ -52,18 +52,11 @@ No I/O here — Redis wiring lives in run_greeks_regime.py.
 
 from __future__ import annotations
 
-import os
 from dataclasses import asdict, dataclass, field
 from typing import Deque, Dict, List, Optional, Tuple
 
 from collections import deque
-
-
-def _envf(name: str, default: float) -> float:
-    try:
-        return float(os.getenv(name, str(default)))
-    except Exception:
-        return float(default)
+from .utils import env_float
 
 
 PHASES = ("ACCUMULATION", "MARKUP", "DISTRIBUTION", "MARKDOWN")
@@ -79,28 +72,28 @@ PHASE_WEIGHTS: Dict[str, Dict[str, float]] = {
 
 # Feature spans (value at which evidence saturates at 1.0). Spec gives no
 # numbers; defaults match app/greeks_phase.py thresholds where one exists.
-DELTA_SPAN = _envf("GREEKS_REGIME_DELTA_SPAN", 0.15)          # delta points
-DELTA_SLOW_MAX = _envf("GREEKS_REGIME_DELTA_SLOW_MAX", 0.10)  # accumulation: |chg| below this is "slow"
-GAMMA_SPAN_PCT = _envf("GREEKS_REGIME_GAMMA_SPAN_PCT", 20.0)
-IV_SPAN_PCT = _envf("GREEKS_REGIME_IV_SPAN_PCT", 10.0)
-IV_STABLE_LO_PCT = _envf("GREEKS_REGIME_IV_STABLE_LO_PCT", -3.0)
-IV_STABLE_HI_PCT = _envf("GREEKS_REGIME_IV_STABLE_HI_PCT", 5.0)
-THETA_SPAN_PCT = _envf("GREEKS_REGIME_THETA_SPAN_PCT", 20.0)
-OI_SPAN_PCT = _envf("GREEKS_REGIME_OI_SPAN_PCT", 10.0)
-PRICE_QUIET_PCT = _envf("GREEKS_REGIME_PRICE_QUIET_PCT", 0.30)
-PRICE_TREND_PCT = _envf("GREEKS_REGIME_PRICE_TREND_PCT", 1.00)
-HIGH_DELTA_LO = _envf("GREEKS_REGIME_HIGH_DELTA_LO", 0.70)
-HIGH_DELTA_HI = _envf("GREEKS_REGIME_HIGH_DELTA_HI", 0.90)
-MIN_PHASE_SCORE = _envf("GREEKS_REGIME_MIN_SCORE", 40.0)
+DELTA_SPAN = env_float("GREEKS_REGIME_DELTA_SPAN", 0.15)          # delta points
+DELTA_SLOW_MAX = env_float("GREEKS_REGIME_DELTA_SLOW_MAX", 0.10)  # accumulation: |chg| below this is "slow"
+GAMMA_SPAN_PCT = env_float("GREEKS_REGIME_GAMMA_SPAN_PCT", 20.0)
+IV_SPAN_PCT = env_float("GREEKS_REGIME_IV_SPAN_PCT", 10.0)
+IV_STABLE_LO_PCT = env_float("GREEKS_REGIME_IV_STABLE_LO_PCT", -3.0)
+IV_STABLE_HI_PCT = env_float("GREEKS_REGIME_IV_STABLE_HI_PCT", 5.0)
+THETA_SPAN_PCT = env_float("GREEKS_REGIME_THETA_SPAN_PCT", 20.0)
+OI_SPAN_PCT = env_float("GREEKS_REGIME_OI_SPAN_PCT", 10.0)
+PRICE_QUIET_PCT = env_float("GREEKS_REGIME_PRICE_QUIET_PCT", 0.30)
+PRICE_TREND_PCT = env_float("GREEKS_REGIME_PRICE_TREND_PCT", 1.00)
+HIGH_DELTA_LO = env_float("GREEKS_REGIME_HIGH_DELTA_LO", 0.70)
+HIGH_DELTA_HI = env_float("GREEKS_REGIME_HIGH_DELTA_HI", 0.90)
+MIN_PHASE_SCORE = env_float("GREEKS_REGIME_MIN_SCORE", 40.0)
 
 # Explicit Markdown rule (spec Phase 4): all three legs required.
-MARKDOWN_PUT_DELTA_UP = _envf("GREEKS_REGIME_MD_PUT_DELTA_UP", 0.05)
-MARKDOWN_CALL_DELTA_DOWN = _envf("GREEKS_REGIME_MD_CALL_DELTA_DOWN", 0.05)
-MARKDOWN_PUT_OI_UP_PCT = _envf("GREEKS_REGIME_MD_PUT_OI_UP_PCT", 2.0)
+MARKDOWN_PUT_DELTA_UP = env_float("GREEKS_REGIME_MD_PUT_DELTA_UP", 0.05)
+MARKDOWN_CALL_DELTA_DOWN = env_float("GREEKS_REGIME_MD_CALL_DELTA_DOWN", 0.05)
+MARKDOWN_PUT_OI_UP_PCT = env_float("GREEKS_REGIME_MD_PUT_OI_UP_PCT", 2.0)
 
 # Greeks Participation Score.
 GPS_WEIGHTS: Dict[str, float] = {"delta": 0.30, "gamma": 0.20, "vega": 0.20, "theta": 0.15, "oi_iv": 0.15}
-GPS_MAX_ADJ = _envf("GREEKS_GPS_MAX_ADJ", 0.20)   # +/-20% of confidence at GPS 100 / 0
+GPS_MAX_ADJ = env_float("GREEKS_GPS_MAX_ADJ", 0.20)   # +/-20% of confidence at GPS 100 / 0
 
 
 def _clip(v: float, lo: float = 0.0, hi: float = 1.0) -> float:

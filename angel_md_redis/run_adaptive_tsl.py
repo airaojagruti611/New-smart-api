@@ -73,6 +73,8 @@ from app.market_structure import atr_pct, fib_levels, last_swing_high, last_swin
 from app.option_pricing import IST
 from app.probability_engine import compute_probability
 from run_probability import FILTERS, build_inputs, build_payload, is_sideways, live_sie_fields
+from app.redis_store import load_json_dict
+from app.utils import safe_float
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 MODE = os.getenv("TSL_MODE", "shadow").strip().lower()
@@ -151,29 +153,9 @@ log = setup_logger("adaptive_tsl")
 
 # ── small helpers ──────────────────────────────────────────────────────
 
-def _f(v) -> Optional[float]:
-    try:
-        if v is None or v == "":
-            return None
-        return float(v)
-    except Exception:
-        return None
-
-
-def _load_json(r: redis.Redis, key: str) -> dict:
-    raw = r.get(key)
-    if not raw:
-        return {}
-    try:
-        data = json.loads(raw)
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
-
-
 def fresh(doc: dict, now_ms: int, max_age_ms: int = MAX_INPUT_AGE_MS) -> dict:
     """The doc if its ts_ms is recent, else {} (treated as missing)."""
-    ts = _f(doc.get("ts_ms")) if doc else None
+    ts = safe_float(doc.get("ts_ms")) if doc else None
     if ts is None or now_ms - ts > max_age_ms:
         return {}
     return doc
@@ -195,7 +177,7 @@ def st_counts(doc: dict) -> Tuple[Optional[int], Optional[int], Optional[int]]:
     if not doc:
         return None, None, None
     total = sum(1 for k in ("st_1m", "st_5m", "st_10m", "st_30m") if str(doc.get(k) or "na") not in ("na", ""))
-    bull, bear = _f(doc.get("bullish")), _f(doc.get("bearish"))
+    bull, bear = safe_float(doc.get("bullish")), safe_float(doc.get("bearish"))
     return (None if bull is None else int(bull)), (None if bear is None else int(bear)), (total or None)
 
 
@@ -222,13 +204,13 @@ class Inputs:
         self.r = r
         self.now_ms = now_ms
         self.now = dt.datetime.fromtimestamp(now_ms / 1000.0, IST)
-        self.regime = _load_json(r, REGIME_KEY)
-        self.volume = _load_json(r, VOLUME_KEY)
+        self.regime = load_json_dict(r, REGIME_KEY)
+        self.volume = load_json_dict(r, VOLUME_KEY)
         self._docs: Dict[str, dict] = {}
 
     def doc(self, key: str, check_age: bool = True) -> dict:
         if key not in self._docs:
-            d = _load_json(self.r, key)
+            d = load_json_dict(self.r, key)
             self._docs[key] = fresh(d, self.now_ms) if check_age else d
         return self._docs[key]
 
@@ -262,43 +244,43 @@ def build_snapshot(inp: Inputs, sym: str, tsym: str, expiry: str = "", probabili
     cs = inp.candles(sym)
     today = [c for c in cs if dt.datetime.fromtimestamp(c.ts_ms / 1000.0, IST).date() == inp.now.date()]
     live_cs = bool(cs) and now_ms - cs[-1].ts_ms <= MAX_INPUT_AGE_MS
-    spot = _f(eq.get("mid")) or (cs[-1].c if live_cs else None)
-    em_pct = _f(em.get("expected_move_pct"))
+    spot = safe_float(eq.get("mid")) or (cs[-1].c if live_cs else None)
+    em_pct = safe_float(em.get("expected_move_pct"))
     bull, bear, total = st_counts(st)
     vol_sig = str(vol.get("signal") or "") or None
     return Snapshot(
         now_ms=now_ms,
-        bid=_f(ba.get("bid")),
-        ask=_f(ba.get("ask")),
+        bid=safe_float(ba.get("bid")),
+        ask=safe_float(ba.get("ask")),
         spot=spot,
         atr_pct=atr_pct(cs) if live_cs else None,
         em_pct=None if em_pct is None else em_pct * 100.0,
         em_direction=str(em.get("direction") or "") or None,
-        em_confidence=_f(em.get("confidence")),
-        direction_score=_f(em.get("direction_score")),
-        iv_change_pct=_f(greeks.get("iv_pct")),
-        gamma=_f(greeks.get("gamma")),
-        delta=_f(greeks.get("delta")),
+        em_confidence=safe_float(em.get("confidence")),
+        direction_score=safe_float(em.get("direction_score")),
+        iv_change_pct=safe_float(greeks.get("iv_pct")),
+        gamma=safe_float(greeks.get("gamma")),
+        delta=safe_float(greeks.get("delta")),
         dte=days_to_expiry(expiry, inp.now.date()) if expiry else None,
         st_bias=str(st.get("bias") or "") or None,
         st_bullish=bull,
         st_bearish=bear,
         st_total=total,
-        ema9=_f(ema.get("ema9")),
-        ema26=_f(ema.get("ema26")),
+        ema9=safe_float(ema.get("ema9")),
+        ema26=safe_float(ema.get("ema26")),
         volume_signal=vol_sig,
         volume_surge=bool(vol_sig and vol_sig.lower().startswith("strong")),
         amd_phase=str(greeks.get("phase") or "") or None,
         contract_imbalance=str(imb.get("signal") or "") or None,
         smart_money=str(sm.get("composite") or "") or None,
-        liquidity=_f(liq.get("liquidity_score")),
-        spread_pct=_f(ba.get("spread_pct")),
+        liquidity=safe_float(liq.get("liquidity_score")),
+        spread_pct=safe_float(ba.get("spread_pct")),
         oi_buildup=str(oi.get("dominant_buildup") or "") or None,
         sideways=is_sideways(str(em.get("direction") or ""), inp.regime),
         und_close=cs[-1].c if live_cs else None,
         und_swing_high=last_swing_high(cs) if live_cs else None,
         und_swing_low=last_swing_low(cs) if live_cs else None,
-        pivots={k: v for k, v in ((k, _f(pivots.get(k))) for k in ("P", "R1", "R2", "S1", "S2")) if v is not None},
+        pivots={k: v for k, v in ((k, safe_float(pivots.get(k))) for k in ("P", "R1", "R2", "S1", "S2")) if v is not None},
         fib=fib_levels(max((c.h for c in today), default=None), min((c.l for c in today), default=None)),
         probability=probability,
         eod=is_eod(inp.now),
@@ -322,7 +304,7 @@ def recompute_probability(inp: Inputs, origin: dict, sym: str, tsym: str) -> Tup
     )
     pin, bucket, summary = build_inputs(
         sie, inp.doc(f"{COMPOSITE_PREFIX}{sym}"), inp.doc(f"{GREEKS_PREFIX}{tsym}"), inp.regime,
-        _load_json(inp.r, JOURNAL_STATS_KEY), FILTERS.min_historical_samples,
+        load_json_dict(inp.r, JOURNAL_STATS_KEY), FILTERS.min_historical_samples,
     )
     res = compute_probability(pin, FILTERS)
     payload = build_payload(res, sie, bucket, summary, inp.now_ms)
@@ -340,7 +322,7 @@ def save_state(r: redis.Redis, st: TradeState, now_ms: int) -> None:
 
 
 def load_state(r: redis.Redis, trade_id: str) -> Optional[TradeState]:
-    d = _load_json(r, f"{STATE_PREFIX}{trade_id}")
+    d = load_json_dict(r, f"{STATE_PREFIX}{trade_id}")
     return TradeState.from_dict(d) if d.get("trade_id") else None
 
 
@@ -349,7 +331,7 @@ def save_chain(r: redis.Redis, c: Chain) -> None:
 
 
 def load_chain(r: redis.Redis, chain_id: str) -> Optional[Chain]:
-    d = _load_json(r, f"{CHAIN_PREFIX}{chain_id}")
+    d = load_json_dict(r, f"{CHAIN_PREFIX}{chain_id}")
     return Chain.from_dict(d) if d.get("chain_id") else None
 
 
@@ -396,15 +378,15 @@ def ensure_chain(r: redis.Redis, pos: dict, st: TradeState) -> Chain:
             save_chain(r, c)
             log.info("REENTRY_OPENED chain=%s trade=%s no=%s", c.chain_id, st.trade_id, st.reentry_no)
         return c
-    origin = _load_json(r, f"{ICARE_ORIGIN_PREFIX}{st.tradingsymbol}")
+    origin = load_json_dict(r, f"{ICARE_ORIGIN_PREFIX}{st.tradingsymbol}")
     if origin:
         r.set(f"{ORIGIN_PREFIX}{st.chain_id}", json.dumps(origin, separators=(",", ":")), ex=STATE_TTL)
     entry = st.entry_premium or 0.0
     c = Chain(
         chain_id=st.chain_id, symbol=st.symbol, tradingsymbol=st.tradingsymbol, side=st.side, qty=st.qty,
         sl_pct=round(st.risk_pts / entry, 6) if entry else 0.3,
-        hold_ms=max(int((_f(pos.get("time_stop_ms")) or 0) - (_f(pos.get("entry_ts_ms")) or 0)), 0),
-        band_floor=band_floor(origin.get("decision")), original_lots=int(_f(pos.get("lots")) or 0),
+        hold_ms=max(int((safe_float(pos.get("time_stop_ms")) or 0) - (safe_float(pos.get("entry_ts_ms")) or 0)), 0),
+        band_floor=band_floor(origin.get("decision")), original_lots=int(safe_float(pos.get("lots")) or 0),
         state=IN_TRADE, active_trade_id=st.trade_id,
     )
     save_chain(r, c)
@@ -447,7 +429,7 @@ def manage_positions(r: redis.Redis, inp: Inputs) -> set:
     now_ms = inp.now_ms
     seen = set()
     for key in list(r.scan_iter(match=f"{POSITION_OPEN_PREFIX}*", count=500)):
-        pos = _load_json(r, key)
+        pos = load_json_dict(r, key)
         if not pos or "trade_id" not in pos:
             continue        # not a paper position
         tid = str(pos["trade_id"])
@@ -457,20 +439,20 @@ def manage_positions(r: redis.Redis, inp: Inputs) -> set:
         sym, tsym = str(pos.get("symbol") or "").upper(), str(pos.get("tradingsymbol") or "")
         em = inp.doc(f"{EM_PREFIX}{sym}")
         st = prev or new_trade(
-            tid, str(ctx.get("chain_id") or "") or tid, int(_f(ctx.get("reentry_no")) or 0), sym, tsym,
-            str(pos.get("side") or ""), _f(pos.get("qty")) or 0.0, _f(pos.get("entry_premium")) or 0.0,
-            _f(pos.get("sl_premium")) or 0.0, int(_f(pos.get("entry_ts_ms")) or now_ms),
-            time_stop_ms=int(_f(pos.get("time_stop_ms")) or 0), entry_direction_score=_f(em.get("direction_score")),
+            tid, str(ctx.get("chain_id") or "") or tid, int(safe_float(ctx.get("reentry_no")) or 0), sym, tsym,
+            str(pos.get("side") or ""), safe_float(pos.get("qty")) or 0.0, safe_float(pos.get("entry_premium")) or 0.0,
+            safe_float(pos.get("sl_premium")) or 0.0, int(safe_float(pos.get("entry_ts_ms")) or now_ms),
+            time_stop_ms=int(safe_float(pos.get("time_stop_ms")) or 0), entry_direction_score=safe_float(em.get("direction_score")),
         )
         if prev is None:
             r.sadd(TRADES_SET, tid)
         chain = ensure_chain(r, pos, st)
-        origin = _load_json(r, f"{ORIGIN_PREFIX}{st.chain_id}")
+        origin = load_json_dict(r, f"{ORIGIN_PREFIX}{st.chain_id}")
         snap = build_snapshot(inp, sym, tsym, str(origin.get("expiry") or ""))
         ema = inp.doc(f"{EMA_PREFIX}{sym}")
         if ema:
-            st = replace(st, ema_gaps=record_ema_gap(st.ema_gaps, int(_f(ema.get("bar_ts_ms")) or 0) or None,
-                                                     (_f(ema.get("ema9")) or 0.0) - (_f(ema.get("ema26")) or 0.0)))
+            st = replace(st, ema_gaps=record_ema_gap(st.ema_gaps, int(safe_float(ema.get("bar_ts_ms")) or 0) or None,
+                                                     (safe_float(ema.get("ema9")) or 0.0) - (safe_float(ema.get("ema26")) or 0.0)))
         snap = replace(snap, ema_gaps=tuple(g[1] for g in st.ema_gaps))
         res = manage(st, snap, CFG)
         handle_tick_result(r, prev, res, chain, now_ms)
@@ -482,7 +464,7 @@ def reconcile_closed(r: redis.Redis, seen: set, now_ms: int) -> None:
     for tid in list(r.smembers(TRADES_SET)):
         if tid in seen:
             continue
-        rec = _load_json(r, f"{JOURNAL_CLOSED_PREFIX}{tid}")
+        rec = load_json_dict(r, f"{JOURNAL_CLOSED_PREFIX}{tid}")
         st = load_state(r, tid)
         if not rec and st is not None and st.status == "ACTIVE":
             continue        # journal not finished yet (or key expired) — retry next loop
@@ -490,8 +472,8 @@ def reconcile_closed(r: redis.Redis, seen: set, now_ms: int) -> None:
         if st is None or st.status != "ACTIVE":
             continue        # already handled by a TSL exit
         reason = str(rec.get("exit_reason") or "UNKNOWN")
-        pnl = _f(rec.get("pnl"))
-        st = replace(st, status="CLOSED", exit_reason=reason, exit_price=_f(rec.get("exit_premium")), exit_ts_ms=now_ms)
+        pnl = safe_float(rec.get("pnl"))
+        st = replace(st, status="CLOSED", exit_reason=reason, exit_price=safe_float(rec.get("exit_premium")), exit_ts_ms=now_ms)
         save_state(r, st, now_ms)
         chain = load_chain(r, st.chain_id)
         if chain is not None and chain.active_trade_id in ("", tid):
@@ -510,7 +492,7 @@ def manage_virtual(r: redis.Redis, inp: Inputs) -> None:
         if prev is None or prev.status != "ACTIVE":
             r.srem(VIRTUAL_SET, tid)
             continue
-        origin = _load_json(r, f"{ORIGIN_PREFIX}{prev.chain_id}")
+        origin = load_json_dict(r, f"{ORIGIN_PREFIX}{prev.chain_id}")
         snap = build_snapshot(inp, prev.symbol, prev.tradingsymbol, str(origin.get("expiry") or ""))
         res = manage(prev, snap, CFG)
         handle_tick_result(r, prev, res, load_chain(r, prev.chain_id), inp.now_ms)
@@ -522,11 +504,11 @@ def reentry_payload(prob_payload: dict, signal: dict, snap: Snapshot, origin: di
     """Probability-shaped message for ICARE (md:tsl:reentry)."""
     out = dict(prob_payload)
     mid = (snap.bid + snap.ask) / 2.0 if snap.bid and snap.ask else (snap.ask or snap.bid)
-    old = _f(origin.get("premium"))
+    old = safe_float(origin.get("premium"))
     if mid and old:
         ratio = mid / old
         for k in ("projected_premium_gain", "projected_premium_change_adverse"):
-            v = _f(origin.get(k))
+            v = safe_float(origin.get(k))
             if v is not None:
                 out[k] = f"{v * ratio:.4f}"
     out["premium"] = "" if mid is None else f"{mid:.4f}"
@@ -563,7 +545,7 @@ def manage_chains(r: redis.Redis, inp: Inputs) -> None:
             continue
         if c.state != WAITING:
             continue
-        origin = _load_json(r, f"{ORIGIN_PREFIX}{cid}")
+        origin = load_json_dict(r, f"{ORIGIN_PREFIX}{cid}")
         prob, prob_payload = recompute_probability(inp, origin, c.symbol, c.tradingsymbol)
         snap = build_snapshot(inp, c.symbol, c.tradingsymbol, str(origin.get("expiry") or ""), prob)
         prev_state = c.state
@@ -586,7 +568,7 @@ def manage_chains(r: redis.Redis, inp: Inputs) -> None:
 
 def start_virtual(r: redis.Redis, c: Chain, signal: dict, now_ms: int) -> None:
     """Shadow mode: simulate the re-entry at the ask with the original stop distance and hold."""
-    entry = _f(signal.get("entry_price"))
+    entry = safe_float(signal.get("entry_price"))
     if not entry:
         return
     tid = f"{c.chain_id}-R{signal['reentry_no']}"

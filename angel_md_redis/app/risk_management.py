@@ -40,6 +40,7 @@ from typing import Dict, Iterable, Optional, Tuple
 
 from app.order_executor.charges import ChargeRates
 from app.order_executor.charges import charges as leg_charges
+from .utils import env_float
 
 REGIMES = ("LOW", "NORMAL", "HIGH", "EXTREME")
 _SEVERITY = {r: i for i, r in enumerate(REGIMES)}
@@ -300,34 +301,27 @@ def total_reserved(items: Iterable[PendingReservation]) -> Tuple[float, float]:
 
 # ── env loaders (config lives here, not in app/config.py) ───────────────
 
-def _env_f(name: str, default: float) -> float:
-    try:
-        return float(os.getenv(name, str(default)))
-    except ValueError:
-        return default
-
-
 def vol_sizing_from_env() -> VolSizingConfig:
     d = VolSizingConfig()
     return VolSizingConfig(
         enabled=os.getenv("RISK_VOL_REGIME_SIZING", "1") == "1",
-        mult_low=_env_f("RISK_VOL_MULT_LOW", d.mult_low),
-        mult_normal=_env_f("RISK_VOL_MULT_NORMAL", d.mult_normal),
-        mult_high=_env_f("RISK_VOL_MULT_HIGH", d.mult_high),
-        mult_extreme=_env_f("RISK_VOL_MULT_EXTREME", d.mult_extreme),
-        vix_low_below=_env_f("RISK_VIX_LOW_BELOW", d.vix_low_below),
-        vix_high_from=_env_f("RISK_VIX_HIGH_FROM", d.vix_high_from),
-        vix_extreme_from=_env_f("RISK_VIX_EXTREME_FROM", d.vix_extreme_from),
-        em_low_below_pct=_env_f("RISK_EM_LOW_BELOW_PCT", d.em_low_below_pct),
-        em_high_from_pct=_env_f("RISK_EM_HIGH_FROM_PCT", d.em_high_from_pct),
-        em_extreme_from_pct=_env_f("RISK_EM_EXTREME_FROM_PCT", d.em_extreme_from_pct),
-        dte_expiry_day_mult=_env_f("RISK_DTE_EXPIRY_DAY_MULT", d.dte_expiry_day_mult),
-        dte_near_days=int(_env_f("RISK_DTE_NEAR_DAYS", d.dte_near_days)),
-        dte_near_mult=_env_f("RISK_DTE_NEAR_MULT", d.dte_near_mult),
-        theta_high_pct=_env_f("RISK_THETA_HIGH_PCT", d.theta_high_pct),
-        theta_high_mult=_env_f("RISK_THETA_HIGH_MULT", d.theta_high_mult),
-        theta_extreme_pct=_env_f("RISK_THETA_EXTREME_PCT", d.theta_extreme_pct),
-        theta_extreme_mult=_env_f("RISK_THETA_EXTREME_MULT", d.theta_extreme_mult),
+        mult_low=env_float("RISK_VOL_MULT_LOW", d.mult_low),
+        mult_normal=env_float("RISK_VOL_MULT_NORMAL", d.mult_normal),
+        mult_high=env_float("RISK_VOL_MULT_HIGH", d.mult_high),
+        mult_extreme=env_float("RISK_VOL_MULT_EXTREME", d.mult_extreme),
+        vix_low_below=env_float("RISK_VIX_LOW_BELOW", d.vix_low_below),
+        vix_high_from=env_float("RISK_VIX_HIGH_FROM", d.vix_high_from),
+        vix_extreme_from=env_float("RISK_VIX_EXTREME_FROM", d.vix_extreme_from),
+        em_low_below_pct=env_float("RISK_EM_LOW_BELOW_PCT", d.em_low_below_pct),
+        em_high_from_pct=env_float("RISK_EM_HIGH_FROM_PCT", d.em_high_from_pct),
+        em_extreme_from_pct=env_float("RISK_EM_EXTREME_FROM_PCT", d.em_extreme_from_pct),
+        dte_expiry_day_mult=env_float("RISK_DTE_EXPIRY_DAY_MULT", d.dte_expiry_day_mult),
+        dte_near_days=int(env_float("RISK_DTE_NEAR_DAYS", d.dte_near_days)),
+        dte_near_mult=env_float("RISK_DTE_NEAR_MULT", d.dte_near_mult),
+        theta_high_pct=env_float("RISK_THETA_HIGH_PCT", d.theta_high_pct),
+        theta_high_mult=env_float("RISK_THETA_HIGH_MULT", d.theta_high_mult),
+        theta_extreme_pct=env_float("RISK_THETA_EXTREME_PCT", d.theta_extreme_pct),
+        theta_extreme_mult=env_float("RISK_THETA_EXTREME_MULT", d.theta_extreme_mult),
     )
 
 
@@ -335,6 +329,6 @@ def risk_lot_from_env() -> RiskLotConfig:
     d = RiskLotConfig()
     return RiskLotConfig(
         include_charges=os.getenv("RISK_LOT_INCLUDE_CHARGES", "1") == "1",
-        stop_slippage_pct=_env_f("RISK_STOP_SLIPPAGE_PCT", d.stop_slippage_pct),
+        stop_slippage_pct=env_float("RISK_STOP_SLIPPAGE_PCT", d.stop_slippage_pct),
         include_entry_spread=os.getenv("RISK_LOT_INCLUDE_SPREAD", "1") == "1",
     )

@@ -7,34 +7,17 @@ from typing import Deque, Dict, List, Optional, Set, Tuple
 import redis
 
 from .candle_types import Candle
-
-
-def _safe_float(v) -> Optional[float]:
-    try:
-        if v is None or v == "":
-            return None
-        return float(v)
-    except Exception:
-        return None
-
-
-def _safe_int(v) -> Optional[int]:
-    try:
-        if v is None or v == "":
-            return None
-        return int(float(v))
-    except Exception:
-        return None
+from .utils import safe_float, safe_int
 
 
 def parse_candle_fields(fields: dict) -> Optional[Tuple[str, Candle]]:
     sym = str(fields.get("symbol") or "").strip().upper()
-    ts_ms = _safe_int(fields.get("ts_ms"))
-    o = _safe_float(fields.get("o"))
-    h = _safe_float(fields.get("h"))
-    l = _safe_float(fields.get("l"))
-    c = _safe_float(fields.get("c"))
-    v = _safe_float(fields.get("v")) or 0.0
+    ts_ms = safe_int(fields.get("ts_ms"))
+    o = safe_float(fields.get("o"))
+    h = safe_float(fields.get("h"))
+    l = safe_float(fields.get("l"))
+    c = safe_float(fields.get("c"))
+    v = safe_float(fields.get("v")) or 0.0
     if not sym or ts_ms is None or o is None or h is None or l is None or c is None:
         return None
     return sym, Candle(ts_ms=ts_ms, o=o, h=h, l=l, c=c, v=v)
@@ -128,7 +111,7 @@ def stream_symbol_ts(r: redis.Redis, stream: str) -> Dict[str, Set[int]]:
     out: Dict[str, Set[int]] = {}
     for _msg_id, fields in _iter_stream(r, stream):
         sym = str(fields.get("symbol") or "").strip().upper()
-        ts = _safe_int(fields.get("ts_ms"))
+        ts = safe_int(fields.get("ts_ms"))
         if sym and ts is not None:
             out.setdefault(sym, set()).add(ts)
     return out
@@ -148,7 +131,6 @@ def read_symbol_candles(
             continue
         found[parsed[0]].append(parsed[1])
     return {s: sort_unique_candles(c, limit=limit) for s, c in found.items()}
-
 
 
 def read_last_candles_multi(

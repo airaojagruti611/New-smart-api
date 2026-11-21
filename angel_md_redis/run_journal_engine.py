@@ -58,6 +58,7 @@ from app.journal_engine.path import IN_TRADE, POST_EXIT, build_snapshot, snapsho
 from app.journal_engine.report import render_text
 from app.logging_setup import setup_logger
 from app.order_executor.charges import charges, load_rates
+from app.redis_store import load_json_dict
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 GROUP = os.getenv("JE_GROUP", "journal_engine")
@@ -103,17 +104,6 @@ RATES = load_rates()
 log = setup_logger("journal_engine")
 
 
-def _load_json(r, key: str) -> dict:
-    raw = r.get(key)
-    if not raw:
-        return {}
-    try:
-        d = json.loads(raw)
-        return d if isinstance(d, dict) else {}
-    except Exception:
-        return {}
-
-
 def cost_fn(side: str, turnover: float, orders: int) -> float:
     return charges(side, turnover, orders, RATES)["total"]
 
@@ -149,12 +139,12 @@ def ensure_group(r, stream: str) -> None:
 
 def market_docs(r, sym: str, tsym: str) -> Dict[str, dict]:
     return {
-        "bidask": _load_json(r, f"{BIDASK_PREFIX}{tsym}"), "eq": _load_json(r, f"{BIDASK_PREFIX}{sym}"),
-        "greeks": _load_json(r, f"{GREEKS_PREFIX}{tsym}"), "oi": _load_json(r, f"{OI_PREFIX}{tsym}"),
-        "oi_und": _load_json(r, f"{OI_UND_PREFIX}{sym}"), "em": _load_json(r, f"{EM_PREFIX}{sym}"),
-        "st": _load_json(r, f"{ST_PREFIX}{sym}"), "ema": _load_json(r, f"{EMA_PREFIX}{sym}"),
-        "liq": _load_json(r, f"{LIQUIDITY_PREFIX}{tsym}"), "imb": _load_json(r, f"{IMBALANCE_PREFIX}{tsym}"),
-        "regime": _load_json(r, REGIME_KEY), "tsl": _load_json(r, f"{TSL_LATEST_PREFIX}{tsym}"),
+        "bidask": load_json_dict(r, f"{BIDASK_PREFIX}{tsym}"), "eq": load_json_dict(r, f"{BIDASK_PREFIX}{sym}"),
+        "greeks": load_json_dict(r, f"{GREEKS_PREFIX}{tsym}"), "oi": load_json_dict(r, f"{OI_PREFIX}{tsym}"),
+        "oi_und": load_json_dict(r, f"{OI_UND_PREFIX}{sym}"), "em": load_json_dict(r, f"{EM_PREFIX}{sym}"),
+        "st": load_json_dict(r, f"{ST_PREFIX}{sym}"), "ema": load_json_dict(r, f"{EMA_PREFIX}{sym}"),
+        "liq": load_json_dict(r, f"{LIQUIDITY_PREFIX}{tsym}"), "imb": load_json_dict(r, f"{IMBALANCE_PREFIX}{tsym}"),
+        "regime": load_json_dict(r, REGIME_KEY), "tsl": load_json_dict(r, f"{TSL_LATEST_PREFIX}{tsym}"),
     }
 
 
@@ -180,7 +170,7 @@ class Engine:
             return None
 
     def regime(self) -> str:
-        return str(_load_json(self.r, REGIME_KEY).get("regime") or "")
+        return str(load_json_dict(self.r, REGIME_KEY).get("regime") or "")
 
     # streams
     def handle(self, stream: str, msg_id: str, fields: dict, now_ms: int) -> None:
@@ -195,7 +185,7 @@ class Engine:
             self.safe("exit_fill", c.on_exit_fill, fields, msg_id, now_ms)
         elif stream == S_JOURNAL:
             tsym = str(fields.get("tradingsymbol") or "")
-            doc = _load_json(self.r, f"{POSITION_OPEN_PREFIX}{tsym}")
+            doc = load_json_dict(self.r, f"{POSITION_OPEN_PREFIX}{tsym}")
             still_open = str(doc.get("trade_id") or "") == str(fields.get("trade_id") or "")
             tid = self.safe("close", c.on_close, fields, msg_id, now_ms, still_open, self.regime())
             if tid:
@@ -206,7 +196,7 @@ class Engine:
         seen = set()
         regime = self.regime()
         for key in list(self.r.scan_iter(match=f"{POSITION_OPEN_PREFIX}*", count=500)):
-            pos = _load_json(self.r, key)
+            pos = load_json_dict(self.r, key)
             if not pos or "trade_id" not in pos:
                 continue
             tid, tsym, sym = str(pos["trade_id"]), str(pos.get("tradingsymbol") or ""), str(pos.get("symbol") or "")
@@ -219,7 +209,7 @@ class Engine:
             docs = market_docs(self.r, sym, tsym)
             row = build_snapshot(now_ms, IN_TRADE, docs, self.max_age_ms)
             self.safe("snapshot", self.ctrl.on_snapshot, tid, tsym, row, snapshot_extra(docs))
-            self.safe("tsl", self.ctrl.on_tsl, tid, _load_json(self.r, f"{TSL_STATE_PREFIX}{tid}"), now_ms)
+            self.safe("tsl", self.ctrl.on_tsl, tid, load_json_dict(self.r, f"{TSL_STATE_PREFIX}{tid}"), now_ms)
         for t in self.safe("open_trades", self.ctrl.db.trades_by_status, OPEN, CLOSED) or []:
             tid = t["trade_id"]
             if t["status"] == CLOSED:

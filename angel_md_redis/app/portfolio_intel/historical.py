@@ -24,18 +24,9 @@ import bisect
 import math
 import statistics
 from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from ..utils import finite_float
 
 Row = Mapping[str, object]
-
-
-def _f(v) -> Optional[float]:
-    try:
-        if v is None or v == "":
-            return None
-        x = float(v)
-    except (TypeError, ValueError):
-        return None
-    return x if math.isfinite(x) else None
 
 
 # ── point-in-time join ──────────────────────────────────────────────────
@@ -47,12 +38,12 @@ def asof_join(trades: Sequence[Row], snapshots: Sequence[Row], ts_field: str = "
     Attach to every trade the newest snapshot with snapshot.ts <= trade.ts (strictly no later snapshot).
     Snapshot fields are copied with `prefix`; trades with no snapshot in range get mkt_ts_ms = None.
     """
-    snaps = sorted((s for s in snapshots if _f(s.get(snap_ts_field)) is not None),
-                   key=lambda s: _f(s.get(snap_ts_field)))
-    keys = [_f(s.get(snap_ts_field)) for s in snaps]
+    snaps = sorted((s for s in snapshots if finite_float(s.get(snap_ts_field)) is not None),
+                   key=lambda s: finite_float(s.get(snap_ts_field)))
+    keys = [finite_float(s.get(snap_ts_field)) for s in snaps]
     out = []
     for t in trades:
-        ts = _f(t.get(ts_field))
+        ts = finite_float(t.get(ts_field))
         row = dict(t)
         row[prefix + "ts_ms"] = None
         if ts is not None and keys:
@@ -69,7 +60,7 @@ def asof_join(trades: Sequence[Row], snapshots: Sequence[Row], ts_field: str = "
 def _zstats(rows: Sequence[Row], features: Sequence[str]) -> Dict[str, Tuple[float, float]]:
     st = {}
     for f in features:
-        vals = [v for v in (_f(r.get(f)) for r in rows) if v is not None]
+        vals = [v for v in (finite_float(r.get(f)) for r in rows) if v is not None]
         if len(vals) >= 2:
             sd = statistics.pstdev(vals)
             st[f] = (statistics.fmean(vals), sd if sd > 0 else 1.0)
@@ -88,8 +79,8 @@ def nearest_analogues(current: Mapping[str, object], history: Sequence[Row], fea
     """
     weights = weights or {}
     past = [r for r in history
-            if decision_ts is None or (_f(r.get(ts_field)) is not None and _f(r.get(ts_field)) < decision_ts)]
-    numeric = [f for f in features if _f(current.get(f)) is not None]
+            if decision_ts is None or (finite_float(r.get(ts_field)) is not None and finite_float(r.get(ts_field)) < decision_ts)]
+    numeric = [f for f in features if finite_float(current.get(f)) is not None]
     categorical = [f for f in features if f not in numeric and current.get(f) not in (None, "")]
     if len(numeric) + len(categorical) < min_features or not past:
         return {"status": "INSUFFICIENT_DATA", "n": 0, "analogues": [], "eligible_history": len(past)}
@@ -98,7 +89,7 @@ def nearest_analogues(current: Mapping[str, object], history: Sequence[Row], fea
     for r in past:
         d2, used = 0.0, 0
         for f in numeric:
-            v = _f(r.get(f))
+            v = finite_float(r.get(f))
             if v is None or f not in zs:
                 continue
             m, sd = zs[f]
@@ -114,7 +105,7 @@ def nearest_analogues(current: Mapping[str, object], history: Sequence[Row], fea
     scored.sort(key=lambda x: x[0])
     top = scored[:k]
     out = [r for _, r in top]
-    pnl = [v for v in (_f(r.get(outcome_field)) for r in out) if v is not None]
+    pnl = [v for v in (finite_float(r.get(outcome_field)) for r in out) if v is not None]
     wins = [1.0 if v > 0 else 0.0 for v in pnl]
     return {
         "status": "OK" if out else "INSUFFICIENT_DATA",
@@ -131,7 +122,7 @@ def nearest_analogues(current: Mapping[str, object], history: Sequence[Row], fea
 # ── calibration ─────────────────────────────────────────────────────────
 
 def _prob(v) -> Optional[float]:
-    p = _f(v)
+    p = finite_float(v)
     if p is None:
         return None
     return p / 100.0 if p > 1.0 else p
@@ -139,8 +130,8 @@ def _prob(v) -> Optional[float]:
 
 def calibration(probs: Sequence[object], outcomes: Sequence[object], bins: int = 10) -> Dict[str, object]:
     """Reliability table (equal-width bins), Brier score and ECE. Probabilities may be 0..1 or 0..100."""
-    pairs = [(p, 1.0 if _f(o) and _f(o) > 0 else 0.0) for p, o in zip((_prob(x) for x in probs), outcomes)
-             if p is not None and _f(o) is not None]
+    pairs = [(p, 1.0 if finite_float(o) and finite_float(o) > 0 else 0.0) for p, o in zip((_prob(x) for x in probs), outcomes)
+             if p is not None and finite_float(o) is not None]
     if not pairs:
         return {"status": "INSUFFICIENT_DATA", "n": 0, "bins": [], "brier": None, "ece": None}
     table = []
@@ -166,8 +157,8 @@ def bucket_model_fit(train: Sequence[Row], prob_field: str = "probability", outc
                      edges: Sequence[float] = (0.0, 0.5, 0.65, 0.75, 0.85, 1.01), prior: float = 10.0
                      ) -> Dict[str, object]:
     """Empirical win rate per probability bucket, shrunk toward the train base rate with `prior` pseudo-trades."""
-    ys = [(_prob(r.get(prob_field)), 1.0 if (_f(r.get(outcome_field)) or 0.0) > 0 else 0.0) for r in train
-          if _f(r.get(outcome_field)) is not None]
+    ys = [(_prob(r.get(prob_field)), 1.0 if (finite_float(r.get(outcome_field)) or 0.0) > 0 else 0.0) for r in train
+          if finite_float(r.get(outcome_field)) is not None]
     base = statistics.fmean(y for _, y in ys) if ys else 0.5
     rates = []
     for lo, hi in zip(edges, edges[1:]):
@@ -197,8 +188,8 @@ def walk_forward(rows: Sequence[Row], ts_field: str = "entry_ts_ms", outcome_fie
     unseen slices; train only on rows whose decision time is < test start - embargo (and whose outcome was
     known by then: exit_ts_ms < test start when present). Metrics per fold and pooled out-of-sample.
     """
-    data = sorted((r for r in rows if _f(r.get(ts_field)) is not None and _f(r.get(outcome_field)) is not None),
-                  key=lambda r: _f(r.get(ts_field)))
+    data = sorted((r for r in rows if finite_float(r.get(ts_field)) is not None and finite_float(r.get(outcome_field)) is not None),
+                  key=lambda r: finite_float(r.get(ts_field)))
     n = len(data)
     if n < min_train + min_test:
         return {"status": "INSUFFICIENT_DATA", "n": n, "folds": [], "needed": min_train + min_test}
@@ -209,20 +200,20 @@ def walk_forward(rows: Sequence[Row], ts_field: str = "entry_ts_ms", outcome_fie
         test = data[start:start + test_size]
         if len(test) < min_test:
             break
-        t0 = _f(test[0].get(ts_field))
-        train = [r for r in data[:start] if _f(r.get(ts_field)) < t0 - embargo_ms
-                 and (_f(r.get("exit_ts_ms")) is None or _f(r.get("exit_ts_ms")) < t0)]
+        t0 = finite_float(test[0].get(ts_field))
+        train = [r for r in data[:start] if finite_float(r.get(ts_field)) < t0 - embargo_ms
+                 and (finite_float(r.get("exit_ts_ms")) is None or finite_float(r.get("exit_ts_ms")) < t0)]
         if len(train) < min_train:
             start += test_size
             continue
         model = fit(train)
         ps = [predict(model, r) for r in test]
-        ys = [1.0 if _f(r.get(outcome_field)) > 0 else 0.0 for r in test]
-        pnl = [_f(r.get(outcome_field)) for r in test]
+        ys = [1.0 if finite_float(r.get(outcome_field)) > 0 else 0.0 for r in test]
+        pnl = [finite_float(r.get(outcome_field)) for r in test]
         taken = [x for p, x in zip(ps, pnl) if p >= 0.5]
         folds.append({
             "train": len(train), "test": len(test),
-            "test_from_ms": int(t0), "test_to_ms": int(_f(test[-1].get(ts_field))),
+            "test_from_ms": int(t0), "test_to_ms": int(finite_float(test[-1].get(ts_field))),
             "brier": round(statistics.fmean((p - y) ** 2 for p, y in zip(ps, ys)), 6),
             "hit_rate": round(statistics.fmean(1.0 if (p >= 0.5) == (y > 0) else 0.0 for p, y in zip(ps, ys)), 4),
             "win_rate": round(statistics.fmean(ys), 4),
@@ -249,7 +240,7 @@ def walk_forward(rows: Sequence[Row], ts_field: str = "entry_ts_ms", outcome_fie
 def performance_by(rows: Sequence[Row], key: str, outcome_field: str = "pnl") -> Dict[str, Dict[str, object]]:
     groups: Dict[str, List[float]] = {}
     for r in rows:
-        v = _f(r.get(outcome_field))
+        v = finite_float(r.get(outcome_field))
         if v is None:
             continue
         groups.setdefault(str(r.get(key) or "UNKNOWN"), []).append(v)
@@ -262,8 +253,8 @@ def performance_by(rows: Sequence[Row], key: str, outcome_field: str = "pnl") ->
 
 def psi(expected: Sequence[object], actual: Sequence[object], bins: int = 10, eps: float = 1e-4) -> Optional[float]:
     """Population Stability Index of `actual` vs `expected` (quantile bins of expected). None if either is empty."""
-    e = sorted(v for v in (_f(x) for x in expected) if v is not None)
-    a = [v for v in (_f(x) for x in actual) if v is not None]
+    e = sorted(v for v in (finite_float(x) for x in expected) if v is not None)
+    a = [v for v in (finite_float(x) for x in actual) if v is not None]
     if len(e) < 2 or not a:
         return None
     cuts = sorted({e[min(len(e) - 1, int(len(e) * i / bins))] for i in range(1, bins)})
@@ -288,8 +279,8 @@ def drift_status(validated: Mapping[str, object], live_rows: Sequence[Row], feat
     Fewer than `min_live` live trades -> INSUFFICIENT_DATA (multiplier 1.0, nothing to judge yet).
     """
     feat_psi = {f: psi([r.get(f) for r in reference_rows], [r.get(f) for r in live_rows]) for f in features}
-    live_y = [1.0 if _f(r.get(outcome_field)) > 0 else 0.0 for r in live_rows if _f(r.get(outcome_field)) is not None]
-    vwr = _f(validated.get("win_rate"))
+    live_y = [1.0 if finite_float(r.get(outcome_field)) > 0 else 0.0 for r in live_rows if finite_float(r.get(outcome_field)) is not None]
+    vwr = finite_float(validated.get("win_rate"))
     reasons: List[str] = []
     status = "OK"
     z = None
@@ -340,8 +331,8 @@ def build_model_doc(journal: Sequence[Row], snapshots: Sequence[Row], current: O
     `current` = headline fields of the current market state (breadth_pct, vol_percentile, ...) for analogues.
     """
     rows = asof_join(journal, snapshots, max_gap_ms=max_gap_ms)
-    rows = sorted((r for r in rows if _f(r.get("entry_ts_ms")) is not None and _f(r.get("pnl")) is not None),
-                  key=lambda r: _f(r.get("entry_ts_ms")))
+    rows = sorted((r for r in rows if finite_float(r.get("entry_ts_ms")) is not None and finite_float(r.get("pnl")) is not None),
+                  key=lambda r: finite_float(r.get("entry_ts_ms")))
     doc: Dict[str, object] = {"ts_ms": now_ms, "model_version": model_version, "trades": len(rows),
                               "with_market_state": sum(1 for r in rows if r.get("mkt_ts_ms") is not None)}
     if current:
@@ -360,7 +351,7 @@ def build_model_doc(journal: Sequence[Row], snapshots: Sequence[Row], current: O
     if wf["status"] == "OK":
         vwr = wf["oos"]["win_rate"]
     else:
-        vwr = statistics.fmean(1.0 if _f(r.get("pnl")) > 0 else 0.0 for r in ref) if ref else None
+        vwr = statistics.fmean(1.0 if finite_float(r.get("pnl")) > 0 else 0.0 for r in ref) if ref else None
     doc.update(
         status="OK",
         walk_forward=wf,

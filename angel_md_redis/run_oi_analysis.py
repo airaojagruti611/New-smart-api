@@ -47,6 +47,8 @@ from app.oi_analysis import (
     smart_money_participation,
     vote_dominant_buildup,
 )
+from app.redis_store import ensure_group
+from app.utils import safe_float
 
 try:
     from zoneinfo import ZoneInfo
@@ -86,23 +88,6 @@ SESSION_KEY_PREFIX = os.getenv("OI_SESSION_PREFIX", "md:oi:session:")
 BOOK_MAX_AGE_MS = env_ms("OI_BOOK_MAX_AGE_SEC", 22500)
 
 log = setup_logger("oi_analysis")
-
-
-def ensure_group(r: redis.Redis, stream: str, group: str) -> None:
-    try:
-        r.xgroup_create(stream, group, id="0", mkstream=True)
-    except redis.exceptions.ResponseError as e:
-        if "BUSYGROUP" not in str(e):
-            raise
-
-
-def _safe_float(v) -> Optional[float]:
-    try:
-        if v is None or v == "":
-            return None
-        return float(v)
-    except Exception:
-        return None
 
 
 def _ist_today() -> str:
@@ -243,7 +228,7 @@ def main() -> None:
                         sym = str(fields.get("symbol") or "").strip().upper()
                         if not sym or sym not in symbols:
                             continue
-                        ltp = _safe_float(fields.get("ltp"))
+                        ltp = safe_float(fields.get("ltp"))
                         if ltp:
                             spot_by_sym[sym] = ltp
                         continue
@@ -253,10 +238,10 @@ def main() -> None:
                     if not und or not tsym or und not in symbols:
                         continue
 
-                    ltp = _safe_float(fields.get("ltp"))
-                    oi = _safe_float(fields.get("oi"))
-                    cum_vol = _safe_float(fields.get("vol")) or 0.0
-                    strike = _safe_float(fields.get("strike")) or 0.0
+                    ltp = safe_float(fields.get("ltp"))
+                    oi = safe_float(fields.get("oi"))
+                    cum_vol = safe_float(fields.get("vol")) or 0.0
+                    strike = safe_float(fields.get("strike")) or 0.0
                     cp = str(fields.get("cp") or "").strip().upper()
                     if ltp is None or oi is None:
                         continue

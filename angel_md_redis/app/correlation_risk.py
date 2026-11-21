@@ -33,6 +33,8 @@ import math
 import os
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from .utils import env_float
+from .correlation import pearson
 
 
 @dataclass(frozen=True)
@@ -50,11 +52,7 @@ class CorrelationConfig:
     def from_env() -> "CorrelationConfig":
         d = CorrelationConfig()
 
-        def f(name: str, default: float) -> float:
-            try:
-                return float(os.getenv(name, str(default)))
-            except ValueError:
-                return default
+        f = env_float
 
         return CorrelationConfig(
             lookback=int(f("RISK_CORR_LOOKBACK", d.lookback)),
@@ -80,19 +78,6 @@ def log_returns(closes: Sequence[Tuple[int, float]]) -> Dict[int, float]:
             out[int(ts)] = math.log(c / prev)
         prev = c
     return out
-
-
-def pearson(xs: Sequence[float], ys: Sequence[float]) -> Optional[float]:
-    n = len(xs)
-    if n < 2 or n != len(ys):
-        return None
-    mx, my = sum(xs) / n, sum(ys) / n
-    sxx = sum((x - mx) ** 2 for x in xs)
-    syy = sum((y - my) ** 2 for y in ys)
-    if sxx <= 0 or syy <= 0:
-        return None
-    sxy = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
-    return max(-1.0, min(1.0, sxy / math.sqrt(sxx * syy)))
 
 
 def return_correlation(

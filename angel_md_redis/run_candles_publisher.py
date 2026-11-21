@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import os
 import time
-from typing import Dict, Optional
+from typing import Dict
 
 import redis
 
@@ -22,6 +22,8 @@ from app.candles_store import CandlesStore
 from app.config import load_symbols
 from app.freshness import env_ms, stream_id_ms
 from app.history_bootstrap import seed_history_if_needed
+from app.redis_store import ensure_group
+from app.utils import safe_float, safe_int
 
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
@@ -44,32 +46,6 @@ FLUSH_GRACE_MS = env_ms("CANDLES_FLUSH_GRACE_SEC", 2.0)
 # another IST date, e.g. the connect snapshot with yesterday's timestamp) are ignored.
 TICK_MAX_LAG_MS = env_ms("CANDLES_TICK_MAX_LAG_SEC", 300.0)
 READ_COUNT = 1000
-
-
-def _safe_float(v) -> Optional[float]:
-    try:
-        if v is None or v == "":
-            return None
-        return float(v)
-    except Exception:
-        return None
-
-
-def _safe_int(v) -> Optional[int]:
-    try:
-        if v is None or v == "":
-            return None
-        return int(float(v))
-    except Exception:
-        return None
-
-
-def ensure_group(r: redis.Redis, stream: str, group: str) -> None:
-    try:
-        r.xgroup_create(stream, group, id="0", mkstream=True)
-    except redis.exceptions.ResponseError as e:
-        if "BUSYGROUP" not in str(e):
-            raise
 
 
 def main():
@@ -130,14 +106,14 @@ def process_tick(fields, recv_ms, symbols, cb_1m, cb_1d, prev_cum_vol, store, wr
     if not sym or sym not in symbols:
         return
 
-    ltp = _safe_float(fields.get("ltp"))
+    ltp = safe_float(fields.get("ltp"))
     if ltp is None:
         return
 
     # Use exchange timestamp if numeric; else ts_recv; else stream time / now.
     ts_ms = (
-        _safe_int(fields.get("ts_exch"))
-        or _safe_int(fields.get("ts_recv"))
+        safe_int(fields.get("ts_exch"))
+        or safe_int(fields.get("ts_recv"))
         or recv_ms
         or int(time.time() * 1000)
     )
@@ -145,7 +121,7 @@ def process_tick(fields, recv_ms, symbols, cb_1m, cb_1d, prev_cum_vol, store, wr
         return
 
     # Volume is published as "vol" (cumulative day volume) by ws_producer.
-    cum_vol = _safe_float(fields.get("vol"))
+    cum_vol = safe_float(fields.get("vol"))
     if cum_vol is not None and cum_vol >= 0:
         prev = prev_cum_vol.get(sym, cum_vol)
         tick_vol = max(0.0, cum_vol - prev)
@@ -170,9 +146,9 @@ def process_tick(fields, recv_ms, symbols, cb_1m, cb_1d, prev_cum_vol, store, wr
         ts_ms=ts_ms,
         ltp=ltp,
         vol_delta=tick_vol,
-        day_open=_safe_float(fields.get("o")),
-        day_high=_safe_float(fields.get("h")),
-        day_low=_safe_float(fields.get("l")),
+        day_open=safe_float(fields.get("o")),
+        day_high=safe_float(fields.get("h")),
+        day_low=safe_float(fields.get("l")),
         day_volume=cum_vol,
     )
     if closed_1d is not None:
