@@ -97,6 +97,8 @@ LOCK_PREFIX = "md:exec:lock:"
 ICARE_COPY_PREFIX = "md:exec:icare:"
 SEQ_PREFIX = "md:exec:seq:"
 BIDASK_PREFIX = os.getenv("BIDASK_LATEST_PREFIX", "md:bidask:latest:")
+SLIPPAGE_CALIB_PREFIX = os.getenv("SLIPPAGE_CALIB_PREFIX", "md:slippage:calib:")
+SLIPPAGE_STATS_PREFIX = os.getenv("SLIPPAGE_CALIB_STATS_PREFIX", "md:slippage:calib:stats:")
 ACCOUNT_KEY = os.getenv("ACCOUNT_LATEST_KEY", "md:account:latest")
 POSITION_OPEN_PREFIX = os.getenv("POSITION_OPEN_PREFIX", "md:position:open:")
 KILL_SWITCH_KEY = os.getenv("KILL_SWITCH_KEY", "md:control:kill_switch")
@@ -190,6 +192,17 @@ class ExecutorRunner:
                 out.append(doc)
         return out
 
+    def slippage_calib(self) -> Dict[str, dict]:
+        """bucket -> md:slippage:calib:{bucket} (run_slippage_estimator's recalibration), for the slippage gate."""
+        out: Dict[str, dict] = {}
+        for key in self.r.scan_iter(match=f"{SLIPPAGE_CALIB_PREFIX}*", count=500):
+            if key.startswith(SLIPPAGE_STATS_PREFIX):
+                continue
+            doc = load_json_dict(self.r, key)
+            if doc:
+                out[key[len(SLIPPAGE_CALIB_PREFIX):]] = doc
+        return out
+
     def context(self, st: S.ExecState, now_ms: int) -> Context:
         cmd = st.command
         now = dt.datetime.fromtimestamp(now_ms / 1000, IST)
@@ -225,6 +238,9 @@ class ExecutorRunner:
             underlying_busy=any(str(p.get("symbol") or "").upper() == cmd["symbol"] for p in positions)
             or cmd["symbol"] in others.values(),
             funds_stale=funds_stale,
+            # only sizing (before the first order) uses it; skip the scan once the trade is working
+            slippage_calib=(self.slippage_calib() if st.status == S.RECEIVED and self.cfg.slippage_gate_mode != "off"
+                            else None),
         )
 
     # ── loop ──

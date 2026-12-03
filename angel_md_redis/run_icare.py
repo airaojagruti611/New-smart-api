@@ -22,6 +22,9 @@ md:tsl:reentry (Module 18 re-entry signals, same message shape), and reads:
   sectors.json                       optional underlying -> sector map
   md:tsl:block:{SYM}:{SIDE}          Module 18 block after two failed re-entries
   md:fo:ban                          NSE F&O ban-period stocks (run_fo_universe.py) -> fo_ban_period
+  md:momentum:shortlist              momentum shortlist (run_momentum_scan.py). MOMENTUM_GATE_MODE:
+                                     off | shadow (default: flag `momentum_shadow:<reason>`, no reject)
+                                     | enforce (reject fresh entries not on it; re-entries exempt)
   md:exec:active                     trades the Order Executor is still entering
                                      (EXEC_MODE=paper|live): count as open exposure and
                                      RESERVE their approved margin + stop risk
@@ -81,6 +84,8 @@ from app.icare import ICAREConfig, ICAREInputs, ICAREResult, PortfolioState, eva
 from app.risk_management import days_to_expiry, reservation_from_approval, risk_lot_from_env, vol_sizing_from_env
 from app.logging_setup import setup_logger
 from app.portfolio_intel.gate import GateResult, PIGateConfig, evaluate_gate
+from app.momentum_scan import gate_reasons as momentum_gate_reasons
+from app.order_executor.funds_guard import funds_snapshot_stale
 from app.option_pricing import IST
 from app.probability_engine import signal_is_stale, signal_origin_ms
 from app.redis_store import ensure_group, load_json_dict
@@ -138,7 +143,14 @@ CFG = ICAREConfig(
     vol_sizing=vol_sizing_from_env(),          # spec §18.7 regime / expiry multipliers (RISK_VOL_REGIME_SIZING=0 off)
     risk_lot=risk_lot_from_env(),              # spec §18.6 charges + slippage buffer in R_lot
     correlation=CorrelationConfig.from_env(),  # spec §18.8 correlated-exposure cap
+    # spec §18.3 / §18.4 — same reserve / U_max env as run_capital_alloc; modes off | shadow | enforce
+    deploy_mode=os.getenv("ICARE_DEPLOY_MODE", "shadow").strip().lower(),
+    reserve_pct=float(os.getenv("CAPITAL_RESERVE_PCT", "20")),
+    u_max_pct=float(os.getenv("CAPITAL_U_MAX_PCT", "80")),
+    score_alloc_mode=os.getenv("ICARE_SCORE_ALLOC_MODE", "shadow").strip().lower(),
 )
+CAPITAL_ALLOC_PREFIX = os.getenv("CAPITAL_ALLOC_LATEST_PREFIX", "md:capital:alloc:latest:")
+SCORE_ALLOC_MAX_AGE_MS = env_ms("ICARE_SCORE_ALLOC_MAX_AGE_SEC", 300)
 
 # Spec §18 market-wide volatility inputs (optional; missing / stale -> per-trade expected move only)
 EXEC_ICARE_COPY_PREFIX = os.getenv("EXEC_ICARE_COPY_PREFIX", "md:exec:icare:")
@@ -151,6 +163,9 @@ CORR_REFRESH_MS = env_ms("RISK_CORR_REFRESH_SEC", 1800)
 CORR_MATRIX_KEY = os.getenv("CORRELATION_MATRIX_KEY", "md:correlation:matrix:latest")   # run_correlation.py
 PI_INTEL_KEY = os.getenv("PI_INTEL_KEY", "md:portfolio:intel:latest")                   # run_portfolio_intel.py
 PI_GATE_CFG = PIGateConfig.from_env()
+MOMENTUM_SHORTLIST_KEY = os.getenv("MOMENTUM_SHORTLIST_KEY", "md:momentum:shortlist")
+MOMENTUM_GATE_MODE = os.getenv("MOMENTUM_GATE_MODE", "shadow").strip().lower()   # off | shadow | enforce
+MOMENTUM_GATE_MAX_AGE_MS = env_ms("MOMENTUM_GATE_MAX_AGE_SEC", 180)
 
 log = setup_logger("icare")
 
@@ -247,6 +262,11 @@ def portfolio_state(
 ) -> tuple[PortfolioState, List[str]]:
     flags: List[str] = []
     known = True
+    # spec §18.9: a live account must come from a verified broker snapshot (not stale / errored /
+    # the paper-ledger fallback) — otherwise no approval on made-up capital (account_stale)
+    verified = not (exec_mode == "live" and funds_snapshot_stale(account, now_ms, ACCOUNT_MAX_AGE_MS, live=True))
+    if not verified:
+        flags.append("ACCOUNT_UNVERIFIED")
     ts = int(_f(account.get("ts_ms")) or 0) if account else 0
     if not account or now_ms - ts > ACCOUNT_MAX_AGE_MS:
         flags.append("ACCOUNT_FALLBACK_PAPER")
@@ -279,6 +299,7 @@ def portfolio_state(
         kill_switch=kill_switch,
         reserved_capital=round(sum(_f(p.get("reserve_capital")) or 0.0 for p in positions if p.get("executing")), 2),
         reserved_risk=round(sum(_f(p.get("reserve_risk")) or 0.0 for p in positions if p.get("executing")), 2),
+        account_verified=verified,
     ), flags
 
 
@@ -404,10 +425,35 @@ def pi_gate(r: redis.Redis, symbol: str, side: str, tradingsymbol: str, now_ms: 
                          symbol, side, tradingsymbol, now_ms, cfg)
 
 
+def momentum_gate(r: redis.Redis, prob: dict, now_ms: int, mode: str = MOMENTUM_GATE_MODE,
+                  max_age_ms: int = MOMENTUM_GATE_MAX_AGE_MS) -> tuple[List[str], List[str]]:
+    """(block_reasons, flags). Block reasons only in enforce mode; shadow mode only flags."""
+    if mode not in ("shadow", "enforce") or is_reentry(prob):
+        return [], []
+    reasons = momentum_gate_reasons(load_json_dict(r, MOMENTUM_SHORTLIST_KEY) or None,
+                                    str(prob.get("symbol") or ""), str(prob.get("side") or ""),
+                                    now_ms, ist_today(now_ms), max_age_ms)
+    if mode == "enforce":
+        return reasons, []
+    return [], [f"momentum_shadow:{c}" for c in reasons]
+
+
+def score_alloc(doc: Optional[dict], side: str, now_ms: int,
+                max_age_ms: int = SCORE_ALLOC_MAX_AGE_MS) -> dict:
+    """ICAREInputs fields from md:capital:alloc:latest:{SYM}: the score weight W_i only."""
+    if not doc or now_ms - int(_f(doc.get("ts_ms")) or 0) > max_age_ms or _f(doc.get("weight")) is None:
+        return {"score_alloc_reason": "unavailable"}
+    if str(doc.get("side") or "").upper() != side.upper():
+        return {"score_alloc_reason": "side_mismatch"}
+    return {"score_alloc_weight": _f(doc.get("weight")),
+            "score_alloc_min_lot": str(doc.get("binding_limit") or "") == "min_affordable_lot"}
+
+
 def build_inputs(
     prob: dict, liq: dict, sectors: Dict[str, str], blocked: bool = False, fo_banned: bool = False,
     market: Optional[dict] = None, now_ms: Optional[int] = None, correlated: Optional[float] = None,
-    gate: Optional[GateResult] = None,
+    gate: Optional[GateResult] = None, momentum_block: Optional[List[str]] = None,
+    alloc: Optional[dict] = None,
 ) -> ICAREInputs:
     sym = str(prob.get("symbol") or "").upper()
     em_conflict = str(prob.get("em_conflict") or "") == "1"
@@ -453,6 +499,8 @@ def build_inputs(
         theta_per_day=_f(prob.get("theta_per_day")),
         spread_pct=_f(prob.get("spread_pct")),
         correlated_exposure=correlated,
+        momentum_block_reasons=list(momentum_block or []),
+        **(alloc or {}),
         **pi_inputs(gate),
     )
 
@@ -522,9 +570,13 @@ def handle_message(
         model = corr.get(r, [sym] + held, now_ms) if held else CorrelationModel({}, sectors, CFG.correlation)
     correlated, corr_detail = correlation_for(sym, str(fields.get("side") or ""), positions, model)
     gate = pi_gate(r, sym, str(fields.get("side") or "").upper(), tsym, now_ms)
-    flags = flags + gate.flags
+    mom_block, mom_flags = momentum_gate(r, fields, now_ms)
+    flags = flags + gate.flags + mom_flags
     inp = build_inputs(fields, load_json_dict(r, f"{LIQUIDITY_PREFIX}{tsym}"), sectors, blocked, fo_banned,
-                       market=market_vol(r, now_ms), now_ms=now_ms, correlated=correlated, gate=gate)
+                       market=market_vol(r, now_ms), now_ms=now_ms, correlated=correlated, gate=gate,
+                       momentum_block=mom_block,
+                       alloc=score_alloc(load_json_dict(r, f"{CAPITAL_ALLOC_PREFIX}{sym}") or None,
+                                         str(fields.get("side") or ""), now_ms))
     log.debug("LOGIC_IN symbol=%s inputs=%s portfolio=%s", sym, inp, pf)
 
     res = evaluate(inp, pf, CFG)

@@ -172,6 +172,7 @@ Open a separate terminal for each process (venv activated in each). Start **prod
 | 10 | `python run_supertrend_mtf_bias.py` | Multi-TF Supertrend bias |
 | 11 | `python run_ema_cross.py` | EMA9 / EMA26 cross |
 | 12 | `python run_momentum_confirm.py` | Supertrend + EMA confirm |
+| 12a | `python run_momentum_scan.py` | Momentum shortlist (top stocks still moving + option following) → `md:momentum:shortlist`; see below |
 | 13 | `python run_volume_analyzer.py` | 1m buyer/seller volume signal |
 | 14 | `python run_market_regime.py` | Advance/decline regime |
 | 15 | `python run_bidask_analyzer.py` | Bid-ask spread / liquidity |
@@ -517,6 +518,82 @@ Key settings (defaults shown). **Bold = changes live behaviour by default.**
 | `SLIPPAGE_EXIT_URGENT_LEVELS` | (empty) | Also bucket `urgency=HIGH` exits separately in slippage calibration |
 | `DERIVS_POLL_SEC` / `DERIVS_WINDOW_SEC` | 60 / 300 | Futures/VIX poll cadence and build-up window |
 | `DERIVS_OI_CHG_PCT_MIN` / `DERIVS_PRICE_CHG_PCT_MIN` | 0.5 / 0.05 | Build-up thresholds (tune on live data) |
+
+---
+
+## Momentum shortlist (pre-trade stock + option selection)
+
+`run_momentum_scan.py` (`app/momentum_scan.py`) replaces the old "has it already moved?"
+scan (`scan_step1_step2.py`: day high/low ±2%, option high/open +30%) with "is it
+**still** moving, and is the option following?". Every 30 s from 09:16 IST it scores
+every stock in `symbols.txt` and publishes the top N to `md:momentum:shortlist`
+(also `GET /scan/momentum`, per stock `md:momentum:scan:latest:{SYM}`).
+
+**Only today's, non-expired data:** ticks are read from 09:00 IST today (stream ids are
+timestamps), option ticks need `expiry >= today` and `= md:active_expiry[underlying]`,
+and stocks must be in `md:universe:fo` and not in `md:fo:ban` — the same rules as
+the ScripMaster / F&O-universe refresh. `scan_step1_step2.py` and `/scan/step1|step2`
+now apply the today-only and expiry filters too.
+
+| Check | Pass rule (eligible) | Score |
+|---|---|---|
+| Move vs prev close | \|chg %\| ≥ `MOMENTUM_MIN_MOVE_PCT` (1.0) | 20 (full at `MOMENTUM_FULL_MOVE_PCT` 3%) |
+| Holding the extreme | range position in trade direction ≥ `MOMENTUM_MIN_RANGE_POS` (0.6) | 20 |
+| 5 / 15-min ROC in direction | — | 10 + 10 (full at 0.5% / 1.0%) |
+| Relative volume (addons) | — | 10 (2× same-time average = full) |
+| Supertrend + EMA agree (`md:momentum:confirm`) | — | 10 |
+| ATM option on trade side expanding, opposite side falling | premium up vs prev close | 10 (both sides up = IV, flagged, 0) |
+| Option near its day high | ltp/high ≥ `MOMENTUM_MIN_OPT_NEAR_HIGH` (0.80) | 10 |
+| Option spread | ≤ `MOMENTUM_MAX_SPREAD_PCT` (5%) | — |
+
+Missing optional inputs (ROC history, relative volume, trend) score 0 — never optimistic.
+
+**ICARE gate — `MOMENTUM_GATE_MODE`** (`run_icare.py`):
+
+| Mode | Effect |
+|---|---|
+| `off` | ignored |
+| `shadow` (default) | never rejects; flags `momentum_shadow:<reason>` on the ICARE payload/log so you can see what *would* be blocked |
+| `enforce` | rejects fresh entries: `momentum_not_shortlisted`, `momentum_side_mismatch` (shortlisted for CE, signal is PE or vice-versa), `momentum_shortlist_unavailable` / `momentum_shortlist_stale` (worker down, older than `MOMENTUM_GATE_MAX_AGE_SEC` 180 s, or another day — fail closed). Module 18 re-entries are exempt |
+
+Other settings: `MOMENTUM_TOP_N` (12), `MOMENTUM_SCAN_INTERVAL_SEC` (30), `MOMENTUM_START` /
+`MOMENTUM_END` (09:16 / 15:30), `MOMENTUM_MAX_TICK_AGE_SEC` (120), `MOMENTUM_MIN_SCORE` (0).
+Check by hand: `python run_momentum_scan.py --once --dry-run` prints today's shortlist and writes nothing.
+
+---
+
+## Slippage gate in the Order Executor (spec Module 18 §5–§6)
+
+The Slippage Estimator's decision is now applied by the executor itself, on the exact quote it
+is about to trade (`app/order_executor/slippage_gate.py`). `run_slippage_estimator.py` still
+publishes estimates and does the fill join + recalibration; the gate reads its calibration
+buckets (`md:slippage:calib:*`).
+
+| `EXEC_SLIPPAGE_GATE_MODE` | Effect |
+|---|---|
+| `off` | not evaluated |
+| `shadow` (default) | evaluated; verdict on the `VALIDATED` event and the final report (`slippage_gate`); execution unchanged |
+| `enforce` | `REJECT` → `REJECTED_BEFORE_EXECUTION` with `SLIPPAGE_COSTS_EXCEED_EDGE` / `SLIPPAGE_SLIPPAGE_ABOVE_LIMIT` / `SLIPPAGE_INSUFFICIENT_EXECUTION_DATA`; no lot fits inside the limit → waits (`SLIPPAGE_WAIT`, `WAIT_LIQUIDITY` event) until the command TTL; `REDUCE_QUANTITY` / `REDUCE_OR_WAIT` → lots capped (`REDUCED_SLIPPAGE`, limiting `slippage`); price cap = min(`EXEC_MAX_SLIPPAGE_PCT` cap, best ask + S_max on the tick grid), never below the ask |
+
+S_max = min(policy `SLIPPAGE_MAX_PCT` / `SLIPPAGE_MAX_ABS`, trade economics `SLIPPAGE_ECON_SHARE` × edge,
+liquidity `SLIPPAGE_LIQ_SPREAD_MULT` × spread). The recommended limit price is rounded to the
+contract tick (BUY down, SELL up — never past the limit). Check `slippage_gate` on the reports in
+shadow mode before switching to `enforce`.
+
+---
+
+## ICARE capital budget (spec §18.3 / §18.4 / §18.9)
+
+| Setting | Default | Effect |
+|---|---|---|
+| `ICARE_DEPLOY_MODE` | `shadow` | Deployable budget: reserve = total capital × `CAPITAL_RESERVE_PCT` (20); budget = min(available − pending − reserve, available × `CAPITAL_U_MAX_PCT` (80)). `enforce` adds the lot limit `deploy_budget` (and so caps post-trade utilisation); `shadow` reports `lots_by_deploy_budget` + flag `DEPLOY_BUDGET_SHADOW` when it would cut |
+| `ICARE_SCORE_ALLOC_MODE` | `shadow` | Score-weighted share: A_i = run_capital_alloc's weight W_i × ICARE's budget above. Only the weight is used — lots and risk use **ICARE's own stop**, never the engine's fixed `CAPITAL_SL_PCT`. `enforce` adds the lot limit `score_allocation` and rejects `score_alloc_unavailable` / `score_alloc_side_mismatch`; `shadow` flags `SCORE_ALLOC_SHADOW*` |
+| `ICARE_SCORE_ALLOC_MAX_AGE_SEC` | 300 | Older `md:capital:alloc:latest:{SYM}` = unavailable |
+| (always on) | — | `EXEC_MODE=live` with a missing / stale / errored / paper-fallback account snapshot → `account_stale` (flag `ACCOUNT_UNVERIFIED`): no approval on made-up capital |
+
+The same `CAPITAL_RESERVE_PCT` / `CAPITAL_U_MAX_PCT` are read by `run_capital_alloc.py`, so both
+engines agree. Reports carry `reserve_capital`, `deploy_budget`, `lots_by_deploy_budget`,
+`score_alloc_capital`, `lots_by_score_alloc`.
 
 ---
 

@@ -36,6 +36,7 @@ class ExecConfig:
     exit_step_sec: float = 1.0              # re-price every 1 s (E17)
     place_reconcile_sec: float = 15.0       # unknown place outcome: look for our tag this long
     exit_quote_max_age_sec: float = 30.0    # exits: older quote = wait; after this long use the last bid
+    slippage_gate_mode: str = "shadow"      # off | shadow | enforce (order_executor/slippage_gate.py)
 
     @staticmethod
     def from_env() -> "ExecConfig":
@@ -67,4 +68,5 @@ class ExecConfig:
             exit_step_sec=env_float("EXEC_EXIT_STEP_SEC", d.exit_step_sec),
             place_reconcile_sec=env_float("EXEC_PLACE_RECONCILE_SEC", d.place_reconcile_sec),
             exit_quote_max_age_sec=env_float("EXEC_EXIT_QUOTE_MAX_AGE_SEC", d.exit_quote_max_age_sec),
+            slippage_gate_mode=os.getenv("EXEC_SLIPPAGE_GATE_MODE", d.slippage_gate_mode).strip().lower(),
         )

@@ -45,6 +45,7 @@ class ExecCommand:
     max_slippage_pct: float = 0.50
     execution_timeout_seconds: float = 10.0
     source_ms: int = 0                  # md:icare XADD time (stream-id ms); 0 = unknown
+    charges_total: Optional[float] = None   # ICARE expected round-trip charges, whole position (slippage gate)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -98,6 +99,7 @@ def build_command(icare: dict, trade_id: str, source_id: str, spec: Optional[dic
         max_slippage_pct=cfg.max_slippage_pct,
         execution_timeout_seconds=cfg.timeout_sec,
         source_ms=stream_id_ms(source_id) or 0,
+        charges_total=safe_float(icare.get("charges")),
     )
 
 
@@ -111,6 +113,7 @@ class Context:
     open_trades: int = 0            # open positions + OTHER trades currently executing
     underlying_busy: bool = False   # open or executing trade on the same underlying
     funds_stale: bool = False       # live: broker funds unverified -> no PLACE (funds_guard, spec §18.9)
+    slippage_calib: Optional[dict] = None   # bucket -> md:slippage:calib record (slippage gate bias)
 
 
 def validate(cmd: ExecCommand, q: Optional[Quote], ctx: Context, now_ms: int, cfg: ExecConfig) -> List[str]:

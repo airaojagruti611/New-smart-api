@@ -165,6 +165,16 @@ def scan_step1():
     }
 
 
+@app.get("/scan/momentum")
+def scan_momentum():
+    """
+    Momentum shortlist (run_momentum_scan.py): top stocks still moving, with the
+    option side (CE / PE) that is following. Empty when the worker has not published.
+    """
+    raw = _redis.get(os.getenv("MOMENTUM_SHORTLIST_KEY", "md:momentum:shortlist"))
+    return json.loads(raw) if raw else {"count": 0, "symbols": [], "reason": "shortlist_unavailable"}
+
+
 @app.get("/scan/step2")
 def scan_step2():
     """

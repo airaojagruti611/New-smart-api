@@ -70,6 +70,28 @@ WHETHER to trade, HOW MUCH, and whether it is worth the capital at risk.
        contract) add the limit `portfolio_intel` = min(floor(L x factor), max_lots) <= L; a cut
        to 0 lots rejects (`portfolio_intel_zero_lots`). Never scales up.
 
+  11. Momentum shortlist gate (app/momentum_scan.py, MOMENTUM_GATE_MODE=enforce):
+       `momentum_block_reasons` reject a fresh entry whose stock is not on today's
+       md:momentum:shortlist (`momentum_not_shortlisted`), is shortlisted for the other
+       side (`momentum_side_mismatch`), or when the shortlist is missing / stale
+       (`momentum_shortlist_unavailable` / `momentum_shortlist_stale`). Re-entries are exempt.
+
+  12. Spec §18.3 deployable budget (DEPLOY_MODE, default shadow; enforce adds the limit):
+       reserve      = total capital x RESERVE_PCT            (protected: never used for new entries)
+       C_deploy     = max(0, available margin - pending reservations - reserve)
+       B_new        = min(C_deploy, available x U_MAX_PCT)
+       deploy_budget lots = floor(B_new / cost per lot). Because the reserve is a share of TOTAL
+       capital, successive approvals cannot drain the account below it (post-trade utilisation cap).
+  13. Spec §18.4 score-weighted share (SCORE_ALLOC_MODE, default shadow; enforce adds the limit):
+       A_i = W_i x B_new: the score WEIGHT W_i comes from run_capital_alloc's batch
+       (md:capital:alloc:latest:{SYM}), B_new is ICARE's own fresh deploy budget above; lots =
+       floor(A_i / cost per lot). The engine's own lots (fixed 30% SL) are NOT used: the risk limit
+       stays ICARE's stop. A candidate the engine gave one "minimum affordable lot" keeps one lot
+       when B_new covers it.
+       Missing / stale / other-side allocation -> `score_alloc_unavailable` / `score_alloc_side_mismatch`.
+  14. Spec §18.9: EXEC_MODE=live with an unverified broker snapshot (missing, stale, errored or the
+       paper-ledger fallback) -> `account_stale`: no approval on made-up capital.
+
 Confidence never lifts risk above the per-trade / daily / portfolio caps
 (design's closing rule): every cap is inside the MIN() or a hard reject.
 
@@ -114,6 +136,11 @@ class ICAREConfig:
     max_lots_per_trade: int = 10
     max_open_trades: int = 5
     max_margin_util_pct: float = 80.0
+    # spec §18.3 / §18.4 (modes: off | shadow | enforce)
+    deploy_mode: str = "shadow"
+    reserve_pct: float = 20.0               # protected reserve, % of total capital
+    u_max_pct: float = 80.0                 # max share of available funds deployable
+    score_alloc_mode: str = "shadow"
     daily_loss_limit_pct: float = 2.0
     max_portfolio_risk_pct: float = 5.0
     max_sector_exposure_pct: float = 30.0
@@ -186,6 +213,12 @@ class ICAREInputs:
     pi_risk_multiplier: Optional[float] = None   # <= 1; M_vol = min(table, this)
     pi_lot_factor: Optional[float] = None        # <= 1; non-volatility REDUCE_SIZE
     pi_max_lots: Optional[float] = None          # recommender's lots for this contract
+    # Momentum shortlist gate (run_momentum_scan.py; MOMENTUM_GATE_MODE=enforce only)
+    momentum_block_reasons: List[str] = field(default_factory=list)
+    # spec §18.4 score-weighted share A_i (Rs) from run_capital_alloc; None + reason when unusable
+    score_alloc_weight: Optional[float] = None   # W_i (0..1); None + reason when unusable
+    score_alloc_min_lot: bool = False            # engine's low-capital "minimum affordable lot"
+    score_alloc_reason: str = ""                 # "" | unavailable | side_mismatch
 
 
 @dataclass(frozen=True)
@@ -202,6 +235,7 @@ class PortfolioState:
     kill_switch: bool = False           # md:control:kill_switch == "1"
     reserved_capital: float = 0.0       # margin promised to approvals still being executed
     reserved_risk: float = 0.0          # their stop-loss risk
+    account_verified: bool = True       # False -> live mode on an unverified broker snapshot (account_stale)
 
 
 @dataclass(frozen=True)
@@ -265,6 +299,11 @@ class ICAREResult:
     capital_shortfall: Optional[float] = None   # low-capital mode: money missing for ONE lot
     pi_risk_multiplier: Optional[float] = None  # Portfolio Intelligence multiplier that replaced M_vol (if lower)
     lots_by_portfolio_intel: Optional[int] = None
+    reserve_capital: Optional[float] = None     # spec §18.3 protected reserve
+    deploy_budget: Optional[float] = None       # B_new
+    lots_by_deploy_budget: Optional[int] = None
+    score_alloc_capital: Optional[float] = None  # A_i
+    lots_by_score_alloc: Optional[int] = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -396,6 +435,18 @@ def _floor_lots(numer: float, per_lot: float) -> int:
     return max(int(math.floor(numer / per_lot + 1e-9)), 0)
 
 
+def deployable_budget(capital: float, available: float, cfg: ICAREConfig) -> tuple[float, float]:
+    """
+    Spec §18.3 (reserve, B_new). reserve = total capital x reserve_pct (a share of TOTAL capital, so it
+    does not shrink as money is deployed); C_deploy = max(0, available - reserve);
+    B_new = min(C_deploy, available x u_max_pct). `available` is already net of pending reservations.
+    """
+    cap, avail = max(capital, 0.0), max(available, 0.0)
+    reserve = cap * max(cfg.reserve_pct, 0.0) / 100.0
+    c_deploy = max(0.0, avail - reserve)
+    return reserve, min(c_deploy, avail * max(cfg.u_max_pct, 0.0) / 100.0)
+
+
 def margin_per_lot(premium: float, lot: float, cfg: ICAREConfig) -> float:
     return round(premium * lot * (1.0 + cfg.margin_buffer_pct / 100.0), 2)
 
@@ -518,6 +569,8 @@ def evaluate(inp: ICAREInputs, pf: PortfolioState, cfg: Optional[ICAREConfig] = 
         reasons.append("no_projected_gain")
 
     # ── Portfolio protection ──
+    if not pf.account_verified:
+        reasons.append("account_stale")
     if pf.kill_switch:
         reasons.append("kill_switch_active")
     if pf.margin_utilization_pct > cfg.max_margin_util_pct:
@@ -540,7 +593,7 @@ def evaluate(inp: ICAREInputs, pf: PortfolioState, cfg: Optional[ICAREConfig] = 
         reasons.append("fo_ban_period")
     if inp.reentry_shadow:
         reasons.append("tsl_shadow_mode")
-    for code in inp.pi_block_reasons:
+    for code in list(inp.pi_block_reasons) + list(inp.momentum_block_reasons):
         if code not in reasons:
             reasons.append(code)
 
@@ -550,6 +603,10 @@ def evaluate(inp: ICAREInputs, pf: PortfolioState, cfg: Optional[ICAREConfig] = 
     ev_source = "none"
     lots_margin = lots_risk = lots_capital = lots_portfolio = lots_liq = lots_sector = lots_daily = None
     lots_pi = None
+    lots_deploy = lots_alloc = None
+    reserve_cap, deploy_budget = deployable_budget(capital, avail_margin, cfg)
+    w_alloc = _finite(inp.score_alloc_weight)
+    alloc_cap = None if w_alloc is None else round(min(max(w_alloc, 0.0), 1.0) * deploy_budget, 2)
     final = 0
     limiting = ""
     portfolio_room = max(portfolio_risk_cap - open_risk, 0.0)
@@ -609,6 +666,28 @@ def evaluate(inp: ICAREInputs, pf: PortfolioState, cfg: Optional[ICAREConfig] = 
                 reasons.append("correlated_exposure_exceeded")
         elif corr_exp is None:
             flags.append("CORRELATION_UNCHECKED")
+
+        # Spec §18.3 deployable budget / §18.4 score-weighted share (shadow: reported + flagged only).
+        if cfg.deploy_mode in ("shadow", "enforce") and capital > 0:
+            lots_deploy = _floor_lots(deploy_budget, cost_per_lot)
+            if cfg.deploy_mode == "enforce":
+                limits["deploy_budget"] = lots_deploy
+            elif lots_deploy < min(limits.values()):
+                flags.append("DEPLOY_BUDGET_SHADOW")
+        if cfg.score_alloc_mode in ("shadow", "enforce"):
+            if alloc_cap is not None:
+                lots_alloc = _floor_lots(max(alloc_cap, 0.0), cost_per_lot)
+                if lots_alloc < 1 and inp.score_alloc_min_lot and deploy_budget >= cost_per_lot:
+                    lots_alloc = 1                       # §18.5 minimum affordable lot
+            if cfg.score_alloc_mode == "enforce":
+                if lots_alloc is None:
+                    reasons.append(f"score_alloc_{inp.score_alloc_reason or 'unavailable'}")
+                else:
+                    limits["score_allocation"] = lots_alloc
+            elif lots_alloc is None:
+                flags.append(f"SCORE_ALLOC_SHADOW_{(inp.score_alloc_reason or 'unavailable').upper()}")
+            elif lots_alloc < min(limits.values()):
+                flags.append("SCORE_ALLOC_SHADOW")
 
         # Portfolio Intelligence REDUCE_SIZE: whole lots, rounded down, never above the other limits.
         pi_factor, pi_cap = _finite(inp.pi_lot_factor), _finite(inp.pi_max_lots)
@@ -712,4 +791,9 @@ def evaluate(inp: ICAREInputs, pf: PortfolioState, cfg: Optional[ICAREConfig] = 
         capital_shortfall=shortfall,
         pi_risk_multiplier=pi_rm,
         lots_by_portfolio_intel=lots_pi,
+        reserve_capital=round(reserve_cap, 2) if capital > 0 else None,
+        deploy_budget=round(deploy_budget, 2) if capital > 0 else None,
+        lots_by_deploy_budget=lots_deploy,
+        score_alloc_capital=round(alloc_cap, 2) if alloc_cap is not None else None,
+        lots_by_score_alloc=lots_alloc,
     )

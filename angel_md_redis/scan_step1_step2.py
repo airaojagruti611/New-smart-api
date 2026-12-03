@@ -1,5 +1,6 @@
+import datetime as dt
 import os
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import redis
 
@@ -9,6 +10,25 @@ STREAM_EQ = os.getenv("STREAM_EQ", "md:ticks:eq")
 STREAM_OPT = os.getenv("STREAM_OPT", "md:ticks:opt")
 
 r = redis.Redis.from_url(REDIS_URL, decode_responses=True)
+IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
+
+
+def today_ist() -> dt.date:
+    return dt.datetime.now(IST).date()
+
+
+def today_start_id(day: Optional[dt.date] = None) -> str:
+    """Stream id of 09:00 IST today: producer ids are ms timestamps, so older entries
+    (yesterday's day high / low, expired contracts) are never read."""
+    start = dt.datetime.combine(day or today_ist(), dt.time(9, 0), tzinfo=IST)
+    return f"{int(start.timestamp() * 1000)}-0"
+
+
+def option_not_expired(row: Dict[str, Any], today: dt.date) -> bool:
+    try:
+        return dt.date.fromisoformat(str(row.get("expiry") or "")[:10]) >= today
+    except ValueError:
+        return False
 
 
 def f(x: Any) -> float | None:
@@ -20,20 +40,24 @@ def f(x: Any) -> float | None:
         return None
 
 
-def read_last_by_key(stream: str, key_field: str, limit: int = 20000) -> Dict[str, Dict[str, Any]]:
+def read_last_by_key(stream: str, key_field: str, page: int = 20000,
+                     min_id: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
     """
-    Reads last N entries from a Redis stream and returns latest row per key_field.
-    Good enough for a quick scanner; increase limit if your stream is very active.
+    Latest row per key_field among TODAY's stream entries (from 09:00 IST), newest first,
+    paging back until the start of the day so quiet symbols are not missed.
     """
     out: Dict[str, Dict[str, Any]] = {}
-    rows = r.xrevrange(stream, max="+", min="-", count=limit)
-    for _id, fields in rows:
-        k = (fields.get(key_field) or "").strip()
-        if not k:
-            continue
-        if k not in out:
-            out[k] = fields
-    return out
+    lo = min_id or today_start_id()
+    hi = "+"
+    while True:
+        rows = r.xrevrange(stream, max=hi, min=lo, count=page)
+        for _id, fields in rows:
+            k = (fields.get(key_field) or "").strip()
+            if k and k not in out:
+                out[k] = fields
+        if len(rows) < page:
+            return out
+        hi = "(" + rows[-1][0]
 
 
 def step1_symbols(pct: float = 0.02) -> Dict[str, Dict[str, float]]:
@@ -75,11 +99,12 @@ def step2_options(
     Returns list of (underlying, tradingsymbol, move_pct, base_price, high_price)
     """
     opt_latest = read_last_by_key(STREAM_OPT, "tradingsymbol")
+    today = today_ist()
     hits: List[Tuple[str, str, float, float, float]] = []
 
     for tsym, row in opt_latest.items():
         und = (row.get("underlying") or "").strip().upper()
-        if und not in step1_syms:
+        if und not in step1_syms or not option_not_expired(row, today):
             continue
 
         h = f(row.get("h"))

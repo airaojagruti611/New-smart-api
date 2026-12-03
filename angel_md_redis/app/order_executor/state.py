@@ -66,6 +66,7 @@ class ExecState:
     lpp_rejects: int = 0
     lpp_last_price: Optional[float] = None                # last limit the exchange refused (price band)
     reject_reasons: List[str] = field(default_factory=list)
+    slippage_gate: dict = field(default_factory=dict)     # slippage gate verdict at sizing (shadow / enforce)
     finished_ms: int = 0
     report: dict = field(default_factory=dict)
 

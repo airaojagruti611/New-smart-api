@@ -1,7 +1,11 @@
 """
 run_slippage_estimator.py
 ─────────────────────────
-Module 19 — Slippage Estimator Redis wiring. Advisory: places / blocks nothing.
+Module 19 — Slippage Estimator Redis wiring. This worker itself places / blocks nothing: it
+publishes estimates and owns the fill join + recalibration (md:slippage:calib:{bucket}). The SAME
+decision (evaluate_execution) is applied at execution by the Order Executor's slippage gate
+(app/order_executor/slippage_gate.py, EXEC_SLIPPAGE_GATE_MODE off | shadow (default) | enforce),
+which reads the calibration buckets written here.
 
 Consumes md:icare (own consumer group). For every APPROVED sizing, reads the option's
 latest quote (md:bidask:latest:{TSYM}: bid / ask / 5-level depth, from run_bidask_analyzer)

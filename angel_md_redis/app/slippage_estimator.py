@@ -31,6 +31,7 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from app.order_executor.market import Quote
+from app.order_executor.pricing import ceil_tick, floor_tick
 from .utils import env_float
 
 Level = Tuple[float, float]     # (price, units)
@@ -252,6 +253,18 @@ def slice_recommendation(
     return {"slice_lots": n, "slices": int(math.ceil(total_lots / n)) if n > 0 else 0}
 
 
+def tick_limit_price(best: float, s_max: float, side: str, tick: float) -> float:
+    """
+    best +/- S_max on the tick grid, rounded so it never exceeds the slippage limit
+    (BUY floor, SELL ceil), and never worse than marketable: a BUY limit is at least the
+    best ask (on the tick), a SELL limit at most the best bid. 101.00 + 0.237 -> 101.20.
+    """
+    if side.upper() == "BUY":
+        return max(floor_tick(best + max(s_max, 0.0), tick), ceil_tick(best, tick))
+    px = max(best - max(s_max, 0.0), 0.0)
+    return min(ceil_tick(px, tick), floor_tick(best, tick))
+
+
 def net_expected_pnl(gross: Optional[float], entry_cost: Optional[float], exit_cost: Optional[float],
                      charges: Optional[float]) -> Optional[float]:
     """NetExpectedPnL = Gross - EntryCost - ExitCost - Charges (None when gross is unknown)."""
@@ -264,11 +277,13 @@ def evaluate_execution(
     q: Optional[Quote], lots: float, lot_size: float, now_ms: int, side: str = "BUY",
     policy: SlippagePolicy = SlippagePolicy(), gross_ev_per_lot: Optional[float] = None,
     charges_total: Optional[float] = None, calibration_bias_pct: float = 0.0,
-    freeze_qty: Optional[float] = None, urgent_exit: bool = False,
+    freeze_qty: Optional[float] = None, urgent_exit: bool = False, tick: Optional[float] = None,
 ) -> Dict[str, object]:
     """
     Spec Module 18 §5 decision for one proposed order. `calibration_bias_pct` (from
-    app/slippage_calibration) is added to the depth-walk slippage estimate. Returns the estimate
+    app/slippage_calibration) is added to the depth-walk slippage estimate. `tick` = the contract's
+    tick size (default policy.tick): the recommended limit price is always a valid exchange price,
+    rounded INSIDE the limit (BUY down, SELL up) and never through the best quote. Returns the estimate
     plus {quote_check, limits, expected_slippage_per_unit, recommended_limit_price, slice_lots,
     slices, recommended_lots, net_expected_pnl, decision, reasons}.
 
@@ -302,8 +317,8 @@ def evaluate_execution(
     exp_slip = None if raw is None else round(float(raw) + best * calibration_bias_pct / 100.0, 4)
     out["expected_slippage_per_unit"] = exp_slip
     out["calibration_bias_pct"] = calibration_bias_pct
-    limit_px = best + s_max if side == "BUY" else max(best - s_max, 0.0)
-    out["recommended_limit_price"] = round(limit_px, 4)
+    limit_px = tick_limit_price(best, s_max, side, tick if tick and tick > 0 else policy.tick)
+    out["recommended_limit_price"] = limit_px
     levels, _ = _book(q, side)
     sl = slice_recommendation(lots_i, lot, units_within(levels, limit_px, side), policy, freeze_qty)
     out.update(sl)

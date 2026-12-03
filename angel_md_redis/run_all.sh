@@ -101,6 +101,10 @@ start "ema_cross" python3 run_ema_cross.py
 # 3e) Momentum confirm: Supertrend AND EMA9/26 -> BUY CALL / BUY PUT
 start "momentum" python3 run_momentum_confirm.py
 
+# 3e1) Momentum shortlist: stocks still moving + option following (today's non-expired
+#      contracts only) -> md:momentum:shortlist; ICARE gate via MOMENTUM_GATE_MODE (default shadow)
+start "momentum_scan" python3 run_momentum_scan.py
+
 # 3e2) Volume analyzer: 1m buyer/seller dominance -> Bullish/Bearish Volume
 start "volume" python3 run_volume_analyzer.py
 

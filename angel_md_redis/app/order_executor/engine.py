@@ -31,6 +31,7 @@ from .market import Quote
 from .broker import place_failure_kind
 from .pricing import ceil_tick, floor_tick, ladder_step, next_price, price_cap, start_price
 from .quantity import executable_lots, slice_lots
+from .slippage_gate import WAIT_REASON as SLIPPAGE_WAIT, evaluate_gate as slippage_gate
 
 CANCEL_RESEND_MS = 5000
 PRICE_BAND_MAX_REJECTS = 2
@@ -45,7 +46,7 @@ def _cb_cfg() -> CircuitConfig:
     return _CB_CFG
 
 
-_QUOTE_WAIT_REASONS = frozenset({"STALE_QUOTE", "NO_QUOTE"})
+_QUOTE_WAIT_REASONS = frozenset({"STALE_QUOTE", "NO_QUOTE", SLIPPAGE_WAIT})
 
 _REJECT_FOR_LIMIT = {"margin": "INSUFFICIENT_MARGIN", "depth": "NO_DEPTH", "risk": "RISK_LIMIT",
                      "requested": "ZERO_LOTS"}
@@ -139,24 +140,44 @@ def _start(st: S.ExecState, q: Optional[Quote], ctx: Context, now_ms: int, cfg: 
             events.append(_event("WAIT_QUOTE", now_ms, reason=reasons[0]))
         st.block_reason = reasons[0]
         return False
+    gate_lots: Optional[int] = None
     if not reasons:
         reference = q.ask
         cap = price_cap(reference, cmd.tick, cfg)
+        reasons, cap, gate_lots = _slippage_gate(st, cmd, q, ctx, now_ms, cfg, cap, events)
+        if reasons and set(reasons) <= _QUOTE_WAIT_REASONS and now_ms - st.received_ms <= cfg.command_ttl_sec * 1000:
+            # enforce mode: no fresh quote for the estimator / no liquidity inside the limit yet
+            if st.block_reason != reasons[0]:
+                events.append(_event("WAIT_LIQUIDITY" if reasons[0] == SLIPPAGE_WAIT else "WAIT_QUOTE", now_ms,
+                                     reason=reasons[0]))
+            st.block_reason = reasons[0]
+            return False
+    if not reasons:
         start = start_price(q, cmd.tick, cap, cfg)
         if cmd.sl_premium is not None and min(start, cap) <= cmd.sl_premium + 1e-9:
             reasons = ["PRICE_BELOW_STOP"]                # a fill at the start / cap would be at or below SL
     if not reasons:
         sl_pts = (cap - cmd.sl_premium) if cmd.sl_premium is not None else None
+        requested = cmd.requested_lots if gate_lots is None else min(cmd.requested_lots, gate_lots)
         lots, limiting, reductions, limits = executable_lots(
-            cmd.requested_lots, cmd.lot_size, cap, ctx.available_margin, cmd.max_risk_amount, sl_pts,
+            requested, cmd.lot_size, cap, ctx.available_margin, cmd.max_risk_amount, sl_pts,
             q.ask_units_within(cap), cmd.freeze_qty, cfg,
         )
+        if requested < cmd.requested_lots:
+            limits = dict(limits, requested=cmd.requested_lots, slippage=requested)
+            reductions = ["REDUCED_SLIPPAGE"] + reductions
+            if limiting == "requested":
+                limiting = "slippage"
+            if not cfg.allow_reduce:
+                lots = 0
         st.lot_limits, st.limiting_factor, st.reductions = limits, limiting, reductions
         if lots < cfg.min_lots:
             reasons = [_REJECT_FOR_LIMIT.get(limiting, "ZERO_LOTS") if cfg.allow_reduce or not reductions
                        else "REDUCE_NOT_ALLOWED"]
     if reasons:
         st.reject_reasons = reasons
+        if any(r.startswith("SLIPPAGE_") for r in reasons):
+            events.append(_event("SLIPPAGE_REJECT", now_ms, reasons=reasons, slippage_gate=_gate_summary(st.slippage_gate)))
         _finish(st, S.REJECTED_BEFORE_EXECUTION, now_ms, events)
         return False
     st.reference, st.cap, st.arrival_mid = reference, cap, round(q.mid, 4)
@@ -167,8 +188,40 @@ def _start(st: S.ExecState, q: Optional[Quote], ctx: Context, now_ms: int, cfg: 
     st.deadline_ms = now_ms + int(cmd.execution_timeout_seconds * 1000)
     st.status = S.WORKING
     events.append(_event("VALIDATED", now_ms, reference=reference, cap=cap, start=start, step=st.step,
-                         executable_lots=lots, limiting=limiting, reductions=reductions, lot_limits=limits))
+                         executable_lots=lots, limiting=limiting, reductions=reductions, lot_limits=limits,
+                         **({"slippage_gate": _gate_summary(st.slippage_gate)} if st.slippage_gate else {})))
     return True
+
+
+_GATE_SUMMARY = ("mode", "decision", "reasons", "s_max", "binding", "expected_slippage_per_unit",
+                 "recommended_limit_price", "recommended_lots", "net_expected_pnl", "bucket", "bias_pct")
+
+
+def _gate_summary(g: dict) -> dict:
+    return {k: g.get(k) for k in _GATE_SUMMARY if k in g}
+
+
+def _slippage_gate(st: S.ExecState, cmd: ExecCommand, q: Quote, ctx: Context, now_ms: int, cfg: ExecConfig,
+                   cap: float, events: List[dict]) -> Tuple[List[str], float, Optional[int]]:
+    """
+    Slippage Estimator decision on the quote about to be traded (spec Module 18 §5-§6).
+    Returns (reasons, cap, max_lots): shadow mode never changes them; enforce mode may reject,
+    ask to wait (SLIPPAGE_WAIT / STALE_QUOTE), tighten the cap to best ask + S_max, cap the lots.
+    """
+    g = slippage_gate(cmd, q, ctx, now_ms, cfg.slippage_gate_mode)
+    if g["mode"] == "off":
+        return [], cap, None
+    st.slippage_gate = {k: v for k, v in g.items()}    # carried on VALIDATED and the final report
+    if not g["enforced"]:
+        return [], cap, None
+    if g["block_reasons"]:
+        return list(g["block_reasons"]), cap, None
+    if g["wait"]:
+        return ["STALE_QUOTE" if g["decision"] == "WAIT_FOR_FRESH_QUOTE" else SLIPPAGE_WAIT], cap, None
+    gcap = g.get("cap")
+    if gcap is not None and gcap < cap:
+        cap = max(float(gcap), q.ask)          # the dynamic limit, never below a marketable ask
+    return [], cap, g.get("max_lots")
 
 
 def _drive(st: S.ExecState, q: Optional[Quote], ctx: Context, now_ms: int, cfg: ExecConfig,
@@ -459,6 +512,7 @@ def build_report(st: S.ExecState, rates: ChargeRates, mode: str) -> dict:
         "execution_duration_ms": (st.finished_ms - st.started_ms) if st.started_ms else 0,
         "timestamp": st.finished_ms,
         "partial_decision": st.decision,
+        "slippage_gate": st.slippage_gate,
         "mode": mode,
     }
     if avg is not None and st.reference:
