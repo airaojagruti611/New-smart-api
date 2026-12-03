@@ -53,3 +53,9 @@ Thumbs.db
 .idea/
 *.swp
 *~
+
+# -------------------------
+# Backtest outputs
+# -------------------------
+backtest/runs/
+backtest/reports/

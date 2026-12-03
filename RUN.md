@@ -720,3 +720,11 @@ clear the candle/pivot streams (or `FLUSHDB` on a dev box) and re-run
 | `AG8004 Invalid API Key` on optionGreek | Leave `X_CLIENT_LOCAL_IP` blank (not `127.0.0.1`). Confirm the public IP is allowlisted on the Angel app. |
 | Option ticks stop after a websocket reconnect | Fixed: the producer resubscribes options on reconnect, reconnects if no tick arrives for `WS_STALE_SEC` (default 90s) in market hours, and logs in again if the socket closes for good. |
 | Duplicate / missing archive files | Stop old `arch_eq` / candle / CSV processes, then restart with `run_all` |
+
+## Backtesting (paper forward test and day replay)
+
+See [`backtest/README.md`](backtest/README.md). In short:
+
+- **Paper forward test**: start with `./backtest/start_paper_forward.sh` instead of `run_all.sh` (paper mode, every gate in shadow). Each evening run `python backtest/daily_report.py --day YYYY-MM-DD`. For a period, use `--day FROM..TO`.
+- **Replay a recorded day**: `./backtest/run_replay.sh YYYY-MM-DD`. It runs the whole pipeline against a separate Redis on port 6390, with a faked clock. It needs `sudo apt install faketime` and Docker.
+- `run_fo_universe.py` now saves a dated copy of the ScripMaster each day to `data_lake/scripmaster/` (`SCRIPMASTER_ARCHIVE_DIR`), so later replays use that day's exact contracts. `SCRIPMASTER_PATH` and `SCRIPMASTER_NO_REFRESH=1` point the app at a fixed file.

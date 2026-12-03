@@ -1,4 +1,5 @@
 import json
+import os
 import re
 import time
 import datetime as dt
@@ -10,7 +11,8 @@ import pandas as pd
 
 SCRIPMASTER_URL = "https://margincalculator.angelone.in/OpenAPI_File/files/OpenAPIScripMaster.json"
 
-CACHE_PATH = Path("OpenAPIScripMaster.json")
+# SCRIPMASTER_PATH: another file (backtest replays point it at the ScripMaster of the replayed day).
+CACHE_PATH = Path(os.getenv("SCRIPMASTER_PATH") or "OpenAPIScripMaster.json")
 CACHE_MAX_AGE_HOURS = 24
 
 def parse_expiry(x) -> Optional[dt.date]:
@@ -32,7 +34,12 @@ def to_float(x) -> Optional[float]:
 
 def load_scripmaster(cache_path: Path = CACHE_PATH) -> pd.DataFrame:
     use_cache = False
-    if cache_path.exists():
+    if os.getenv("SCRIPMASTER_NO_REFRESH", "0") == "1":
+        # replay / offline: the file is the truth, never replaced by today's download
+        if not cache_path.exists():
+            raise FileNotFoundError(f"SCRIPMASTER_NO_REFRESH=1 but {cache_path} does not exist")
+        use_cache = True
+    elif cache_path.exists():
         age_hours = (time.time() - cache_path.stat().st_mtime) / 3600.0
         if age_hours <= CACHE_MAX_AGE_HOURS:
             use_cache = True

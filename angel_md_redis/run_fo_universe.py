@@ -31,8 +31,10 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import gzip
 import json
 import os
+import shutil
 import time
 from pathlib import Path
 from typing import List, Optional
@@ -49,6 +51,9 @@ from app.scripmaster import SCRIPMASTER_URL
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 SCRIPMASTER_PATH = BASE_DIR / "OpenAPIScripMaster.json"
 UNIVERSE_PATH = BASE_DIR / os.getenv("FO_UNIVERSE_FILE", "fo_universe.json")
+# Dated copy of each day's ScripMaster: a backtest replay of that day needs the contracts
+# (since expired) exactly as they were listed — today's download no longer has them.
+SCRIPMASTER_ARCHIVE_DIR = Path(os.getenv("SCRIPMASTER_ARCHIVE_DIR") or (BASE_DIR / "data_lake" / "scripmaster"))
 MIN_EXPIRIES = int(os.getenv("FO_MIN_EXPIRIES", "3"))
 
 UNIVERSE_KEY = os.getenv("FO_UNIVERSE_KEY", "md:universe:fo")
@@ -80,6 +85,24 @@ def load_scripmaster_rows(today: dt.date, save: bool = True) -> list:
         return rows
     log.info("ScripMaster cache is from today: %s", SCRIPMASTER_PATH)
     return json.loads(SCRIPMASTER_PATH.read_text(encoding="utf-8"))
+
+
+def archive_scripmaster(today: dt.date, src: Path = SCRIPMASTER_PATH, out_dir: Path = SCRIPMASTER_ARCHIVE_DIR) -> Optional[Path]:
+    """gzip copy as <out_dir>/OpenAPIScripMaster-YYYY-MM-DD.json.gz (once per day). None on failure."""
+    dst = out_dir / f"OpenAPIScripMaster-{today.isoformat()}.json.gz"
+    if dst.exists() or not src.exists():
+        return dst if dst.exists() else None
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        tmp = dst.with_suffix(".tmp")
+        with src.open("rb") as fi, gzip.open(tmp, "wb") as fo:
+            shutil.copyfileobj(fi, fo)
+        tmp.replace(dst)
+        log.info("SCRIPMASTER_ARCHIVED %s", dst)
+        return dst
+    except Exception as e:
+        log.warning("SCRIPMASTER_ARCHIVE_FAILED %s err=%s", dst, e)
+        return None
 
 
 def fetch_ban_list() -> tuple[Optional[List[str]], Optional[str]]:
@@ -185,6 +208,8 @@ def main() -> int:
     if args.dry_run:
         log.info("DRY_RUN nothing written")
         return 0
+
+    archive_scripmaster(today)
 
     if rec.removed and rec.keep:
         write_symbols(rec.keep)

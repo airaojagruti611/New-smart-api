@@ -1,0 +1,8 @@
+# Redis 7 with libfaketime, so the replay Redis shares the faked clock of the workers
+# (stream ids "*" = the replayed day's time). Built by backtest/run_replay.sh on first use.
+FROM redis:7-bookworm
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends libfaketime \
+ && rm -rf /var/lib/apt/lists/*
+ENV LD_PRELOAD=/usr/lib/x86_64-linux-gnu/faketime/libfaketime.so.1 \
+    FAKETIME_DONT_FAKE_MONOTONIC=1
