@@ -1,0 +1,528 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" lang="en" xml:lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Option Rider · Market Dashboard</title>
+  <style type="text/css"><![CDATA[
+    :root {
+      --bg: #0d1117; --panel: #151b23; --panel-2: #1b222c; --line: #262f3b;
+      --text: #e6edf3; --muted: #8b97a6; --dim: #5b6676;
+      --bull: #22c55e; --bull-bg: rgba(34,197,94,.12);
+      --bear: #ef4444; --bear-bg: rgba(239,68,68,.12);
+      --neu: #eab308;  --neu-bg: rgba(234,179,8,.12);
+      --accent: #3b82f6; --accent-bg: rgba(59,130,246,.14);
+      --radius: 10px;
+      --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; background: var(--bg); color: var(--text);
+      font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+    .num { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+
+    header { position: sticky; top: 0; z-index: 5; display: flex; align-items: center; gap: 16px;
+      padding: 12px 24px; background: rgba(13,17,23,.92); backdrop-filter: blur(8px);
+      border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; letter-spacing: .2px; }
+    .logo { width: 28px; height: 28px; border-radius: 7px; display: grid; place-items: center;
+      background: linear-gradient(135deg, var(--accent), #8b5cf6); font-size: 14px; }
+    .brand small { color: var(--muted); font-weight: 500; font-size: 12px; }
+    .spacer { flex: 1; }
+    .status { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--dim); }
+    .dot.live { background: var(--bull); box-shadow: 0 0 0 3px rgba(34,197,94,.2); animation: pulse 2s infinite; }
+    .dot.poll { background: var(--neu); }
+    .dot.down { background: var(--bear); }
+    @keyframes pulse { 50% { box-shadow: 0 0 0 6px rgba(34,197,94,0); } }
+    .api-box { display: flex; gap: 6px; }
+    input[type=text], input[type=search] { background: var(--panel); border: 1px solid var(--line); color: var(--text);
+      border-radius: 7px; padding: 6px 10px; font: inherit; font-size: 13px; outline: none; }
+    input:focus { border-color: var(--accent); }
+    #apiBase { width: 220px; font-family: var(--mono); font-size: 12px; }
+    button { background: var(--panel-2); border: 1px solid var(--line); color: var(--text); border-radius: 7px;
+      padding: 6px 12px; font: inherit; font-size: 13px; cursor: pointer; }
+    button:hover { border-color: var(--accent); }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+
+    main { padding: 20px 24px 40px; max-width: 1500px; margin: 0 auto; display: grid; gap: 18px; }
+    .grid-top { display: grid; grid-template-columns: 1.1fr 1fr 1fr 1fr; gap: 18px; }
+    @media (max-width: 1100px) { .grid-top { grid-template-columns: 1fr 1fr; } }
+    @media (max-width: 640px)  { .grid-top { grid-template-columns: 1fr; } header { padding: 10px 14px; } main { padding: 14px; } }
+
+    .card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 16px 18px; min-width: 0; }
+    .card h3 { margin: 0 0 12px; font-size: 12px; text-transform: uppercase; letter-spacing: .8px; color: var(--muted); font-weight: 600;
+      display: flex; align-items: center; gap: 8px; }
+    .card h3 .age { margin-left: auto; text-transform: none; letter-spacing: 0; font-weight: 500; color: var(--dim); }
+
+    .regime-label { font-size: 30px; font-weight: 800; letter-spacing: .5px; margin: 2px 0 4px; }
+    .regime-sub { color: var(--muted); font-size: 12px; }
+    .BULLISH { color: var(--bull); } .BEARISH { color: var(--bear); } .NEUTRAL { color: var(--neu); } .NO_DATA { color: var(--dim); }
+
+    .big { font-size: 26px; font-weight: 700; }
+    .kv { display: flex; justify-content: space-between; color: var(--muted); font-size: 12px; margin-top: 8px; }
+    .kv b { color: var(--text); font-weight: 600; }
+
+    .stack { display: flex; height: 10px; border-radius: 6px; overflow: hidden; background: var(--panel-2); margin: 10px 0 6px; }
+    .stack span { display: block; height: 100%; transition: width .5s ease; }
+    .s-bull { background: var(--bull); } .s-neu { background: #4b5563; } .s-bear { background: var(--bear); }
+    .legend { display: flex; gap: 14px; font-size: 12px; color: var(--muted); flex-wrap: wrap; }
+    .legend i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 5px; }
+
+    .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); margin: -4px -18px 14px; padding: 0 14px; overflow-x: auto; }
+    .tab { background: none; border: none; border-bottom: 2px solid transparent; border-radius: 0; color: var(--muted);
+      padding: 10px 12px; font-weight: 600; white-space: nowrap; }
+    .tab:hover { color: var(--text); border-color: transparent; }
+    .tab.active { color: var(--text); border-bottom-color: var(--accent); }
+    .tab .cnt { margin-left: 6px; background: var(--panel-2); color: var(--muted); border-radius: 10px; padding: 1px 7px; font-size: 11px; }
+    .toolbar { display: flex; gap: 10px; align-items: center; margin-bottom: 12px; flex-wrap: wrap; }
+    .toolbar .meta { color: var(--dim); font-size: 12px; }
+
+    .table-wrap { overflow: auto; max-height: 560px; border: 1px solid var(--line); border-radius: 8px; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { padding: 8px 12px; text-align: left; white-space: nowrap; border-bottom: 1px solid var(--line); }
+    th { position: sticky; top: 0; background: var(--panel-2); color: var(--muted); font-weight: 600; font-size: 11px;
+      text-transform: uppercase; letter-spacing: .6px; cursor: pointer; user-select: none; }
+    th:hover { color: var(--text); }
+    th.sorted::after { content: " ▾"; } th.sorted.asc::after { content: " ▴"; }
+    td.r, th.r { text-align: right; }
+    tbody tr:hover { background: rgba(255,255,255,.025); }
+    tbody tr:last-child td { border-bottom: none; }
+    .up { color: var(--bull); } .down { color: var(--bear); } .flat { color: var(--muted); }
+    .sym { font-weight: 600; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 5px; font-size: 11px; font-weight: 700; letter-spacing: .3px; }
+    .b-bull { background: var(--bull-bg); color: var(--bull); }
+    .b-bear { background: var(--bear-bg); color: var(--bear); }
+    .b-neu  { background: var(--neu-bg);  color: var(--neu); }
+    .b-acc  { background: var(--accent-bg); color: var(--accent); }
+    .mini { display: inline-flex; width: 90px; height: 6px; border-radius: 3px; overflow: hidden; background: var(--bear); vertical-align: middle; margin-right: 8px; }
+    .mini span { background: var(--bull); }
+    .meter { display: inline-block; width: 60px; height: 6px; background: var(--panel-2); border-radius: 3px; vertical-align: middle; margin-right: 8px; overflow: hidden; }
+    .meter span { display: block; height: 100%; background: var(--accent); }
+    .empty { padding: 40px 16px; text-align: center; color: var(--dim); }
+    .empty b { display: block; color: var(--muted); margin-bottom: 4px; }
+    .hidden { display: none !important; }
+
+    .toast { position: fixed; bottom: 18px; right: 18px; background: var(--panel-2); border: 1px solid var(--line);
+      border-left: 3px solid var(--bear); padding: 10px 14px; border-radius: 8px; font-size: 13px; max-width: 360px;
+      box-shadow: 0 8px 24px rgba(0,0,0,.4); }
+    footer { text-align: center; color: var(--dim); font-size: 12px; padding: 10px; }
+  ]]></style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <div class="logo">◆</div>
+      <div>Option Rider <small>Market Dashboard</small></div>
+    </div>
+    <div class="spacer"></div>
+    <div class="status"><span id="connDot" class="dot"></span><span id="connText">Connecting…</span></div>
+    <div class="status">IST <span id="clock" class="num">--:--:--</span></div>
+    <div class="api-box">
+      <input id="apiBase" type="text" spellcheck="false" title="API base URL (run_api.py)" />
+      <button id="applyApi" type="button">Connect</button>
+    </div>
+  </header>
+
+  <main>
+    <section class="grid-top">
+      <div class="card">
+        <h3>Market Regime <span class="age" id="regimeAge"></span></h3>
+        <div id="regimeLabel" class="regime-label NO_DATA">—</div>
+        <div class="regime-sub" id="regimeSub">Waiting for run_market_regime.py</div>
+        <div class="stack">
+          <span id="barAdv" class="s-bull" style="width:0%"></span>
+          <span id="barNeu" class="s-neu" style="width:0%"></span>
+          <span id="barDec" class="s-bear" style="width:0%"></span>
+        </div>
+        <div class="legend">
+          <span><i class="s-bull"></i>Adv <b id="advN" class="num">0</b></span>
+          <span><i class="s-neu"></i>Neutral <b id="neuN" class="num">0</b></span>
+          <span><i class="s-bear"></i>Dec <b id="decN" class="num">0</b></span>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>Breadth Ratio</h3>
+        <div class="big num" id="breadth">—</div>
+        <div class="kv"><span>Advance %</span><b class="num up" id="advPct">—</b></div>
+        <div class="kv"><span>Decline %</span><b class="num down" id="decPct">—</b></div>
+        <div class="kv"><span>Universe</span><b class="num" id="total">—</b></div>
+      </div>
+
+      <div class="card">
+        <h3>Capital Allocation</h3>
+        <div class="stack" style="height:14px">
+          <span id="barCall" class="s-bull" style="width:50%"></span>
+          <span id="barPut" class="s-bear" style="width:50%"></span>
+        </div>
+        <div class="kv"><span>Calls (CE)</span><b class="num up" id="callPct">—</b></div>
+        <div class="kv"><span>Puts (PE)</span><b class="num down" id="putPct">—</b></div>
+      </div>
+
+      <div class="card">
+        <h3>Scanner Summary</h3>
+        <div class="kv"><span>Step 1 · ±2% movers</span><b class="num" id="sumS1">—</b></div>
+        <div class="kv"><span>Step 2 · option +30%</span><b class="num" id="sumS2">—</b></div>
+        <div class="kv"><span>Momentum shortlist</span><b class="num" id="sumMom">—</b></div>
+        <div class="kv"><span>Volume symbols</span><b class="num" id="sumVol">—</b></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="tabs" id="tabs">
+        <button class="tab active" type="button" data-tab="momentum">Momentum<span class="cnt" id="cnt-momentum">0</span></button>
+        <button class="tab" type="button" data-tab="volume">Volume<span class="cnt" id="cnt-volume">0</span></button>
+        <button class="tab" type="button" data-tab="step1">Step 1 Movers<span class="cnt" id="cnt-step1">0</span></button>
+        <button class="tab" type="button" data-tab="step2">Step 2 Options<span class="cnt" id="cnt-step2">0</span></button>
+      </div>
+      <div class="toolbar">
+        <input id="filter" type="search" placeholder="Filter symbol…" />
+        <button id="refresh" type="button" class="primary">Refresh</button>
+        <label class="meta"><input id="auto" type="checkbox" checked="checked" /> Auto-refresh 15s</label>
+        <span class="spacer"></span>
+        <span class="meta" id="tableMeta"></span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead id="thead"></thead>
+          <tbody id="tbody"></tbody>
+        </table>
+        <div id="empty" class="empty hidden"></div>
+      </div>
+    </section>
+  </main>
+
+  <footer>Reads <span class="num">/market-data/1m</span>, <span class="num">/market-data/volume</span>, <span class="num">/scan/*</span> and <span class="num">/ws/market</span> from run_api.py</footer>
+  <div id="toast" class="toast hidden"></div>
+
+  <script type="text/javascript"><![CDATA[
+  (function () {
+    "use strict";
+    var $ = function (id) { return document.getElementById(id); };
+    var NS = "http://www.w3.org/1999/xhtml";
+
+    // ---------- API base ----------
+    function defaultBase() {
+      var saved = localStorage.getItem("or_api_base");
+      if (saved) return saved;
+      if (location.protocol === "http:" || location.protocol === "https:") return location.origin;
+      return "http://localhost:8000";
+    }
+    var API = defaultBase();
+    $("apiBase").value = API;
+
+    // ---------- helpers ----------
+    function el(tag, attrs, children) {
+      var n = document.createElementNS(NS, tag);
+      if (attrs) for (var k in attrs) {
+        if (k === "text") n.textContent = attrs[k];
+        else if (attrs[k] != null) n.setAttribute(k, attrs[k]);
+      }
+      (children || []).forEach(function (c) {
+        if (c == null) return;
+        n.appendChild(typeof c === "string" ? document.createTextNode(c) : c);
+      });
+      return n;
+    }
+    function num(v) { var x = parseFloat(v); return isFinite(x) ? x : null; }
+    function fmt(v, d) { var x = num(v); return x == null ? "—" : x.toLocaleString("en-IN", { minimumFractionDigits: d == null ? 2 : d, maximumFractionDigits: d == null ? 2 : d }); }
+    function pct(v, d) { var x = num(v); return x == null ? "—" : (x > 0 ? "+" : "") + x.toFixed(d == null ? 2 : d) + "%"; }
+    function cls(v) { var x = num(v); return x == null || x === 0 ? "flat" : x > 0 ? "up" : "down"; }
+    function bigNum(v) {
+      var x = num(v); if (x == null) return "—";
+      if (x >= 1e7) return (x / 1e7).toFixed(2) + " Cr";
+      if (x >= 1e5) return (x / 1e5).toFixed(2) + " L";
+      return x.toLocaleString("en-IN");
+    }
+    function ageText(sec) {
+      if (sec == null) return "";
+      if (sec < 60) return Math.round(sec) + "s ago";
+      if (sec < 3600) return Math.round(sec / 60) + "m ago";
+      return Math.round(sec / 3600) + "h ago";
+    }
+    function ageFromTs(ts) { var t = num(ts); return t == null ? null : (Date.now() - t) / 1000; }
+    function toast(msg) {
+      var t = $("toast"); t.textContent = msg; t.classList.remove("hidden");
+      clearTimeout(toast._h); toast._h = setTimeout(function () { t.classList.add("hidden"); }, 5000);
+    }
+    function getJSON(path) {
+      return fetch(API + path, { cache: "no-store" }).then(function (r) {
+        if (r.status === 404) return null;
+        if (!r.ok) throw new Error(path + " → HTTP " + r.status);
+        return r.json();
+      });
+    }
+    function badge(text, kind) { return el("span", { "class": "badge b-" + kind, text: text }); }
+    function sideKind(s) {
+      s = String(s || "").toUpperCase();
+      if (s.indexOf("CE") >= 0 || s.indexOf("BULL") >= 0 || s === "UP" || s === "LONG" || s === "BUY") return "bull";
+      if (s.indexOf("PE") >= 0 || s.indexOf("BEAR") >= 0 || s === "DOWN" || s === "SHORT" || s === "SELL") return "bear";
+      return "neu";
+    }
+
+    // ---------- clock ----------
+    function tick() {
+      $("clock").textContent = new Date().toLocaleTimeString("en-GB", { timeZone: "Asia/Kolkata", hour12: false });
+    }
+    setInterval(tick, 1000); tick();
+
+    // ---------- regime / volume rendering ----------
+    var state = { regime: null, volume: null, momentum: null, step1: null, step2: null };
+
+    function renderRegime(r) {
+      state.regime = r;
+      if (!r) return;
+      var lbl = String(r.regime || "NO_DATA").toUpperCase();
+      var L = $("regimeLabel"); L.textContent = lbl.replace("_", " "); L.className = "regime-label " + lbl;
+      var total = num(r.total) || 0, adv = num(r.advance) || 0, dec = num(r.decline) || 0, neu = num(r.neutral) || 0;
+      $("regimeSub").textContent = total ? (adv + " advancing vs " + dec + " declining") : "No data yet";
+      var t = total || 1;
+      $("barAdv").style.width = (adv / t * 100) + "%";
+      $("barNeu").style.width = (neu / t * 100) + "%";
+      $("barDec").style.width = (dec / t * 100) + "%";
+      $("advN").textContent = adv; $("neuN").textContent = neu; $("decN").textContent = dec;
+      $("breadth").textContent = r.breadth_ratio != null ? fmt(r.breadth_ratio, 2) : "—";
+      $("advPct").textContent = r.advance_pct != null ? fmt(r.advance_pct) + "%" : "—";
+      $("decPct").textContent = r.decline_pct != null ? fmt(r.decline_pct) + "%" : "—";
+      $("total").textContent = total || "—";
+      var c = num(r.call_alloc_pct), p = num(r.put_alloc_pct);
+      if (c != null && p != null) {
+        var s = (c + p) || 1;
+        $("barCall").style.width = (c / s * 100) + "%"; $("barPut").style.width = (p / s * 100) + "%";
+        $("callPct").textContent = c + "%"; $("putPct").textContent = p + "%";
+      }
+      updateAges();
+    }
+    function updateAges() {
+      if (state.regime) $("regimeAge").textContent = ageText(ageFromTs(state.regime.ts_ms));
+    }
+    setInterval(updateAges, 5000);
+
+    function setVolume(symbolsObj) {
+      state.volume = symbolsObj ? Object.keys(symbolsObj).filter(function (k) {
+        return symbolsObj[k] && typeof symbolsObj[k] === "object";
+      }).map(function (k) { var o = symbolsObj[k]; var r = { symbol: k }; for (var f in o) r[f] = o[f]; return r; }) : [];
+      $("sumVol").textContent = state.volume.length;
+      $("cnt-volume").textContent = state.volume.length;
+      if (activeTab === "volume") renderTable();
+    }
+
+    // ---------- tables ----------
+    var COLS = {
+      momentum: [
+        { k: "symbol", t: "Symbol", f: function (r) { return el("span", { "class": "sym", text: r.symbol }); } },
+        { k: "side", t: "Side", f: function (r) { return badge(r.side || "—", sideKind(r.side)); } },
+        { k: "score", t: "Score", r: 1, f: function (r) {
+          var s = num(r.score) || 0;
+          return el("span", null, [el("span", { "class": "meter" }, [el("span", { style: "width:" + Math.min(100, Math.max(0, s)) + "%" })]),
+            el("b", { "class": "num", text: fmt(s, 1) })]); } },
+        { k: "chg_pct", t: "Chg %", r: 1, f: function (r) { return el("span", { "class": "num " + cls(r.chg_pct), text: pct(r.chg_pct) }); } },
+        { k: "roc5_pct", t: "ROC 5m", r: 1, f: function (r) { return el("span", { "class": "num " + cls(r.roc5_pct), text: pct(r.roc5_pct) }); } },
+        { k: "roc15_pct", t: "ROC 15m", r: 1, f: function (r) { return el("span", { "class": "num " + cls(r.roc15_pct), text: pct(r.roc15_pct) }); } },
+        { k: "rvol", t: "RVOL", r: 1, f: function (r) { return el("span", { "class": "num", text: fmt(r.rvol, 2) + "×" }); } },
+        { k: "range_pos", t: "Range Pos", r: 1, f: function (r) { return el("span", { "class": "num", text: fmt(r.range_pos, 2) }); } },
+        { k: "trend_signal", t: "Trend", f: function (r) { return r.trend_signal ? badge(r.trend_signal, sideKind(r.trend_signal)) : "—"; } },
+        { k: "option", t: "Option", f: function (r) { return el("span", { "class": "num", text: r.option || "—" }); } },
+        { k: "option_chg_pct", t: "Opt Chg %", r: 1, f: function (r) { return el("span", { "class": "num " + cls(r.option_chg_pct), text: pct(r.option_chg_pct) }); } },
+        { k: "leverage", t: "Leverage", r: 1, f: function (r) { return el("span", { "class": "num", text: r.leverage != null ? fmt(r.leverage, 1) + "×" : "—" }); } }
+      ],
+      volume: [
+        { k: "symbol", t: "Symbol", f: function (r) { return el("span", { "class": "sym", text: r.symbol }); } },
+        { k: "signal", t: "Signal", f: function (r) { return r.signal ? badge(r.signal, sideKind(r.signal)) : "—"; } },
+        { k: "buy_pct", t: "Buy / Sell", f: function (r) {
+          var b = num(r.buy_pct) || 0;
+          return el("span", null, [el("span", { "class": "mini" }, [el("span", { style: "width:" + b + "%" })]),
+            el("span", { "class": "num up", text: fmt(r.buy_pct, 0) }), " / ", el("span", { "class": "num down", text: fmt(r.sell_pct, 0) })]); } },
+        { k: "volume", t: "Volume", r: 1, f: function (r) { return el("span", { "class": "num", text: bigNum(r.volume) }); } },
+        { k: "volume_surge", t: "Surge", r: 1, f: function (r) {
+          var s = num(r.volume_surge); return el("span", { "class": "num " + (s != null && s >= 2 ? "up" : ""), text: s == null ? "—" : s.toFixed(2) + "×" }); } },
+        { k: "high", t: "High", r: 1, f: function (r) { return el("span", { "class": "num", text: fmt(r.high) }); } },
+        { k: "low", t: "Low", r: 1, f: function (r) { return el("span", { "class": "num", text: fmt(r.low) }); } },
+        { k: "close", t: "Close", r: 1, f: function (r) { return el("span", { "class": "num", text: fmt(r.close) }); } }
+      ],
+      step1: [
+        { k: "symbol", t: "Symbol", f: function (r) { return el("span", { "class": "sym", text: r.symbol }); } },
+        { k: "dir", t: "Direction", v: function (r) { return Math.abs(num(r.pct_high) || 0) >= Math.abs(num(r.pct_low) || 0) ? 1 : -1; },
+          f: function (r) { var up = Math.abs(num(r.pct_high) || 0) >= Math.abs(num(r.pct_low) || 0);
+            return badge(up ? "UP-MOVE" : "DOWN-MOVE", up ? "bull" : "bear"); } },
+        { k: "c", t: "Prev Close", r: 1, f: function (r) { return el("span", { "class": "num", text: fmt(r.c) }); } },
+        { k: "h", t: "Day High", r: 1, f: function (r) { return el("span", { "class": "num", text: fmt(r.h) }); } },
+        { k: "l", t: "Day Low", r: 1, f: function (r) { return el("span", { "class": "num", text: fmt(r.l) }); } },
+        { k: "pct_high", t: "High vs PC", r: 1, f: function (r) { return el("span", { "class": "num " + cls(r.pct_high), text: pct((num(r.pct_high) || 0) * 100) }); } },
+        { k: "pct_low", t: "Low vs PC", r: 1, f: function (r) { return el("span", { "class": "num " + cls(r.pct_low), text: pct((num(r.pct_low) || 0) * 100) }); } }
+      ],
+      step2: [
+        { k: "underlying", t: "Underlying", f: function (r) { return el("span", { "class": "sym", text: r.underlying }); } },
+        { k: "tradingsymbol", t: "Option", f: function (r) {
+          var ts = String(r.tradingsymbol || ""); var side = /CE$/.test(ts) ? "CE" : /PE$/.test(ts) ? "PE" : "";
+          return el("span", null, [el("span", { "class": "num", text: ts + " " }), side ? badge(side, sideKind(side)) : null]); } },
+        { k: "base_price", t: "Base", r: 1, f: function (r) { return el("span", { "class": "num", text: fmt(r.base_price) }); } },
+        { k: "high_price", t: "High", r: 1, f: function (r) { return el("span", { "class": "num", text: fmt(r.high_price) }); } },
+        { k: "move_pct", t: "Move", r: 1, f: function (r) {
+          var m = num(r.move_pct); if (m != null) m = m * 100;
+          return el("b", { "class": "num up", text: pct(m, 1) }); } }
+      ]
+    };
+    var EMPTY = {
+      momentum: ["No momentum shortlist", "Start run_momentum_scan.py to publish md:momentum:shortlist"],
+      volume: ["No volume snapshot", "Start run_volume_analyzer.py to publish md:volume:latest"],
+      step1: ["No ±2% movers", "Needs ticks in md:ticks:eq (run_producer.py)"],
+      step2: ["No option hits", "Needs Step-1 movers and option ticks in md:ticks:opt"]
+    };
+
+    var activeTab = "momentum";
+    var sortState = { momentum: { k: "score", asc: false }, volume: { k: "volume_surge", asc: false },
+                      step1: { k: null, asc: false }, step2: { k: "move_pct", asc: false } };
+
+    function rowsFor(tab) { var d = state[tab]; return Array.isArray(d) ? d : []; }
+
+    function renderTable() {
+      var cols = COLS[activeTab], ss = sortState[activeTab];
+      var q = $("filter").value.trim().toUpperCase();
+      var rows = rowsFor(activeTab).filter(function (r) {
+        if (!q) return true;
+        return [r.symbol, r.underlying, r.tradingsymbol, r.option].some(function (v) { return v && String(v).toUpperCase().indexOf(q) >= 0; });
+      });
+      if (ss.k) {
+        var col = cols.filter(function (c) { return c.k === ss.k; })[0];
+        var get = col && col.v ? col.v : function (r) { return r[ss.k]; };
+        rows = rows.slice().sort(function (a, b) {
+          var x = get(a), y = get(b), nx = num(x), ny = num(y), res;
+          if (nx != null && ny != null) res = nx - ny;
+          else res = String(x == null ? "" : x).localeCompare(String(y == null ? "" : y));
+          return ss.asc ? res : -res;
+        });
+      }
+      var thead = $("thead"), tbody = $("tbody");
+      thead.textContent = ""; tbody.textContent = "";
+      var tr = el("tr");
+      cols.forEach(function (c) {
+        var c2 = (c.r ? "r " : "") + (ss.k === c.k ? "sorted" + (ss.asc ? " asc" : "") : "");
+        var th = el("th", { "class": c2, text: c.t });
+        th.addEventListener("click", function () {
+          if (ss.k === c.k) ss.asc = !ss.asc; else { ss.k = c.k; ss.asc = false; }
+          renderTable();
+        });
+        tr.appendChild(th);
+      });
+      thead.appendChild(tr);
+      var frag = document.createDocumentFragment();
+      rows.forEach(function (r) {
+        var row = el("tr");
+        cols.forEach(function (c) {
+          var v = c.f(r);
+          row.appendChild(el("td", { "class": c.r ? "r" : null }, [typeof v === "string" ? v : v]));
+        });
+        frag.appendChild(row);
+      });
+      tbody.appendChild(frag);
+      var empty = $("empty");
+      if (!rows.length) {
+        empty.textContent = "";
+        var msg = q && rowsFor(activeTab).length ? ["No matches", "Nothing matches “" + q + "”"] : EMPTY[activeTab];
+        empty.appendChild(el("b", { text: msg[0] })); empty.appendChild(document.createTextNode(msg[1]));
+        empty.classList.remove("hidden");
+      } else empty.classList.add("hidden");
+      $("tableMeta").textContent = rows.length + " row" + (rows.length === 1 ? "" : "s") + " · updated " +
+        (state["_t_" + activeTab] ? new Date(state["_t_" + activeTab]).toLocaleTimeString("en-GB") : "—");
+    }
+
+    Array.prototype.forEach.call(document.querySelectorAll(".tab"), function (b) {
+      b.addEventListener("click", function () {
+        Array.prototype.forEach.call(document.querySelectorAll(".tab"), function (x) { x.classList.remove("active"); });
+        b.classList.add("active"); activeTab = b.getAttribute("data-tab"); renderTable();
+      });
+    });
+    $("filter").addEventListener("input", renderTable);
+
+    // ---------- data loading ----------
+    var errorShown = false;
+    function onErr(e) {
+      if (!errorShown) { toast("API unreachable at " + API + " — is run_api.py running? (" + e.message + ")"); errorShown = true; }
+      setConn("down", "API offline");
+    }
+
+    function loadScans() {
+      var now = Date.now();
+      return Promise.all([
+        getJSON("/scan/momentum").then(function (d) {
+          state.momentum = d && d.symbols ? d.symbols : []; state._t_momentum = now;
+          $("sumMom").textContent = state.momentum.length; $("cnt-momentum").textContent = state.momentum.length;
+        }),
+        getJSON("/scan/step1").then(function (d) {
+          state.step1 = d && d.symbols ? d.symbols : []; state._t_step1 = now;
+          $("sumS1").textContent = state.step1.length; $("cnt-step1").textContent = state.step1.length;
+        }),
+        getJSON("/scan/step2").then(function (d) {
+          state.step2 = d && d.hits ? d.hits : []; state._t_step2 = now;
+          $("sumS2").textContent = state.step2.length; $("cnt-step2").textContent = state.step2.length;
+        })
+      ]).then(function () { errorShown = false; renderTable(); }).catch(onErr);
+    }
+
+    function loadSnapshots() {
+      return Promise.all([
+        getJSON("/market-data/1m").then(function (d) { if (d) renderRegime(d); }),
+        getJSON("/market-data/volume").then(function (d) { state._t_volume = Date.now(); setVolume(d ? d.symbols : null); })
+      ]).catch(onErr);
+    }
+
+    // ---------- websocket with polling fallback ----------
+    var ws = null, pollTimer = null, retry = 0;
+    function setConn(kind, text) { $("connDot").className = "dot " + kind; $("connText").textContent = text; }
+
+    function startPolling() {
+      if (pollTimer) return;
+      setConn("poll", "Polling (WS unavailable)");
+      pollTimer = setInterval(loadSnapshots, 5000);
+    }
+    function stopPolling() { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } }
+
+    function connectWS() {
+      if (ws) { try { ws.onclose = null; ws.close(); } catch (e) {} }
+      var url = API.replace(/^http/, "ws") + "/ws/market";
+      try { ws = new WebSocket(url); } catch (e) { startPolling(); return; }
+      ws.onopen = function () { retry = 0; stopPolling(); setConn("live", "Live · WebSocket"); };
+      ws.onmessage = function (ev) {
+        try {
+          var m = JSON.parse(ev.data);
+          if (m.regime) renderRegime(m.regime);
+          if (m.volume) { var v = {}; for (var k in m.volume) if (k !== "ts_ms") v[k] = m.volume[k];
+            state._t_volume = Date.now(); setVolume(v); }
+        } catch (e) {}
+      };
+      ws.onclose = function () {
+        startPolling();
+        retry = Math.min(retry + 1, 6);
+        setTimeout(connectWS, 1000 * Math.pow(2, retry));
+      };
+    }
+
+    // ---------- controls ----------
+    var autoTimer = null;
+    function setAuto(on) {
+      clearInterval(autoTimer);
+      if (on) autoTimer = setInterval(loadScans, 15000);
+    }
+    $("auto").addEventListener("change", function () { setAuto(this.checked); });
+    $("refresh").addEventListener("click", function () { loadScans(); loadSnapshots(); });
+    $("applyApi").addEventListener("click", function () {
+      API = $("apiBase").value.trim().replace(/\/+$/, "") || defaultBase();
+      localStorage.setItem("or_api_base", API);
+      errorShown = false; retry = 0; stopPolling();
+      boot();
+    });
+    $("apiBase").addEventListener("keydown", function (e) { if (e.key === "Enter") $("applyApi").click(); });
+
+    function boot() {
+      setConn("", "Connecting…");
+      loadSnapshots(); loadScans(); connectWS();
+    }
+    renderTable();
+    setAuto(true);
+    boot();
+  })();
+  ]]></script>
+</body>
+</html>

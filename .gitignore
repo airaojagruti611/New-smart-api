@@ -59,3 +59,8 @@ Thumbs.db
 # -------------------------
 backtest/runs/
 backtest/reports/
+
+# -------------------------
+# LibreOffice lock files
+# -------------------------
+.~lock.*#

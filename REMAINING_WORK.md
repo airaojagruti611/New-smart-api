@@ -1,8 +1,10 @@
 # Option Rider — Remaining Work
 
 > Gap analysis of `Option Rider Algo For Algobuilders-3.docx` against the code in `angel_md_redis/`.
-> Status as of 2026-11-13 (686 tests passed). Every module has code, but a rule-by-rule audit of the
-> `-3.docx` (incl. each developer acceptance checklist) found the gaps listed under **Spec gaps** below.
+> Status as of 2026-12-04. All spec modules and every gap from the 2026-11-13 audit of the `-3.docx`
+> (incl. each developer acceptance checklist) now have code. What is left needs a live account or
+> market hours, or is a switch from shadow to enforce mode (see the bottom sections).
+> Last full test run: 686 passed (2026-11-13); not re-run since 2026-12-04 (pytest not installed on this machine).
 > Size: S = hours, M = 1–3 days, L = a week or more.
 
 ---
@@ -79,8 +81,8 @@ Done in `app/exit_decision.py` (pure, `tests/test_exit_decision.py`) + worker `r
 - [x] 4-phase weighted scoring matrix + outputs (accumulation probability, breakout readiness, trend strength, exit readiness) + Greeks Participation Score (M) — `app/greeks_regime.py`; GPS adjusts Expected Move confidence (`confidence_adjusted` in `md:expected_move:latest:{SYM}`)
 - [x] Trade Structuring rejects: confidence < 60, expected move < 0.5 %, delta > 0.85, IV too high; strike tier by move (>1.5 % ITM, >0.5 % ATM); SL below structure level (S–M) — `app/trade_structuring.py`, wired in `run_strike_select.py` (`TRADE_STRUCT_MODE=enforce|shadow|off`, `ts_*` fields)
 - [x] Vacuum-zone publisher for the Expected Move ×0.4 multiplier (currently always None) (M) — `app/vacuum_zone.py`, `run_vacuum_zone.py` → `md:vacuum:latest:{SYM}`, read by `run_expected_move.py`
-- [x] Volume-weakening exit; market-breadth gate at entry; Trade Ranking NO_TRADE veto on weak trend / high vol (S each) — `app/volume_weakening.py` → `md:exit:volume_weakening` (+`:latest:{SYM}`, published by `run_volume_analyzer.py`; exit aggregator still has to consume it); `breadth_gate` in `app/entry_trigger.py` (`ENTRY_BREADTH_GATE=oppose|strict|off`); `trend_vol` gate `WEAK_TREND_HIGH_VOL` in `app/trade_ranking/portfolio.py`
-- [x] Learning buckets add IV / OI / bid-ask / volume dimensions; ICARE correlation input (S–M) — `app/learning_keys.py` (`bucket_key_ext`, 4-part keys unchanged), `app/correlation.py` + `run_correlation.py` → `md:correlation:latest:{SYM}` (ICARE not yet reading it)
+- [x] Volume-weakening exit; market-breadth gate at entry; Trade Ranking NO_TRADE veto on weak trend / high vol (S each) — `app/volume_weakening.py` → `md:exit:volume_weakening` (+`:latest:{SYM}`, published by `run_volume_analyzer.py`; the exit engine counts it as an exhaustion signal); `breadth_gate` in `app/entry_trigger.py` (`ENTRY_BREADTH_GATE=oppose|strict|off`); `trend_vol` gate `WEAK_TREND_HIGH_VOL` in `app/trade_ranking/portfolio.py`
+- [x] Learning buckets add IV / OI / bid-ask / volume dimensions; ICARE correlation input (S–M) — `app/learning_keys.py` (`bucket_key_ext`, 4-part keys unchanged), `app/correlation.py` + `run_correlation.py` → `md:correlation:latest:{SYM}` (ICARE uses it as the intraday fallback, see Integration)
 
 ### E. Portfolio Intelligence (doc ~5460–5720)
 - [x] Breadth upgrade: data freshness + coverage, (A−D)/(A+D), 1/5/15-min and sector breadth, divergence (M) — `app/portfolio_intel/breadth.py` → `md:portfolio:breadth:latest`
@@ -115,3 +117,23 @@ Done in `app/exit_decision.py` (pure, `tests/test_exit_decision.py`) + worker `r
 - [x] Slippage: exit (SELL) estimates at `md:exec:exit_request` (reference = bid; stale quote = no estimate), joined to executor exit reports (`md:exec` EXIT_REPORT / `md:exec:exit_fill`) -> `md:slippage:fill_error` kind=EXIT + SELL calibration buckets; urgent exits in separate `|URGENT` buckets — `app/slippage_exit.py`, `run_slippage_estimator.py`
 - [x] `run_derivs_poller.py` publishes `md:oi:futures:latest:{SYM}` (near+next-month futures build-up via REST getMarketData FULL, 5-min window) and `md:vix:latest` (India VIX, token 99926017); verify live that `opnInterest` is populated for NFO futures and tune `DERIVS_OI_CHG_PCT_MIN` / `DERIVS_PRICE_CHG_PCT_MIN`
 - Portfolio Intelligence is now enforced at entry in ICARE (`app/portfolio_intel/gate.py`, `PI_GATE_MODE=enforce|shadow|off`): recommender REJECT / `allow_new_entries=false` block, WAIT holds, REDUCE_SIZE cuts whole lots (`PI_GATE_REDUCE_FACTOR`, recommender lots cap), `risk_multiplier` folds into M_vol as min(spec table, multiplier) so the vol cut is applied once; stale/missing docs (`PI_GATE_MAX_AGE_SEC` 120) pass flagged `PORTFOLIO_INTEL_UNCHECKED` (`PI_GATE_ON_STALE=block` to hold); `min_score` raises Trade Ranking's TAKE threshold; exits untouched. ICARE correlation now falls back to the fresh 1-minute matrix from `run_correlation.py` (≥ `RISK_CORR_INTRADAY_MIN_SAMPLES` bars) before the sector proxy, daily stays primary, per-pair source in `correlation_detail.sources`.
+
+## Since 2026-11-21
+
+- [x] Cleanup: shared helpers in `app/utils`, `app/redis_store`, `app/microstructure`, `app/stream_archiver` (116 copies removed); per-stream archiver scripts folded into `run_archiver_layers.py`
+- [x] Greeks poller: request pacing (`GREEKS_PER_REQUEST_SLEEP`) and a retry after Angel's "exceeding access rate"
+- [x] Momentum shortlist: `app/momentum_scan.py`, `run_momentum_scan.py` → `md:momentum:shortlist`, `GET /scan/momentum`; ICARE gate `MOMENTUM_GATE_MODE` (shadow by default)
+- [x] Slippage gate in the executor: `app/order_executor/slippage_gate.py`, `EXEC_SLIPPAGE_GATE_MODE` (shadow by default); limit price rounded to the contract tick
+- [x] ICARE capital budget (spec 18.3 / 18.4 / 18.9): reserve + `U_max` deploy budget (`ICARE_DEPLOY_MODE`), score-weighted share (`ICARE_SCORE_ALLOC_MODE`), both shadow by default
+- [x] Backtesting: paper forward test (`backtest/start_paper_forward.sh`), full-day replay on a separate Redis under libfaketime (`backtest/run_replay.sh`), daily report with would-block vs allowed P&L per shadow gate (`backtest/daily_report.py`); ScripMaster archived daily
+- [x] XHTML dashboard `dashboard.xhtml`, served by the API at `GET /ui`
+
+## ⏳ Shadow gates to promote to `enforce`
+
+Each one logs what it would do but does not block yet. Switch it on only after `backtest/daily_report.py` shows its would-block trades lose money over enough paper-forward days.
+
+- [ ] `MOMENTUM_GATE_MODE`
+- [ ] `EXEC_SLIPPAGE_GATE_MODE`
+- [ ] `ICARE_DEPLOY_MODE` and `ICARE_SCORE_ALLOC_MODE`
+- [ ] `EXIT_ENGINE_MODE=active` (the exit engine currently decides in shadow)
+- [ ] `TRADE_STRUCT_MODE` and `PI_GATE_MODE` already default to `enforce`: confirm the deployed `.env` does not override them

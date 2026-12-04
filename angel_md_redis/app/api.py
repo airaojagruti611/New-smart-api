@@ -6,6 +6,7 @@ from typing import Any, Optional
 
 import redis
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse
 
 REDIS_URL         = os.getenv("REDIS_URL",          "redis://localhost:6379/0")
 REGIME_LATEST_KEY = os.getenv("REGIME_LATEST_KEY",  "md:regime:latest")
@@ -86,6 +87,17 @@ def get_market_data_volume():
         payload["age_sec"] = None
 
     return payload
+
+
+_DASHBOARD_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "dashboard.xhtml")
+
+
+@app.get("/ui", include_in_schema=False)
+def dashboard_ui():
+    """Serves the XHTML dashboard (dashboard.xhtml) from the same origin as the API."""
+    if not os.path.exists(_DASHBOARD_PATH):
+        raise HTTPException(status_code=404, detail="dashboard.xhtml not found")
+    return FileResponse(_DASHBOARD_PATH, media_type="application/xhtml+xml")
 
 
 def _safe_json_load(raw: Optional[str]) -> Optional[dict[str, Any]]:
