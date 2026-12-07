@@ -55,6 +55,14 @@ Done in `app/exit_decision.py` (pure, `tests/test_exit_decision.py`) + worker `r
 - [x] Exit policy config (Fib level, spread limit, confirmation count, intraday/overnight) — `ExitPolicy.from_env()` (`EXIT_*`)
 - [x] Exit record: secondary triggers + market / Greeks snapshot at exit — `exit_*` fields on `md:journal` records; reasons also on `md:exec:exit_request` and the executor's exit report
 - [x] **Decided:** a TSL hit exits immediately (spec cond. 1). Module 18 confirmation is opt-in: `TSL_CONFIRM_EXIT=1`
+- [x] Module 18 V2 (2026-12-07), `TSL_V2_MODE=shadow` by default: market regime (NEWS_DRIVEN / VOLATILE /
+  SIDEWAYS / STRONG_TRENDING / TRENDING; no news feed, so NEWS_DRIVEN = VIX jump or shock bar), IV level in the
+  volatility score, market-structure stop (swing / pivot / Fibonacci via delta, tighten-only), block cleared by
+  a new setup on a different pivot level. Tests: `tests/test_tsl_v2.py`
+- [x] Fyers backtest replays the live engine: `ADAPTIVE_TSL` and `ADAPTIVE_TSL_V2` rules in Phase 2
+  (`scenario_lab/lab/adaptive.py`). Missing in Fyers: EM, direction, intensity, AMD, bid/ask, VIX, breadth
+- [ ] Switch `TSL_V2_MODE=active` only after the shadow fields and the Fyers comparison support it
+- [ ] `TSL_MODE=active` (real paper re-entries + enforced blocks) after shadow re-entries look sensible
 
 ### B. Circuit Breaker (doc ~4717–4950)
 - [x] Prototype caps: ₹4,500 daily, ₹1,500 per trade, max 5 entries/day, halt after 3 consecutive losses (S) — `CircuitConfig` defaults, `CB_MAX_ENTRIES_PER_DAY` / `CB_MAX_CONSECUTIVE_LOSSES`
@@ -65,11 +73,19 @@ Done in `app/exit_decision.py` (pure, `tests/test_exit_decision.py`) + worker `r
 - [x] Fault monitor: stale market feed by default, NaN/invalid prices, clock skew, lot-size violations, exit engine stopped with open positions, duplicate commands (M) — `app/circuit_faults.py`
 - [x] Dashboard: circuit state panel + manual kill button recording who/when/why; alert channel (M) — sidebar panel, `md:circuit:commands`, `md:alerts`
 - [x] Three-way broker reconciliation + cancel verification (L) — `app/circuit_reconcile.py`; live view is read-only SmartAPI orderBook + position, paper / shadow use the ledger. Still needs a live run once the static IP is registered
+- [x] Startup grace (2026-12-07): a stale feed or a missing ICARE heartbeat right after the breaker starts only blocks entries (WARNING, clears by itself); the latched TRADING_HALTED needs > `CB_FEED_DEAD_SEC` / `CB_RISK_DEAD_SEC` (300 s) of silence counted from the breaker start — the 2026-12-04 false trip
+- [x] Risk engine (ICARE) liveness (2026-12-07): heartbeat `md:icare:heartbeat` → `RISK_ENGINE_STOPPED` (stale 60 s = block, dead 300 s = halt), also checked before reset — `CB_RISK_STALE_SEC` / `CB_RISK_DEAD_SEC` / `CB_RISK_HEARTBEAT_KEY`
+- [x] Redis shuts down cleanly (2026-12-07): `stop_grace_period: 120s` in `docker-compose.yml` (was SIGKILLed after 10 s, cause of the 2026-12-07 AOF repair)
+- [ ] **Operator:** reset the halt still latched from 2026-12-04 before the next session: `python run_circuit_breaker.py --reset --who <name> --why "false STALE_FEED trip at startup 2026-12-04"`
+- [ ] Failure drills (feed loss, ICARE kill, Redis restart) during market hours
 
 ### C. Risk Management + Slippage (doc ~4950–5460)
 - [x] Volatility multiplier table: Low 0.8 / Normal 1.0 / High 0.7 / Extreme 0–0.4 or block, plus time-to-expiry / theta sizing — `app/risk_management.py`, on by default in ICARE (`RISK_VOL_REGIME_SIZING`); regime = most severe of `md:vol:regime:latest` / `md:vix:latest` / expected move %. Old Module 17 factor still opt-in (M)
 - [x] Risk per lot includes charges + slippage buffer — `risk_management.risk_per_lot` used by ICARE, presize and capital_alloc (S)
 - [x] Correlation engine; reserve capital for pending orders — `app/correlation_risk.py` (daily-return ρ from `md:candles:1d`, sector fallback) caps correlated premium; executing approvals reserve margin + stop risk in ICARE (M)
+- [x] One deployable-budget formula for ICARE and the Capital Allocation Engine (2026-12-07): B_new = min(available - reserve, available x U_max), reserve on total capital — `risk_management.deploy_budget`
+- [x] Allocation score from the Trade Ranking view: rank score x EV-per-risk edge (net of charges + slippage) x decision / correlation factor (2026-12-07) — `capital_alloc.allocation_score`
+- [ ] Review the shadow `deploy_budget` / `score_alloc` numbers in md:icare after a few paper sessions, then decide `ICARE_DEPLOY_MODE` / `ICARE_SCORE_ALLOC_MODE=enforce`
 - [x] Fresh funds + margin re-check right before each order / slice — `app/order_executor/funds_guard.py` hooked before every PLACE; live needs a fresh, error-free broker snapshot (S)
 - [x] Low-capital mode: report the capital shortfall — ICARE `capital_shortfall` + LOW_CAPITAL flag; capital_alloc minimum-affordable-lot fallback + shortfall (S)
 - [x] Slippage: dynamic limit `min(policy, trade economics, liquidity)`, reject stale quotes, slice recommendation — `slippage_estimator.evaluate_execution` (M)
@@ -109,8 +125,39 @@ Done in `app/exit_decision.py` (pure, `tests/test_exit_decision.py`) + worker `r
 - [ ] Run the full pipeline against live Redis during market hours; replay the 2026-09-21 archive in shadow mode (P22, P30)
 - [ ] Turn on `STRIKE_USE_LEARNING=1` once `md:learning:strike_stats` has ≥ 50 samples per bucket
 - [ ] Check that the SNAP_QUOTE feed fills `upper_circuit_limit` / `lower_circuit_limit` (add-on 1)
-- [ ] Decide whether to enable `CB_EMERGENCY_EXIT=1` and `ICARE_VOL_RISK_BASELINE_PCT` (both off by default)
+- [x] `CB_EMERGENCY_EXIT=1` enabled in `.env` (2026-12-07)
+- [ ] Decide whether to enable `ICARE_VOL_RISK_BASELINE_PCT` (off by default)
 - [ ] Add critical worker streams to `CB_HEARTBEAT_STREAMS` once you know which run steadily
+
+## Trade Journal (Module 20) on Fyers history (2026-12-07) — JOURNAL_FYERS_TEST_PLAN.md
+
+- [x] Phase 2: PROFIT_LOCK (lock + runner, 2-lot) rule, live odds labels per rule, report vs ADAPTIVE_TSL
+- [x] Phase 2b `scenario_lab/phase2b_exit_learning.py`: breadth / sector / index-proxy / vol-regime context,
+      odds + calibration, verdicts vs ADAPTIVE_TSL per scope (ALL / LIVE_GATES / AI_TOP) x condition,
+      locked final period, evidence SQLite in the journal schema; run by run_all.py after 4b; client bundle rebuilt
+- [x] Live: `run_journal_engine.py --backtest [--all]` reads the evidence read-only (BACKTEST_EVIDENCE)
+- [ ] **Client:** full run (send back reports/ incl. backtest_evidence.sqlite3 + data/runs/)
+- [ ] Copy the returned evidence to `angel_md_redis/data_lake/journal/`, review VALIDATED rules, choose paper tests
+- [ ] Optional: dashboard panel for the evidence; IV 15-min change as a condition (Phase 1 field)
+
+## Portfolio Intelligence follow-up (2026-12-07)
+
+- [x] Recommender uses the shared deployable-budget rule (same as ICARE / Capital Allocation)
+- [x] Vol history backfilled for all 20 configured symbols (data_lake 1-min, one day)
+- [x] Correlation-based candidate limit using ICARE's daily-return model (sector rule kept)
+- [x] Stress test: gap through stops + worst correlated cluster -> REDUCE_SIZE warnings
+- [ ] Richer vol history from the Fyers 2-year eq_1m dataset once downloaded
+- [ ] AI model (`scripts/portfolio_intel_report.py --publish`) once >= 40 closed paper trades exist
+- [ ] Universe is 20 symbols (symbols.txt), not 210+: widen only with the user's go-ahead
+
+## Slippage Estimator follow-up (2026-12-07)
+
+- [x] Only live fills train md:slippage:calib:* (paper / shadow -> md:slippage:sim_calib:*, never applied)
+- [x] Slippage re-check before every re-price and later slice, for the remaining lots (executor)
+- [x] Expiry-day / high-volatility calibration buckets (|EXP / |HV) with fallback to the base bucket
+- [x] Spread cost and slippage beyond the quote recorded separately on every fill
+- [ ] **Operator:** with Redis up, run once `python run_slippage_estimator.py --move-calib-to-sim`
+- [ ] Review SLIPPAGE_CHECK / SLIPPAGE_RECHECK decisions after a few paper sessions, then decide `EXEC_SLIPPAGE_GATE_MODE=enforce`
 
 ## Integration (2026-11-17)
 

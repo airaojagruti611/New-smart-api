@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Dict, List, Optional, Tuple
 
-from app.risk_management import RiskLotConfig, min_capital_shortfall
+from app.risk_management import RiskLotConfig, deploy_budget, min_capital_shortfall
 from app.risk_management import risk_per_lot as spec_risk_per_lot
 
 
@@ -189,6 +189,15 @@ class CapitalConfig:
     # spec §18.5 Minimum Affordable Lot: a top-ranked candidate whose weighted share cannot buy one
     # lot may take ONE lot from the unallocated budget (still inside every other limit)
     low_capital_mode: bool = True
+    # spec §18.4 allocation score from the Trade Ranking view of the same SYM:SIDE (when fresh):
+    #   S = quality x edge x decision factor x vol/liquidity scale
+    #   quality  = ranking trade_score (0-100)          (else strike_score x confidence / 100, same scale)
+    #   edge     = min(1, EV per risk / edge_ref_ev_per_risk); EV <= 0 -> 0. EV is NET of charges
+    #              and expected slippage, so execution cost is inside it
+    #   decision TAKE_TRADE 1 | WATCH watch | correlated WATCH correlated | REJECT / DATA_INSUFFICIENT 0
+    edge_ref_ev_per_risk: float = 0.5
+    rank_watch_factor: float = 0.5
+    rank_correlated_factor: float = 0.25
 
 
 @dataclass(frozen=True)
@@ -204,6 +213,16 @@ class StrikeOption:
 
 
 @dataclass(frozen=True)
+class RankView:
+    """What the allocation score uses from md:ranking:latest:{SYM}:{SIDE}."""
+    trade_score: Optional[float]
+    decision: str
+    expected_value: Optional[float] = None     # per lot, net of charges + slippage
+    ev_per_risk: Optional[float] = None
+    correlated: bool = False                   # demoted for CORRELATED_SAME_UNDERLYING / _SECTOR
+
+
+@dataclass(frozen=True)
 class Candidate:
     symbol: str
     side: str                      # CE / PE
@@ -213,6 +232,7 @@ class Candidate:
     side_alloc_pct: Optional[int]  # None -> no regime side cap
     options: Tuple[StrikeOption, ...]  # best-first (primary then top3 fallbacks)
     regime_class: str = ""         # strike_select's STRONG_TREND/NORMAL/HIGH_VOL/EXPIRY_DAY
+    rank: Optional["RankView"] = None  # Trade Ranking view of this SYM:SIDE (None = not ranked / stale)
 
     @property
     def s(self) -> float:
@@ -234,6 +254,8 @@ class Allocation:
     reserve: float = 0.0
     binding_limit: str = ""
     weight: float = 0.0
+    score: float = 0.0             # S_i after the vol/liquidity scale
+    score_source: str = ""         # ranking | strike_select | ranking_reject | ranking_ev_not_positive ...
     tradingsymbol: str = ""
     token: str = ""
     strike: float = 0.0
@@ -244,19 +266,16 @@ class Allocation:
     capital_shortfall: Optional[float] = None  # low-capital mode: money missing for that one lot
 
 
-def deployable_budget(c_available: float, cfg: CapitalConfig = CapitalConfig()) -> Tuple[float, float, float]:
+def deployable_budget(c_available: float, cfg: CapitalConfig = CapitalConfig(),
+                      total_capital: Optional[float] = None) -> Tuple[float, float, float]:
     """
-    Returns (c_reserve, c_deploy, b_new).
-      C_reserve = C_available * reserve_pct
+    Returns (c_reserve, c_deploy, b_new) — the shared spec §18.3 rule
+    (app/risk_management.deploy_budget, same as ICARE):
+      C_reserve = total capital x reserve_pct   (total_capital None -> C_available)
       C_deploy  = max(0, C_available - C_reserve)
-      B_new     = min(C_deploy, C_deploy * U_max)  (U_max applied to deployable capital;
-                  yields Rs 64,000 on Rs 1,00,000 at 20% / 80%)
+      B_new     = min(C_deploy, C_available x U_max)   (Rs 80,000 on Rs 1,00,000 at 20 % / 80 %)
     """
-    ca = max(float(c_available or 0.0), 0.0)
-    reserve = ca * cfg.reserve_pct / 100.0
-    c_deploy = max(0.0, ca - reserve)
-    b_new = min(c_deploy, c_deploy * cfg.u_max_pct / 100.0)
-    return reserve, c_deploy, b_new
+    return deploy_budget(total_capital, c_available, cfg.reserve_pct, cfg.u_max_pct)
 
 
 def _floor(x: Optional[float]) -> int:
@@ -300,6 +319,46 @@ def lot_limits(
     return out
 
 
+def allocation_score(c: Candidate, cfg: CapitalConfig = CapitalConfig()) -> Tuple[float, str]:
+    """(S_i before the vol/liquidity scale, source). Never negative; 0 = allocate nothing."""
+    rv = c.rank
+    if rv is None or rv.trade_score is None:
+        return c.s, "strike_select"
+    d = (rv.decision or "").upper()
+    if d == "TAKE_TRADE":
+        f_dec = 1.0
+    elif d == "WATCH":
+        f_dec = cfg.rank_correlated_factor if rv.correlated else cfg.rank_watch_factor
+    else:
+        return 0.0, f"ranking_{d.lower() or 'unknown'}"
+    if rv.expected_value is not None and rv.expected_value <= 0:
+        return 0.0, "ranking_ev_not_positive"
+    edge = 1.0
+    if rv.ev_per_risk is not None and cfg.edge_ref_ev_per_risk > 0:
+        edge = min(1.0, max(rv.ev_per_risk, 0.0) / cfg.edge_ref_ev_per_risk)
+    return max(rv.trade_score, 0.0) * edge * max(f_dec, 0.0), "ranking"
+
+
+def rank_view_from_doc(doc: Optional[Dict[str, Any]], side: str, now_ms: int, max_age_ms: int) -> Optional[RankView]:
+    """RankView from an md:ranking:latest payload; None when missing, stale or another side."""
+    if not isinstance(doc, dict) or str(doc.get("side") or "").upper() != side:
+        return None
+    ts = _f(doc.get("rank_ts_ms"))
+    if ts is None or now_ms - ts > max_age_ms:
+        return None
+    try:
+        rr = json.loads(doc.get("rank_reject_reasons") or "[]")
+    except Exception:
+        rr = []
+    return RankView(
+        trade_score=_f(doc.get("trade_score")),
+        decision=str(doc.get("rank_decision") or "").upper(),
+        expected_value=_f(doc.get("rank_expected_value")),
+        ev_per_risk=_f(doc.get("rank_ev_per_risk")),
+        correlated=any(str(x).startswith("CORRELATED") for x in rr if isinstance(rr, list)),
+    )
+
+
 def _weight_scale(c: Candidate, cfg: CapitalConfig) -> float:
     f = 1.0
     if "VOL" in (c.regime or "").upper() or "VOL" in (c.regime_class or "").upper():
@@ -310,20 +369,23 @@ def _weight_scale(c: Candidate, cfg: CapitalConfig) -> float:
     return f
 
 
-def allocate(candidates: List[Candidate], c_available: float, cfg: CapitalConfig = CapitalConfig()) -> List[Allocation]:
+def allocate(candidates: List[Candidate], c_available: float, cfg: CapitalConfig = CapitalConfig(),
+             total_capital: Optional[float] = None) -> List[Allocation]:
     """
     Score-weighted batch allocation: W_i = S_i/sum(S), A_i = B_new * W_i, then whole-lot
     limits and low-capital fallback through each candidate's ranked options.
     Missing premium / lot size => reject with reason (never invent prices).
     """
-    reserve, _c_deploy, b_new = deployable_budget(c_available, cfg)
-    scaled = [c.s * _weight_scale(c, cfg) for c in candidates]
+    reserve, _c_deploy, b_new = deployable_budget(c_available, cfg, total_capital)
+    scored = [allocation_score(c, cfg) for c in candidates]
+    scaled = [sc * _weight_scale(c, cfg) for c, (sc, _src) in zip(candidates, scored)]
     total = sum(scaled)
     base = dict(deployable_budget=round(b_new, 2), reserve=round(reserve, 2))
 
     if not candidates or total <= 0 or b_new <= 0:
         reason = "no_budget" if b_new <= 0 else "zero_score_sum"
-        return [Allocation(c.symbol, c.side, "SKIP", reason, **base) for c in candidates]
+        return [Allocation(c.symbol, c.side, "SKIP", reason, score=round(scaled[i], 6), score_source=scored[i][1], **base)
+                for i, c in enumerate(candidates)]
 
     side_left: Dict[str, float] = {}
     for c in candidates:
@@ -338,7 +400,9 @@ def allocate(candidates: List[Candidate], c_available: float, cfg: CapitalConfig
         w = scaled[i] / total
         a_i = b_new * w
         if w <= 0:
-            res[i] = Allocation(c.symbol, c.side, "SKIP", "zero_weight", **base)
+            src = scored[i][1]
+            res[i] = Allocation(c.symbol, c.side, "SKIP", src if src not in ("ranking", "strike_select") else "zero_weight",
+                                score_source=src, **base)
             continue
         fail = "no_priced_option"
         chosen: Optional[Allocation] = None
@@ -381,7 +445,8 @@ def allocate(candidates: List[Candidate], c_available: float, cfg: CapitalConfig
                                 min_lot_cost=round(min(costs), 2) if costs else None,
                                 capital_shortfall=min_capital_shortfall(costs, budget_left), **base)
         res[i] = chosen
-    return [res[i] for i in range(len(candidates))]
+    return [res[i] if res[i].score_source else replace(res[i], score=round(scaled[i], 6), score_source=scored[i][1])
+            for i in range(len(candidates))]
 
 
 def _f(v: Any) -> Optional[float]:

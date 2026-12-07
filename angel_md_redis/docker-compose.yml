@@ -2,6 +2,10 @@ services:
   redis:
     image: redis:7
     container_name: md_redis
+    # Redis holds ~1.6 GB: a clean shutdown (final AOF fsync / RDB save) needs more than Docker's
+    # default 10 s. Without this, `docker stop` SIGKILLs it mid-write (exit 137); a half-written
+    # AOF tail stopped Redis from starting on 2026-12-07. Also applies to a plain `docker stop`.
+    stop_grace_period: 120s
     command: ["redis-server", "/usr/local/etc/redis/redis.conf"]
     ports:
       - "127.0.0.1:6379:6379"   # localhost only: never expose Redis (kill switch, exec input) to the LAN

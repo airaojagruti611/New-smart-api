@@ -9,6 +9,7 @@ Replay the live entry rules over the curated Fyers history (AI plan Phase 1, ste
 Reads  data/candles/tf=1m|1d, data/options/tf=1m   (run curate_fyers.py first)
 Writes data/setups/symbol=X/setups.parquet         one row per setup x strike offset (features)
        data/setups/symbol=X/paths.parquet          option minutes from entry to close
+       data/setups/symbol=X/context.parquet        underlying minute context for the adaptive-TSL replay
        reports/replay_summary.md / .csv
 Offline only: no Redis, no orders.
 """
@@ -33,6 +34,7 @@ from lab.replay import LazyBook, replay_symbol
 OPT_ROOT = live_code.DATA_DIR / "options" / "tf=1m"
 OUT_ROOT = live_code.DATA_DIR / "setups"
 REPORTS = live_code.LAB_DIR / "reports"
+REPLAY_VERSION = 2          # bump when the replay output changes: finished stocks are then redone
 
 
 def option_symbols() -> List[str]:
@@ -41,13 +43,13 @@ def option_symbols() -> List[str]:
 
 def _sig(sym: str) -> str:
     files = sorted((OPT_ROOT / f"symbol={sym}").glob("*.parquet")) + sorted(store.candle_dir("1m", sym).glob("*.parquet"))
-    return ";".join(f"{f.name}:{f.stat().st_size}:{int(f.stat().st_mtime)}" for f in files)
+    return f"v{REPLAY_VERSION};" + ";".join(f"{f.name}:{f.stat().st_size}:{int(f.stat().st_mtime)}" for f in files)
 
 
 PATH_SCHEMA = pa.schema([("setup_id", pa.string()), ("strike_offset", pa.int64()), ("ts_ms", pa.int64()),
                          ("o", pa.float64()), ("h", pa.float64()), ("l", pa.float64()), ("c", pa.float64()),
                          ("v", pa.float64()), ("traded", pa.bool_()), ("iv", pa.float64()),
-                         ("delta", pa.float64())])
+                         ("delta", pa.float64()), ("gamma", pa.float64())])
 
 
 class PathsWriter:
@@ -86,13 +88,18 @@ def run_one(sym: str, force: bool) -> dict:
     tmp_paths = out / "paths.tmp"
     writer = PathsWriter(tmp_paths)
     try:
-        setups, _ = replay_symbol(sym, m1, d1, books, days=days, paths_sink=writer.write)
+        ctx: list = []
+        setups, _ = replay_symbol(sym, m1, d1, books, days=days, paths_sink=writer.write,
+                                  context_sink=ctx.append)
     finally:
         writer.close()
     tmp = out / "setups.tmp"
     setups.to_parquet(tmp, index=False)
     tmp.replace(out / "setups.parquet")
     tmp_paths.replace(out / "paths.parquet")
+    tmp = out / "context.tmp"
+    (ctx[0] if ctx else pd.DataFrame()).to_parquet(tmp, index=False)
+    tmp.replace(out / "context.parquet")
     n_setups = int(setups["setup_id"].nunique()) if not setups.empty else 0
     summary = {"days": len(days), "setups": n_setups,
                "rows": int(len(setups)),

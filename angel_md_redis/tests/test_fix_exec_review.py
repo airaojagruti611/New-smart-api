@@ -166,5 +166,14 @@ class GrossEvTest(unittest.TestCase):
         self.assertEqual(cmd(expected_value="2000").ev_per_lot, 2000.0)
 
 
+def setUpModule():  # breaker per-order caps off (tests/breaker_caps.py; conftest.py is pytest-only)
+    from tests import breaker_caps
+    breaker_caps.disable()
+
+
+def tearDownModule():
+    from tests import breaker_caps
+    breaker_caps.restore()
+
 if __name__ == "__main__":
     unittest.main()

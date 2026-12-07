@@ -12,16 +12,19 @@ from __future__ import annotations
 import json
 import os
 import time
+from dataclasses import replace
+from typing import Optional
 
 import redis
 
-from app.broker_funds import get_available_funds
+from app.broker_funds import get_available_funds, get_total_capital
 from app.capital_alloc import (
     CapitalConfig,
     ChargeRates,
     allocate,
     candidate_from_fields,
     capital_alloc,
+    rank_view_from_doc,
 )
 from app.config import load_symbols
 from app.logging_setup import setup_logger
@@ -45,6 +48,9 @@ MAX_RISK_PER_TRADE_PCT = float(os.getenv("MAX_RISK_PER_TRADE_PCT", "5"))
 BATCH_WINDOW_MS = int(os.getenv("CAPITAL_BATCH_WINDOW_MS", "60000"))
 POSITION_OPEN_PREFIX = os.getenv("POSITION_OPEN_PREFIX", "md:position:open:")
 PAPER_OPEN_PREFIX = os.getenv("PAPER_OPEN_PREFIX", "md:paper:open:")
+# spec §18.4: the allocation score uses the Trade Ranking view of the same SYM:SIDE when fresh
+RANKING_LATEST_PREFIX = os.getenv("RANKING_LATEST_PREFIX", "md:ranking:latest:")
+RANK_MAX_AGE_MS = int(float(os.getenv("CAPITAL_RANK_MAX_AGE_SEC", "300")) * 1000)
 
 
 def _ef(name: str, default: float) -> float:
@@ -63,6 +69,9 @@ CFG = CapitalConfig(
     poor_liq_below=_ef("CAPITAL_POOR_LIQ_BELOW", 40.0),
     risk_lot=risk_lot_from_env(),                                   # spec §18.6 charges + slippage in R_lot
     low_capital_mode=os.getenv("CAPITAL_LOW_CAPITAL_MODE", "1") == "1",   # spec §18.5 minimum affordable lot
+    edge_ref_ev_per_risk=_ef("CAPITAL_EDGE_REF_EV_PER_RISK", 0.5),
+    rank_watch_factor=_ef("CAPITAL_RANK_WATCH_FACTOR", 0.5),
+    rank_correlated_factor=_ef("CAPITAL_RANK_CORRELATED_FACTOR", 0.25),
     rates=ChargeRates(
         brokerage_per_order=_ef("CHG_BROKERAGE_PER_ORDER", 20.0),
         stt_sell_pct=_ef("CHG_STT_SELL_PCT", 0.15),
@@ -85,6 +94,15 @@ def _load_regime(r: redis.Redis) -> dict:
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
+
+
+def _load_json(r: redis.Redis, key: str) -> Optional[dict]:
+    try:
+        raw = r.get(key)
+        doc = json.loads(raw) if raw else None
+        return doc if isinstance(doc, dict) else None
+    except Exception:
+        return None
 
 
 def _open_usage(r: redis.Redis) -> float:
@@ -158,6 +176,8 @@ def _payload(now_ms: int, fields: dict, sym: str, legacy, a, c_avail: float) -> 
             "reserve": str(a.reserve),
             "binding_limit": a.binding_limit,
             "weight": str(a.weight),
+            "score": str(a.score),
+            "score_source": a.score_source,
             "reason": a.reason,
             "risk_per_lot": str(a.risk_per_lot),
             "min_lot_cost": "" if a.min_lot_cost is None else str(a.min_lot_cost),
@@ -185,9 +205,13 @@ def _flush(r: redis.Redis, batch: dict, regime_snap: dict, now_ms: int) -> None:
             max_risk_per_trade_pct=MAX_RISK_PER_TRADE_PCT,
         )
         cand = candidate_from_fields(fields, regime_snap) if legacy.status == "OK" else None
+        if cand is not None:
+            cand = replace(cand, rank=rank_view_from_doc(_load_json(r, f"{RANKING_LATEST_PREFIX}{sym}:{cand.side}"),
+                                                         cand.side, now_ms, RANK_MAX_AGE_MS))
         items.append((sym, fields, legacy, cand))
 
-    allocs = iter(allocate([it[3] for it in items if it[3] is not None], c_avail, CFG))
+    total = get_total_capital(r) or TOTAL_CAPITAL   # spec §18.3 reserve base, same as ICARE
+    allocs = iter(allocate([it[3] for it in items if it[3] is not None], c_avail, CFG, total_capital=total))
     for sym, fields, legacy, cand in items:
         a = next(allocs) if cand is not None else None
         payload = _payload(now_ms, fields, sym, legacy, a, c_avail)

@@ -47,6 +47,7 @@ data-stale / forced) use their own '|URGENT' bucket.
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import os
 import time
@@ -56,7 +57,11 @@ import redis
 
 from app.logging_setup import setup_logger
 from app.order_executor.market import quote_from_bidask
-from app.slippage_calibration import CalibrationConfig, bucket_key, join_fill, recalibrate, update_stats
+from app.market_vol import load_vol_regime
+from app.option_pricing import IST
+from app.slippage_calibration import (
+    CalibrationConfig, base_bucket, bucket_key, join_fill, lookup_calibration, market_tag, recalibrate, update_stats,
+)
 from app.slippage_estimator import SlippagePolicy, estimate_slippage, evaluate_execution, round_trip_cost
 from app.slippage_exit import ESTIMATED, ExitSlippageConfig, build_exit_estimate, join_exit_fill
 from app.redis_store import ensure_group, load_json_dict
@@ -76,6 +81,13 @@ LATEST_PREFIX = os.getenv("SLIPPAGE_LATEST_PREFIX", "md:slippage:latest:")
 BY_SOURCE_PREFIX = os.getenv("SLIPPAGE_BY_SOURCE_PREFIX", "md:slippage:by_source:")
 CALIB_PREFIX = os.getenv("SLIPPAGE_CALIB_PREFIX", "md:slippage:calib:")
 STATS_PREFIX = os.getenv("SLIPPAGE_CALIB_STATS_PREFIX", "md:slippage:calib:stats:")
+# Only REAL broker fills train the applied calibration (md:slippage:calib:*, read by the executor's
+# slippage gate, Trade Ranking and this worker). Shadow / paper fills come from the PaperBroker
+# simulator: recorded (md:slippage:fill_error, calibrates=0) and kept in their own buckets under
+# SIM_CALIB_PREFIX for comparison, never applied. SIM_CALIB_PREFIX must not start with CALIB_PREFIX.
+CALIB_MODES = frozenset(m.strip().lower() for m in os.getenv("SLIPPAGE_CALIB_MODES", "live").split(",") if m.strip())
+SIM_CALIB_PREFIX = os.getenv("SLIPPAGE_SIM_CALIB_PREFIX", "md:slippage:sim_calib:")
+SIM_STATS_PREFIX = os.getenv("SLIPPAGE_SIM_CALIB_STATS_PREFIX", "md:slippage:sim_calib:stats:")
 LATEST_TTL_SEC = int(os.getenv("SLIPPAGE_LATEST_TTL_SEC", "3600"))
 BY_SOURCE_TTL_SEC = int(os.getenv("SLIPPAGE_BY_SOURCE_TTL_SEC", "86400"))
 JOIN_WINDOW_MS = int(float(os.getenv("SLIPPAGE_JOIN_WINDOW_SEC", "120")) * 1000)
@@ -96,7 +108,8 @@ log = setup_logger("slippage_estimator")
 
 
 def build_estimate(approval: dict, quote_doc: dict, now_ms: int, max_slippage_pct: float = MAX_SLIPPAGE_PCT,
-                   calib: Optional[Dict[str, dict]] = None, policy: SlippagePolicy = POLICY) -> dict:
+                   calib: Optional[Dict[str, dict]] = None, policy: SlippagePolicy = POLICY,
+                   market: str = "") -> dict:
     """
     Entry (BUY at the ask side) + exit (SELL at the bid side) estimate for one md:icare approval,
     plus the spec Module 18 execution decision. `calib` maps bucket -> calibration record.
@@ -110,9 +123,9 @@ def build_estimate(approval: dict, quote_doc: dict, now_ms: int, max_slippage_pc
         if entry.get("status") in ("OK", "PARTIAL") else None
     visible = sum(sz for _px, sz in q.ask_levels) if q and q.ask_levels else (q.ask_qty if q else None)
     bucket = bucket_key("BUY", entry.get("spread_pct"), entry.get("best_ask") or premium,
-                        (lots or 0) * (lot_size or 0), visible, CALIB)
-    cal = (calib or {}).get(bucket) or {}
-    bias = float(cal.get("bias_pct") or 0.0) if cal.get("status") == "ACCEPTED" else 0.0
+                        (lots or 0) * (lot_size or 0), visible, CALIB, market=market)
+    cal = lookup_calibration(calib, bucket)           # tagged bucket, else its untagged base
+    bias = float(cal.get("bias_pct") or 0.0) if cal else 0.0
     gross = safe_float(approval.get("gross_ev"))
     ex = evaluate_execution(q, lots or 0, lot_size or 0, now_ms, "BUY", policy, gross_ev_per_lot=gross,
                             charges_total=safe_float(approval.get("charges")), calibration_bias_pct=bias,
@@ -136,6 +149,8 @@ def build_estimate(approval: dict, quote_doc: dict, now_ms: int, max_slippage_pc
         "status": status,
         "flags": entry.get("flags", []),
         "bucket": bucket,
+        "market_tag": market,
+        "calibration_bucket": cal.get("used_bucket") if cal else None,
         "depth_units": depth_units,
         "calibration_bias_pct": bias,
         "execution": ex,
@@ -148,8 +163,19 @@ def build_estimate(approval: dict, quote_doc: dict, now_ms: int, max_slippage_pc
 
 
 def load_calibration(r, bucket: str) -> Dict[str, dict]:
-    doc = load_json_dict(r, f"{CALIB_PREFIX}{bucket}")
-    return {bucket: doc} if doc else {}
+    """The bucket's record and its untagged base bucket's (the |EXP / |HV fallback)."""
+    out: Dict[str, dict] = {}
+    for b in dict.fromkeys((bucket, base_bucket(bucket))):
+        doc = load_json_dict(r, f"{CALIB_PREFIX}{b}")
+        if doc:
+            out[b] = doc
+    return out
+
+
+def market_for(r, fields: dict, now_ms: int) -> str:
+    """Bucket market tag: EXP on the contract's expiry day (IST), HV in a HIGH / EXTREME vol regime."""
+    today = dt.datetime.fromtimestamp(now_ms / 1000, IST).date().isoformat()
+    return market_tag(load_vol_regime(r, now_ms), str(fields.get("expiry") or "")[:10] == today)
 
 
 def handle_message(r, fields: dict, now_ms: int, msg_id: Optional[str] = None) -> Optional[dict]:
@@ -160,10 +186,11 @@ def handle_message(r, fields: dict, now_ms: int, msg_id: Optional[str] = None) -
     if not tsym or not (safe_float(fields.get("recommended_lots")) or 0) > 0:
         return None
     quote_doc = load_json_dict(r, f"{BIDASK_PREFIX}{tsym}")
-    est = build_estimate(fields, quote_doc, now_ms)
+    market = market_for(r, fields, now_ms)
+    est = build_estimate(fields, quote_doc, now_ms, market=market)
     cal = load_calibration(r, est["bucket"])
     if cal:   # re-run with the bucket's accepted bias
-        est = build_estimate(fields, quote_doc, now_ms, calib=cal)
+        est = build_estimate(fields, quote_doc, now_ms, calib=cal, market=market)
     est["source_id"] = msg_id or ""
     doc = json.dumps(est, separators=(",", ":"))
     r.xadd(OUT_STREAM, {"ts_ms": str(now_ms), "symbol": est["symbol"], "tradingsymbol": tsym,
@@ -218,30 +245,40 @@ def handle_fill(r, fields: dict, now_ms: int) -> Optional[dict]:
     rec = join_fill(est, report, CALIB)
     if rec is None:
         return None
-    return record_error(r, rec, now_ms)
+    return record_error(r, rec, now_ms, fill_mode(fields))
 
 
-def record_error(r, rec: dict, now_ms: int) -> dict:
-    """Append a joined fill's model error to its bucket, recalibrate, publish md:slippage:fill_error."""
+def fill_mode(fields: dict) -> str:
+    """Execution mode of an executor report (`mode`, else `exec_mode`); '' when untagged."""
+    return str(fields.get("mode") or fields.get("exec_mode") or "").strip().lower()
+
+
+def record_error(r, rec: dict, now_ms: int, mode: str = "") -> dict:
+    """Append a joined fill's model error to its bucket, recalibrate, publish md:slippage:fill_error.
+    Only fills of a CALIB_MODES mode (default live) touch the applied calibration; others go to the
+    simulated-fill buckets (SIM_*_PREFIX), which nothing reads for an estimate."""
+    calibrates = mode in CALIB_MODES
+    calib_prefix, stats_prefix = (CALIB_PREFIX, STATS_PREFIX) if calibrates else (SIM_CALIB_PREFIX, SIM_STATS_PREFIX)
+    rec.update(exec_mode=mode, calibrates=int(calibrates))
     bucket = rec["bucket"]
-    stats = update_stats(load_json_dict(r, f"{STATS_PREFIX}{bucket}"), rec["model_error_pct"], CALIB)
-    current = load_json_dict(r, f"{CALIB_PREFIX}{bucket}")
+    stats = update_stats(load_json_dict(r, f"{stats_prefix}{bucket}"), rec["model_error_pct"], CALIB)
+    current = load_json_dict(r, f"{calib_prefix}{bucket}")
     cur_bias = float(current.get("bias_pct") or 0.0) if current.get("status") == "ACCEPTED" else 0.0
     cal = recalibrate(stats["errors"], CALIB, current_bias_pct=cur_bias)
     if cal["status"] != "ACCEPTED" and current.get("status") == "ACCEPTED":
         cal.update(status="ACCEPTED", bias_pct=cur_bias, last_attempt="REJECTED_OUT_OF_SAMPLE")   # keep the old one
     cal.update(bucket=bucket, ts_ms=now_ms)
-    r.set(f"{STATS_PREFIX}{bucket}", json.dumps(stats, separators=(",", ":")))
-    r.set(f"{CALIB_PREFIX}{bucket}", json.dumps(cal, separators=(",", ":")))
+    r.set(f"{stats_prefix}{bucket}", json.dumps(stats, separators=(",", ":")))
+    r.set(f"{calib_prefix}{bucket}", json.dumps(cal, separators=(",", ":")))
     rec.update(ts_ms=now_ms, calibration_status=cal["status"], calibration_bias_pct=cal["bias_pct"],
                model_flag=cal.get("flag", ""))
     r.xadd(ERROR_STREAM, {k: "" if v is None else str(v) for k, v in rec.items()}, maxlen=OUT_MAXLEN,
            approximate=True)
-    log.info("FILL_JOIN kind=%s trade=%s tsym=%s bucket=%s est=%s actual=%s err=%s n=%s calib=%s bias=%s flag=%s",
-             rec.get("kind", "ENTRY"), rec["trade_id"], rec["tradingsymbol"], bucket,
+    log.info("FILL_JOIN mode=%s calibrates=%s kind=%s trade=%s tsym=%s bucket=%s est=%s actual=%s err=%s n=%s calib=%s bias=%s flag=%s",
+             mode or "?", int(calibrates), rec.get("kind", "ENTRY"), rec["trade_id"], rec["tradingsymbol"], bucket,
              rec["estimated_slippage_per_unit"], rec["actual_slippage_per_unit"], rec["error_per_unit"], stats["n"],
              cal["status"], cal["bias_pct"], cal.get("flag"))
-    if cal.get("flag"):
+    if cal.get("flag") and calibrates:
         log.warning("SLIPPAGE_MODEL_%s bucket=%s mean_error_pct=%s n=%s", cal["flag"], bucket,
                     cal["mean_error_pct"], cal["n"])
     return rec
@@ -270,11 +307,12 @@ def handle_exit_request(r, fields: dict, now_ms: int, msg_id: Optional[str] = No
     if not safe_float(req.get("ts_ms")):
         req["ts_ms"] = str(_msg_ms(msg_id) or now_ms)
     q = quote_from_bidask(load_json_dict(r, f"{BIDASK_PREFIX}{tsym}"))
-    est = build_exit_estimate(req, q, now_ms, cfg=EXIT_CFG, calib_cfg=CALIB)
+    market = market_for(r, req, now_ms)
+    est = build_exit_estimate(req, q, now_ms, cfg=EXIT_CFG, calib_cfg=CALIB, market=market)
     if est["bucket"]:
         cal = load_calibration(r, est["bucket"])
         if cal:   # re-run with the bucket's accepted bias
-            est = build_exit_estimate(req, q, now_ms, calib=cal, cfg=EXIT_CFG, calib_cfg=CALIB)
+            est = build_exit_estimate(req, q, now_ms, calib=cal, cfg=EXIT_CFG, calib_cfg=CALIB, market=market)
     est["source_id"] = msg_id or ""
     doc = json.dumps(est, separators=(",", ":"))
     r.xadd(OUT_STREAM, {"ts_ms": str(now_ms), "symbol": est["symbol"], "tradingsymbol": tsym, "side": "SELL",
@@ -334,15 +372,39 @@ def handle_exit_fill(r, fields: dict, now_ms: int) -> Optional[dict]:
     rec = join_exit_fill(est, fields, CALIB)
     if rec is None:
         return None
-    return record_error(r, rec, now_ms)
+    return record_error(r, rec, now_ms, fill_mode(fields))
+
+
+def move_calibration_to_sim(r) -> int:
+    """One-off: calibration written before 2026-12-07 was trained on simulated (shadow / paper) fills,
+    because no live fill existed. Move every md:slippage:calib:{bucket} / stats:{bucket} to the
+    SIM_* prefixes so nothing applies it. Returns the number of keys moved."""
+    moved = 0
+    for key in list(r.scan_iter(match=f"{CALIB_PREFIX}*", count=500)):
+        if key.startswith(STATS_PREFIX):
+            dest = f"{SIM_STATS_PREFIX}{key[len(STATS_PREFIX):]}"
+        else:
+            dest = f"{SIM_CALIB_PREFIX}{key[len(CALIB_PREFIX):]}"
+        raw = r.get(key)
+        if raw is None:
+            continue
+        r.set(dest, raw)
+        r.delete(key)
+        moved += 1
+    return moved
 
 
 def main():
+    import sys
     r = redis.from_url(REDIS_URL, decode_responses=True)
+    if "--move-calib-to-sim" in sys.argv[1:]:
+        print(f"moved {move_calibration_to_sim(r)} calibration keys to {SIM_CALIB_PREFIX}*")
+        return
     ensure_group(r, IN_STREAM, GROUP, start_id="$")
     ensure_group(r, EXEC_STREAM, GROUP, start_id="$")
     ensure_group(r, EXIT_REQ_STREAM, GROUP, start_id="$")
     ensure_group(r, EXIT_FILL_STREAM, GROUP, start_id="$")
+    log.info("START calibration from modes=%s (others -> %s*)", sorted(CALIB_MODES), SIM_CALIB_PREFIX)
     log.info("START reading %s + %s + %s + %s, writing %s + %s + %s* + %s* (policy=%s calib=%s exit=%s)",
              IN_STREAM, EXEC_STREAM, EXIT_REQ_STREAM, EXIT_FILL_STREAM, OUT_STREAM, ERROR_STREAM, LATEST_PREFIX,
              EXIT_PREFIX, POLICY, CALIB, EXIT_CFG)

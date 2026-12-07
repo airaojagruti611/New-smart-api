@@ -15,6 +15,7 @@ state machine as the loss caps. Severity policy:
   OUT_OF_ORDER_TS       exchange timestamps going backwards for one instrument -> WARNING
   LOT_SIZE_VIOLATION    position / order quantity not a positive whole number of lots -> CRITICAL
   EXIT_ENGINE_STOPPED   open position whose exit-engine state is missing / stale -> CRITICAL fault
+  RISK_ENGINE_STOPPED   ICARE heartbeat silent (market hours) -> WARNING + entry block; long -> CRITICAL
   DUPLICATE_COMMAND     the same entry command / order id seen twice -> CRITICAL
   DUPLICATE_EXIT        two live exit state machines for one position -> CRITICAL fault
 """
@@ -45,21 +46,52 @@ def _bad(x: Optional[float], allow_zero: bool = False) -> bool:
     return x < 0 or (x == 0 and not allow_zero)
 
 
-def check_feed(cfg: CircuitConfig, now_ms: int, last_ms: Dict[str, Optional[int]], market_open: bool) -> List[Finding]:
-    """last_ms: feed name (md:ticks:eq / md:ticks:opt) -> newest message time (None = empty stream)."""
+def check_feed(cfg: CircuitConfig, now_ms: int, last_ms: Dict[str, Optional[int]], market_open: bool,
+               watch_since_ms: Optional[int] = None) -> List[Finding]:
+    """last_ms: feed name (md:ticks:eq / md:ticks:opt) -> newest message time (None = empty stream).
+
+    Entry BLOCK (non-latching WARNING) uses the REAL tick age: no new trade without a live feed.
+    The latched halt (CRITICAL) needs the feed silent > feed_dead_sec counted from the LATER of
+    the newest tick and watch_since_ms (when this breaker started watching), so ticks left over
+    from an earlier session cannot latch a whole-day halt when the pipeline starts mid-session
+    (2026-12-04: tripped 1 s after a 12:11 start and blocked the rest of the day)."""
     if not market_open:
         return []
     out: List[Finding] = []
     for name, ts in sorted(last_ms.items()):
-        age = None if ts is None else (now_ms - ts) / 1000.0
-        if age is not None and age <= cfg.feed_stale_sec:
-            continue
-        txt = "never" if age is None else f"{age:.0f}s"
-        if age is None or age > cfg.feed_dead_sec:
-            out.append(Finding("STALE_FEED", SEV_CRITICAL, f"age={txt}", name))
-        else:
-            out.append(Finding("STALE_FEED", SEV_WARNING, f"age={txt}", name, block=True))
+        sev, detail = _silence(now_ms, ts, cfg.feed_stale_sec, cfg.feed_dead_sec, watch_since_ms)
+        if sev:
+            out.append(Finding("STALE_FEED", sev, detail, name, block=sev == SEV_WARNING))
     return out
+
+
+def _silence(now_ms: int, ts: Optional[int], stale_sec: float, dead_sec: float,
+             watch_since_ms: Optional[int]) -> tuple:
+    """(severity or "", detail) for a source last heard at `ts` (None = never)."""
+    age = None if ts is None else (now_ms - ts) / 1000.0
+    if age is not None and age <= stale_sec:
+        return "", ""
+    since = ts if watch_since_ms is None else max(ts or 0, watch_since_ms)
+    silent = None if since is None else (now_ms - since) / 1000.0
+    txt = "never" if age is None else f"{age:.0f}s"
+    if silent is None or silent > dead_sec:
+        return SEV_CRITICAL, f"age={txt}"
+    return SEV_WARNING, f"age={txt}" + ("" if silent == age else f" (watching {silent:.0f}s)")
+
+
+def check_risk_engine(cfg: CircuitConfig, now_ms: int, heartbeat_ms: Optional[int], market_open: bool,
+                      watch_since_ms: Optional[int] = None) -> List[Finding]:
+    """Risk Management (ICARE) liveness from its heartbeat key (run_icare.py writes it every loop).
+    Spec §2.5: a missing Risk Management response must stop trading. Silent > risk_stale_sec ->
+    WARNING + entry block (non-latching: clears when ICARE is back); silent > risk_dead_sec since
+    the later of the heartbeat and the breaker start -> CRITICAL (latched halt; no false trip right
+    after a restart)."""
+    if not market_open:
+        return []
+    sev, detail = _silence(now_ms, heartbeat_ms, cfg.risk_stale_sec, cfg.risk_dead_sec, watch_since_ms)
+    if not sev:
+        return []
+    return [Finding("RISK_ENGINE_STOPPED", sev, "icare heartbeat " + detail, "icare", block=sev == SEV_WARNING)]
 
 
 def check_prices(ticks: Iterable[dict], positions: Iterable[dict]) -> List[Finding]:

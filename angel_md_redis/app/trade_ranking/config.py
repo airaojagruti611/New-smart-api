@@ -97,6 +97,9 @@ class RankConfig:
     veto_weak_trend_high_vol: bool = True
     veto_trend_labels: Tuple[str, ...] = ("WEAK",)
     veto_vol_bands: Tuple[str, ...] = ("HIGH", "EXTREME")
+    # Executor feedback (brief 16 §27): subtract expected round-trip slippage from EV.
+    # env RANK_INCLUDE_SLIPPAGE (1 / 0).
+    include_slippage: bool = True
     # R14 portfolio filter
     max_per_sector: int = 1
     # R15 reasons / warnings thresholds

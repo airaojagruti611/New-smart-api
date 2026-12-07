@@ -4,10 +4,13 @@ Phase 2 — label every Phase 1 entry and compare exit rules on the same premium
   python phase2_labels.py
   python phase2_labels.py --hold-min 60 --half-spread 0.5 --base SL15_T10
   python phase2_labels.py --workers 4                      # stocks in parallel (default CPU-1)
+  python phase2_labels.py --no-adaptive                    # skip the live adaptive-TSL replay (faster)
   python phase2_labels.py --policies "A:15:10:0;B:10:12:0;C:20:-:0:40"   # name:sl:trail:activate[:target]
+  python phase2_labels.py --no-profit-lock                 # leave out the PROFIT_LOCK (lock + runner) rule
 
 Reads  data/setups/symbol=X/{setups,paths}.parquet   (Phase 1)
-Writes data/labels/parts/symbol=X/                    per-stock labels + exit results (resumable)
+Writes data/labels/parts/symbol=X/                    per-stock labels + exit results + prob labels
+                                                      (Module 20 §4, for phase2b_exit_learning.py; resumable)
        data/labels/labels.parquet                     one row per entry: features + outcomes
        reports/phase2_exit_policies.md / .csv         every rule vs the base rule, with
                                                       chronological holdout + walk-forward verdicts
@@ -24,8 +27,9 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 import pandas as pd
 
 from lab import live_code
-from lab.labels import (BASE_POLICY, label_symbol, load_lots, load_rates, parse, policy_report,
-                        results_frame, results_from_frame)
+from lab.adaptive import ADAPTIVE_POLICIES
+from lab.labels import (BASE_POLICY, EXTRA_POLICIES, LIVE_POLICY, label_symbol, load_lots, load_rates, parse,
+                        policy_report, prob_frame, results_frame, results_from_frame)
 from curate_fyers import md_table
 
 SETUPS = live_code.DATA_DIR / "setups"
@@ -41,18 +45,27 @@ def _sig(d, settings: str) -> str:
 
 
 def label_one(sym: str, policies_raw, base: str, hold_min: float, half_spread: float, lot: int,
-              force: bool) -> dict:
+              force: bool, adaptive: bool = True, profit_lock: bool = True) -> dict:
     """One stock: label its entries and save labels + slim exit results under data/labels/parts/."""
     d = SETUPS / f"symbol={sym}"
     out = PARTS / f"symbol={sym}"
-    sig = _sig(d, f"{policies_raw}|{base}|{hold_min}|{half_spread}|{lot}")
+    ctx_file = d / "context.parquet"
+    use_adaptive = adaptive and ctx_file.exists()
+    extra = EXTRA_POLICIES if profit_lock else ()
+    sig = _sig(d, f"{policies_raw}|{base}|{hold_min}|{half_spread}|{lot}|adaptive={use_adaptive}|"
+                  f"extra={[p.to_dict() for p in extra]}|prob=v1")
     done = out / "done.json"
-    if not force and done.exists() and json.loads(done.read_text(encoding="utf-8")).get("sig") == sig:
+    if not force and done.exists() and json.loads(done.read_text(encoding="utf-8")).get("sig") == sig \
+            and (out / "prob.parquet").exists():
         return {"symbol": sym, "status": "unchanged", "rows": json.loads(done.read_text(encoding="utf-8")).get("rows", 0)}
+    prob: list = []
     lab, res = label_symbol(pd.read_parquet(d / "setups.parquet"), pd.read_parquet(d / "paths.parquet"),
-                            parse(policies_raw), lot, load_rates(), hold_min, half_spread, base)
+                            parse(policies_raw), lot, load_rates(), hold_min, half_spread, base,
+                            adaptive=ADAPTIVE_POLICIES if use_adaptive else (),
+                            context=pd.read_parquet(ctx_file) if ctx_file.exists() else None,
+                            extra=extra, prob_rows=prob)
     out.mkdir(parents=True, exist_ok=True)
-    for name, df in (("labels", lab), ("results", results_frame(res))):
+    for name, df in (("labels", lab), ("results", results_frame(res)), ("prob", prob_frame(prob))):
         tmp = out / f"{name}.tmp"
         df.to_parquet(tmp, index=False)
         tmp.replace(out / f"{name}.parquet")
@@ -70,6 +83,9 @@ def main() -> int:
     ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 1),
                     help="stocks labelled in parallel (default: CPU count - 1)")
     ap.add_argument("--force", action="store_true", help="relabel stocks already done with the same settings")
+    ap.add_argument("--no-adaptive", action="store_true",
+                    help="skip the live adaptive trailing-stop replay (ADAPTIVE_TSL / _V2); faster")
+    ap.add_argument("--no-profit-lock", action="store_true", help="leave out the PROFIT_LOCK rule")
     a = ap.parse_args()
     policies = parse(a.policies)
     if a.base not in {p.name for p in policies}:
@@ -93,7 +109,8 @@ def main() -> int:
         return 2
     failed = []
     with ProcessPoolExecutor(max_workers=max(1, a.workers)) as ex:
-        futs = {ex.submit(label_one, s, a.policies, a.base, a.hold_min, a.half_spread, lots[s], a.force): s
+        futs = {ex.submit(label_one, s, a.policies, a.base, a.hold_min, a.half_spread, lots[s], a.force,
+                          not a.no_adaptive, not a.no_profit_lock): s
                 for s in syms}
         for f in as_completed(futs):
             try:
@@ -113,6 +130,8 @@ def main() -> int:
     labels.to_parquet(OUT / "labels.parquet", index=False)
     (OUT / "labels_meta.json").write_text(json.dumps({
         "base_policy": a.base, "policies": [p.to_dict() for p in policies], "hold_min": a.hold_min,
+        "adaptive_rules": [] if a.no_adaptive else [p.to_dict() for p in ADAPTIVE_POLICIES],
+        "extra_rules": [] if a.no_profit_lock else [p.to_dict() for p in EXTRA_POLICIES],
         "half_spread_pct": a.half_spread, "rows": len(labels), "symbols": len(parts),
         "symbols_without_lot_size": missing_lot, "symbols_failed": failed}, indent=1), encoding="utf-8")
 
@@ -122,6 +141,15 @@ def main() -> int:
         dfs = [x for x in dfs if not x.empty]
         return results_from_frame(pd.concat(dfs, ignore_index=True)) if dfs else []
 
+    if not a.no_profit_lock:
+        policies = list(policies) + list(EXTRA_POLICIES)
+    live_ok = False
+    if not a.no_adaptive and all((SETUPS / p.name / "context.parquet").exists() for p in parts):
+        policies = list(policies) + list(ADAPTIVE_POLICIES)
+        live_ok = True
+    elif not a.no_adaptive:
+        print("note: some stocks have no context.parquet (replayed by an older Phase 1): adaptive rules left out "
+              "of the comparison. Re-run phase1.py to add them.")
     table, vals = policy_report([], policies, a.base, loader=load_policy)
     REPORTS.mkdir(parents=True, exist_ok=True)
     table.to_csv(REPORTS / "phase2_exit_policies.csv", index=False)
@@ -133,6 +161,12 @@ def main() -> int:
              "## All rules (all entries, ATM-2..ATM+2)", "", md_table(table.drop(columns=["rule"])), "",
              "## Each rule vs the base rule on UNSEEN later trades (last 30 %) + walk-forward", ""]
     lines += [f"- {v['text']}" for v in vals]
+    if live_ok:
+        _, vals_live = policy_report([], policies, LIVE_POLICY, loader=load_policy)
+        lines += ["", f"## Each rule vs what runs LIVE today ({LIVE_POLICY}), unseen later trades + walk-forward",
+                  "", "Per setup type and market condition, with a locked final test period: "
+                  "`phase2b_exit_learning.py` (reports/phase2b_exit_learning.md).", ""]
+        lines += [f"- {v['text']}" for v in vals_live]
     lines += ["", "## Rule definitions", ""] + [f"- **{p.name}**: {p.describe()}" for p in policies]
     lines += ["", "## Base-rule outcome by strike offset (ATM = 0, + = OTM)", "",
               md_table(labels.groupby("strike_offset").agg(n=("y_win", "size"), win_rate=("y_win", "mean"),

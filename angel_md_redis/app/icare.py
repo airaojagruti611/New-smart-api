@@ -110,7 +110,7 @@ from app.correlation_risk import CorrelationConfig, correlation_room
 from app.order_executor.charges import ChargeRates, load_rates
 from app.order_executor.charges import charges as leg_charges
 from app.risk_management import (
-    RiskLotConfig, VolSizingConfig, capital_shortfall, classify_vol_regime, entry_exit_charges_per_lot,
+    RiskLotConfig, VolSizingConfig, capital_shortfall, classify_vol_regime, deploy_budget, entry_exit_charges_per_lot,
     time_multiplier, trade_risk_budget, vol_multiplier,
 )
 from app.risk_management import risk_per_lot as spec_risk_per_lot
@@ -469,15 +469,10 @@ def _floor_lots(numer: float, per_lot: float) -> int:
 
 
 def deployable_budget(capital: float, available: float, cfg: ICAREConfig) -> tuple[float, float]:
-    """
-    Spec §18.3 (reserve, B_new). reserve = total capital x reserve_pct (a share of TOTAL capital, so it
-    does not shrink as money is deployed); C_deploy = max(0, available - reserve);
-    B_new = min(C_deploy, available x u_max_pct). `available` is already net of pending reservations.
-    """
-    cap, avail = max(capital, 0.0), max(available, 0.0)
-    reserve = cap * max(cfg.reserve_pct, 0.0) / 100.0
-    c_deploy = max(0.0, avail - reserve)
-    return reserve, min(c_deploy, avail * max(cfg.u_max_pct, 0.0) / 100.0)
+    """Spec §18.3 (reserve, B_new) — the shared rule in app/risk_management.deploy_budget, also
+    used by the Capital Allocation Engine. `available` is already net of pending reservations."""
+    reserve, _c_deploy, b_new = deploy_budget(capital, available, cfg.reserve_pct, cfg.u_max_pct)
+    return reserve, b_new
 
 
 def margin_per_lot(premium: float, lot: float, cfg: ICAREConfig) -> float:

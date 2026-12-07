@@ -51,7 +51,7 @@ import json
 import os
 import sys
 import time
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import redis
 
@@ -59,6 +59,7 @@ from app.broker_account import paper_snapshot
 from app.config import load_symbols
 from app.freshness import env_ms, is_stale_message
 from app.logging_setup import setup_logger
+from app.market_vol import load_vol_regime
 from app.option_pricing import IST
 from app.order_executor import state as S
 from app.order_executor.broker import AngelBroker, LiveGate, PaperBroker, RateBucket
@@ -99,6 +100,7 @@ SEQ_PREFIX = "md:exec:seq:"
 BIDASK_PREFIX = os.getenv("BIDASK_LATEST_PREFIX", "md:bidask:latest:")
 SLIPPAGE_CALIB_PREFIX = os.getenv("SLIPPAGE_CALIB_PREFIX", "md:slippage:calib:")
 SLIPPAGE_STATS_PREFIX = os.getenv("SLIPPAGE_CALIB_STATS_PREFIX", "md:slippage:calib:stats:")
+SLIPPAGE_INPUT_CACHE_MS = int(float(os.getenv("EXEC_SLIPPAGE_INPUT_CACHE_SEC", "30")) * 1000)
 ACCOUNT_KEY = os.getenv("ACCOUNT_LATEST_KEY", "md:account:latest")
 POSITION_OPEN_PREFIX = os.getenv("POSITION_OPEN_PREFIX", "md:position:open:")
 KILL_SWITCH_KEY = os.getenv("KILL_SWITCH_KEY", "md:control:kill_switch")
@@ -192,6 +194,15 @@ class ExecutorRunner:
                 out.append(doc)
         return out
 
+    def slippage_inputs(self, now_ms: int) -> Tuple[Dict[str, dict], str]:
+        """(calibration map, market vol regime) for the slippage gate and its re-checks, cached
+        SLIPPAGE_INPUT_CACHE_MS so a working order does not scan Redis on every tick."""
+        cached = getattr(self, "_slip_cache", None)
+        if cached is None or now_ms - cached[0] > SLIPPAGE_INPUT_CACHE_MS or now_ms < cached[0]:
+            cached = (now_ms, self.slippage_calib(), load_vol_regime(self.r, now_ms))
+            self._slip_cache = cached
+        return cached[1], cached[2]
+
     def slippage_calib(self) -> Dict[str, dict]:
         """bucket -> md:slippage:calib:{bucket} (run_slippage_estimator's recalibration), for the slippage gate."""
         out: Dict[str, dict] = {}
@@ -229,6 +240,7 @@ class ExecutorRunner:
             inflight = [f for t, o in self.states.items() if o.status not in S.TERMINAL or t == st.trade_id
                         for f in o.fills]
             margin -= unreflected_fill_value(inflight, int(safe_float(account.get("ts_ms")) or 0), live)
+        slip = self.slippage_inputs(now_ms) if self.cfg.slippage_gate_mode != "off" else None
         return Context(
             hhmm=now.strftime("%H:%M"),
             kill_switch=str(self.r.get(KILL_SWITCH_KEY) or "").strip() == "1",
@@ -238,9 +250,9 @@ class ExecutorRunner:
             underlying_busy=any(str(p.get("symbol") or "").upper() == cmd["symbol"] for p in positions)
             or cmd["symbol"] in others.values(),
             funds_stale=funds_stale,
-            # only sizing (before the first order) uses it; skip the scan once the trade is working
-            slippage_calib=(self.slippage_calib() if st.status == S.RECEIVED and self.cfg.slippage_gate_mode != "off"
-                            else None),
+            # sizing and the re-checks before every re-price / later slice (cached, see slippage_inputs)
+            slippage_calib=slip[0] if slip else None,
+            vol_regime=slip[1] if slip else "",
         )
 
     # ── loop ──

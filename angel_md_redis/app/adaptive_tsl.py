@@ -26,6 +26,16 @@ only a signal that goes back through ICARE (T10).
   Step 8  evaluate_reentry()   all 7 mandatory checks; missing data = fail (T9)
           cooldown / max re-entries / BLOCKED (T11)
 
+V2 additions (TSL_V2_MODE: shadow = computed + recorded only; active = applied):
+  market_regime()    NEWS_DRIVEN / VOLATILE / SIDEWAYS / STRONG_TRENDING / TRENDING from India VIX
+                     (level + day change), a shock 1m bar (range >= N x ATR), market breadth and trend.
+                     There is no news feed: NEWS_DRIVEN means "moves like news" (shock), not a headline.
+  IV level           volatility uses the IV LEVEL as well as the IV change.
+  structure_stop()   the stop may be raised to the option price that corresponds to the underlying
+                     falling just through its nearest support (swing low, pivot or Fibonacci level;
+                     mirrored for PUTs), mapped through delta. Tighten-only, with minimum room.
+  is_new_setup()     a block after two failed re-entries also clears on a completely new setup.
+
 Missing inputs are None. For exit confirmation a missing input CONFIRMS the
 exit (fail-safe to flat); for re-entry it FAILS the check (fail-safe to flat).
 
@@ -108,6 +118,17 @@ class TSLConfig:
     watch_min: float = 60.0
     pending_ack_sec: float = 30.0
     retry_sec: float = 60.0
+    # V2 (regime, IV level, market structure)
+    v2_active: bool = False               # TSL_V2_MODE=active applies V2; shadow only records it
+    iv_lo: float = 15.0                   # IV level (%) at score 0
+    iv_hi: float = 60.0                   # IV level (%) at score 100
+    vix_volatile: float = 20.0            # India VIX at/above -> VOLATILE
+    vix_shock_pct: float = 8.0            # India VIX up this % on the day -> NEWS_DRIVEN
+    shock_bar_atr: float = 3.0            # last 1m bar range >= this x ATR -> NEWS_DRIVEN
+    range_news: Tuple[float, float] = (15.0, 20.0)
+    strong_trend_tighten: float = 0.5     # STRONG_TRENDING: position inside the strong range x this (tighter)
+    structure_buffer_pct: float = 0.10    # level is "broken" this % beyond it (underlying)
+    structure_min_room_pct: float = 3.0   # structure stop at least this % below the bid
 
 
 def _clip(v: float, lo: float = 0.0, hi: float = 100.0) -> float:
@@ -176,6 +197,12 @@ class Snapshot:
     fib: Dict[str, float] = field(default_factory=dict)
     probability: Optional[float] = None          # recomputed now (re-entry only)
     eod: bool = False
+    # V2 inputs
+    iv: Optional[float] = None                   # contract implied volatility LEVEL, percent
+    vix: Optional[float] = None                  # India VIX
+    vix_change_pct: Optional[float] = None       # India VIX change vs previous close, percent
+    bar_range_pct: Optional[float] = None        # last completed underlying 1m bar (h - l) / c, percent
+    breadth: Optional[str] = None                # market breadth regime BULLISH / BEARISH / NEUTRAL
 
 
 # ── Step 1: volatility ─────────────────────────────────────────────────
@@ -187,10 +214,15 @@ def gamma_component(gamma: Optional[float], spot: Optional[float], cfg: TSLConfi
     return _lin(abs(gamma) * spot * 0.01, 0.0, cfg.gamma_shift_hi)
 
 
-def volatility_score(snap: Snapshot, cfg: TSLConfig) -> Tuple[Optional[float], str, Dict[str, Optional[float]], List[str]]:
+def volatility_score(snap: Snapshot, cfg: TSLConfig,
+                     use_iv_level: bool = False) -> Tuple[Optional[float], str, Dict[str, Optional[float]], List[str]]:
     iv = None
     if snap.iv_change_pct is not None:
         iv = round(_clip(50.0 + snap.iv_change_pct / cfg.iv_change_span_pct * 50.0), 4)
+    if use_iv_level:
+        level = _lin(snap.iv, cfg.iv_lo, cfg.iv_hi)
+        parts = [x for x in (level, iv) if x is not None]
+        iv = round(sum(parts) / len(parts), 4) if parts else None
     dte = None
     if snap.dte is not None:
         dte = round(_clip((1.0 - max(snap.dte, 0) / cfg.dte_hi) * 100.0), 4)
@@ -251,6 +283,34 @@ def trend_strength(snap: Snapshot, side: str, cfg: TSLConfig) -> Tuple[Optional[
     return score, trend_label(score), comps, missing
 
 
+# ── Market regime (V2) ─────────────────────────────────────────────────
+
+NEWS_DRIVEN = "NEWS_DRIVEN"
+VOLATILE = "VOLATILE"
+SIDEWAYS = "SIDEWAYS"
+STRONG_TRENDING = "STRONG_TRENDING"
+TRENDING = "TRENDING"
+
+
+def market_regime(snap: Snapshot, side: str, trend: str, cfg: TSLConfig) -> Tuple[str, List[str]]:
+    """(regime, reasons). First match wins: NEWS_DRIVEN > VOLATILE > SIDEWAYS > STRONG_TRENDING > TRENDING."""
+    why: List[str] = []
+    if snap.vix_change_pct is not None and snap.vix_change_pct >= cfg.vix_shock_pct:
+        why.append(f"VIX_JUMP:{snap.vix_change_pct:g}%")
+    if snap.bar_range_pct is not None and snap.atr_pct and snap.bar_range_pct >= cfg.shock_bar_atr * snap.atr_pct:
+        why.append(f"SHOCK_BAR:{snap.bar_range_pct / snap.atr_pct:.1f}xATR")
+    if why:
+        return NEWS_DRIVEN, why
+    if snap.vix is not None and snap.vix >= cfg.vix_volatile:
+        return VOLATILE, [f"VIX:{snap.vix:g}"]
+    if snap.sideways:
+        return SIDEWAYS, ["EM_AND_BREADTH_NEUTRAL"]
+    aligned = "BULLISH" if normalize_side(side) == "CE" else "BEARISH"
+    if trend in ("STRONG", "EXPLOSIVE") and (snap.breadth or "").strip().upper() == aligned:
+        return STRONG_TRENDING, [f"TREND:{trend}", f"BREADTH:{aligned}"]
+    return TRENDING, []
+
+
 # ── Step 3: dynamic TSL % ──────────────────────────────────────────────
 
 def _pick(rng: Tuple[float, float], t: float) -> float:
@@ -260,18 +320,30 @@ def _pick(rng: Tuple[float, float], t: float) -> float:
 
 def select_tsl_pct(
     trend: str, vol: Optional[float], vol_band: str, dte: Optional[int], gamma_comp: Optional[float],
-    sideways: bool, cfg: TSLConfig,
+    sideways: bool, cfg: TSLConfig, regime: Optional[str] = None,
 ) -> Tuple[float, str]:
-    """(trailing %, rule name). First match wins (T6). Unknown volatility = mid of range."""
+    """(trailing %, rule name). First match wins (T6). Unknown volatility = mid of range.
+    `regime` (V2): NEWS_DRIVEN uses its own wide range, VOLATILE counts as high volatility,
+    STRONG_TRENDING picks the tighter half of the strong-trend range. None = V1 behaviour."""
     v = 50.0 if vol is None else vol
     if dte == 0 and gamma_comp is not None and gamma_comp >= cfg.gamma_explosion_min:
         return _pick(cfg.range_gamma, v / 100.0), "GAMMA_EXPLOSION"
+    if regime == NEWS_DRIVEN:
+        return _pick(cfg.range_news, v / 100.0), "NEWS_DRIVEN"
     if dte == 0:
         return _pick(cfg.range_expiry, v / 100.0), "EXPIRY_DAY"
+    if regime == VOLATILE:
+        v, vol_band = max(v, cfg.vol_high_min), "HIGH"
     if not sideways and trend in ("STRONG", "EXPLOSIVE"):
         if vol_band == "LOW":
-            return _pick(cfg.range_strong_low_vol, v / cfg.vol_low_max), "STRONG_LOW_VOL"
-        return _pick(cfg.range_strong_high_vol, (v - cfg.vol_low_max) / (100.0 - cfg.vol_low_max)), "STRONG_HIGH_VOL"
+            t = v / cfg.vol_low_max
+            if regime == STRONG_TRENDING:
+                return _pick(cfg.range_strong_low_vol, t * cfg.strong_trend_tighten), "STRONG_TRENDING_LOW_VOL"
+            return _pick(cfg.range_strong_low_vol, t), "STRONG_LOW_VOL"
+        t = (v - cfg.vol_low_max) / (100.0 - cfg.vol_low_max)
+        if regime == STRONG_TRENDING:
+            return _pick(cfg.range_strong_high_vol, t * cfg.strong_trend_tighten), "STRONG_TRENDING_HIGH_VOL"
+        return _pick(cfg.range_strong_high_vol, t), "STRONG_HIGH_VOL"
     if not sideways and trend == "MODERATE":
         return _pick(cfg.range_moderate, v / 100.0), "MODERATE"
     return _pick(cfg.range_weak, v / 100.0), "SIDEWAYS" if sideways else "WEAK"
@@ -285,6 +357,46 @@ def apply_profit_tiers(pct: float, peak_r: Optional[float], cfg: TSLConfig) -> f
     if peak_r >= cfg.tier2_r:
         return round(pct * cfg.tier2_mult, 4)
     return pct
+
+
+# ── Market structure stop (V2) ─────────────────────────────────────────
+
+def structure_levels(snap: Snapshot, side: str) -> List[Tuple[str, float]]:
+    """Support levels below spot (CE) / resistance above spot (PE), nearest first."""
+    if not snap.spot:
+        return []
+    cand: List[Tuple[str, float]] = []
+    ce = normalize_side(side) == "CE"
+    swing = snap.und_swing_low if ce else snap.und_swing_high
+    if swing is not None:
+        cand.append(("SWING_LOW" if ce else "SWING_HIGH", float(swing)))
+    cand += [(f"PIVOT_{k}", float(v)) for k, v in snap.pivots.items() if v is not None]
+    cand += [(f"FIB_{k}", float(v)) for k, v in snap.fib.items() if v is not None]
+    side_ok = [(n, lv) for n, lv in cand if (lv < snap.spot if ce else lv > snap.spot)]
+    return sorted(side_ok, key=lambda x: abs(snap.spot - x[1]))
+
+
+def structure_stop(bid: Optional[float], snap: Snapshot, side: str,
+                   cfg: TSLConfig) -> Tuple[Optional[float], Optional[str], Optional[float]]:
+    """
+    (premium stop, level name, level) for the nearest level the underlying must break to
+    invalidate the trade: premium = bid - |delta| x (distance from spot to the level + buffer).
+    Levels leaving less than structure_min_room_pct of room under the bid are skipped (noise).
+    """
+    if not bid or bid <= 0 or snap.delta is None or not snap.spot:
+        return None, None, None
+    d = abs(snap.delta)
+    if d <= 0:
+        return None, None, None
+    for name, level in structure_levels(snap, side):
+        broken = level * (1.0 - cfg.structure_buffer_pct / 100.0) if normalize_side(side) == "CE" \
+            else level * (1.0 + cfg.structure_buffer_pct / 100.0)
+        prem = bid - d * abs(snap.spot - broken)
+        if prem <= 0:
+            return None, None, None          # nearest usable level is already beyond the premium
+        if prem <= bid * (1.0 - cfg.structure_min_room_pct / 100.0):
+            return round(prem, 4), name, round(level, 4)
+    return None, None, None
 
 
 # ── Trade state ────────────────────────────────────────────────────────
@@ -317,6 +429,15 @@ class TradeState:
     exit_ts_ms: Optional[int] = None
     premium_bars: List[dict] = field(default_factory=list)
     ema_gaps: List[list] = field(default_factory=list)   # [[bar_ts_ms, gap], ...]
+    # V2 computed alongside (its own ratchet), applied only when cfg.v2_active
+    v2_tsl_pct: Optional[float] = None
+    v2_rule: str = ""
+    v2_stop: Optional[float] = None
+    v2_activated: bool = False
+    v1_tsl_pct: Optional[float] = None       # V1 kept alongside when V2 is applied
+    v1_rule: str = ""
+    v1_stop: Optional[float] = None
+    v1_activated: bool = False
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -341,6 +462,26 @@ def new_trade(
         initial_sl=initial_sl, entry_ts_ms=entry_ts_ms, time_stop_ms=time_stop_ms, virtual=virtual,
         entry_direction_score=entry_direction_score, highest=entry_premium, stop=initial_sl,
     )
+
+
+def _ratchet(st: "TradeState", highest: float, peak_r: Optional[float], pct: float, rule: str,
+             prev: Tuple[Optional[float], str, Optional[float], bool], structure: Optional[float],
+             cfg: TSLConfig) -> Tuple[float, str, bool, float]:
+    """(pct, rule, activated, stop) after the never-widen / never-lower ratchet. `structure` may
+    only raise an activated stop (and never above the trail's own breakeven rules' meaning)."""
+    prev_pct, prev_rule, prev_stop, prev_act = prev
+    if prev_pct is not None and pct > prev_pct:
+        pct, rule = prev_pct, prev_rule              # never widen
+    activated = bool(prev_act) or highest >= st.entry_premium * (1.0 + pct / 100.0)
+    stop = max(prev_stop if prev_stop is not None else st.initial_sl, st.initial_sl)
+    if activated:
+        candidate = highest * (1.0 - pct / 100.0)
+        if peak_r is not None and peak_r >= cfg.tier_breakeven_r:
+            candidate = max(candidate, st.entry_premium)
+        if structure is not None:
+            candidate = max(candidate, structure)
+        stop = max(stop, candidate)
+    return pct, rule, activated, round(stop, 4)
 
 
 def r_multiple(st: TradeState, price: Optional[float]) -> Optional[float]:
@@ -474,28 +615,42 @@ def manage(st: TradeState, snap: Snapshot, cfg: TSLConfig) -> TickResult:
 
     vol, vol_band, _vc, vol_missing = volatility_score(snap, cfg)
     trend_score, trend, _tc, trend_missing = trend_strength(snap, st.side, cfg)
-    pct, rule = select_tsl_pct(
-        trend, vol, vol_band, snap.dte, gamma_component(snap.gamma, snap.spot, cfg), snap.sideways, cfg
-    )
     peak_r = r_multiple(st, highest)
-    pct = apply_profit_tiers(pct, peak_r, cfg)
-    if st.tsl_pct is not None and pct > st.tsl_pct:
-        pct, rule = st.tsl_pct, st.tsl_rule          # never widen
-    activated = st.activated or highest >= st.entry_premium * (1.0 + pct / 100.0)
+    gcomp = gamma_component(snap.gamma, snap.spot, cfg)
 
-    stop = max(st.stop if st.stop is not None else st.initial_sl, st.initial_sl)
-    if activated:
-        candidate = highest * (1.0 - pct / 100.0)
-        if peak_r is not None and peak_r >= cfg.tier_breakeven_r:
-            candidate = max(candidate, st.entry_premium)
-        stop = max(stop, candidate)
-    stop = round(stop, 4)
+    # V1 (the original table) and V2 (regime + IV level + structure), each with its own ratchet
+    pct1, rule1 = select_tsl_pct(trend, vol, vol_band, snap.dte, gcomp, snap.sideways, cfg)
+    prev1 = (st.tsl_pct, st.tsl_rule, st.stop, st.activated) if not cfg.v2_active else \
+        (st.v1_tsl_pct, st.v1_rule, st.v1_stop, st.v1_activated)
+    pct1, rule1, act1, stop1 = _ratchet(st, highest, peak_r, apply_profit_tiers(pct1, peak_r, cfg), rule1,
+                                        prev1, None, cfg)
 
+    vol2, vol_band2, _v2c, _v2m = volatility_score(snap, cfg, use_iv_level=True)
+    regime, regime_why = market_regime(snap, st.side, trend, cfg)
+    pct2, rule2 = select_tsl_pct(trend, vol2, vol_band2, snap.dte, gcomp, snap.sideways, cfg, regime=regime)
+    s_stop, s_name, s_level = structure_stop(bid, snap, st.side, cfg)
+    prev2 = (st.tsl_pct, st.tsl_rule, st.stop, st.activated) if cfg.v2_active else \
+        (st.v2_tsl_pct, st.v2_rule, st.v2_stop, st.v2_activated)
+    pct2, rule2, act2, stop2 = _ratchet(st, highest, peak_r, apply_profit_tiers(pct2, peak_r, cfg), rule2,
+                                        prev2, s_stop, cfg)
+
+    if cfg.v2_active:
+        pct, rule, activated, stop = pct2, rule2, act2, stop2
+        st = replace(st, v1_tsl_pct=pct1, v1_rule=rule1, v1_stop=stop1, v1_activated=act1)
+    else:
+        pct, rule, activated, stop = pct1, rule1, act1, stop1
+        st = replace(st, v2_tsl_pct=pct2, v2_rule=rule2, v2_stop=stop2, v2_activated=act2)
     st = replace(st, premium_bars=bars, highest=round(highest, 4), tsl_pct=pct, tsl_rule=rule,
                  activated=activated, stop=stop)
     flags = [f"VOL_MISSING:{k}" for k in vol_missing] + [f"TREND_MISSING:{k}" for k in trend_missing]
     diag = {"volatility_score": vol, "volatility_band": vol_band, "trend_score": trend_score,
-            "trend_strength": trend, "r_multiple": r_multiple(st, bid), "peak_r": peak_r}
+            "trend_strength": trend, "r_multiple": r_multiple(st, bid), "peak_r": peak_r,
+            "v2_mode": "active" if cfg.v2_active else "shadow", "market_regime": regime,
+            "regime_reasons": regime_why, "v2_volatility_score": vol2,
+            "v2_tsl_pct": pct2, "v2_rule": rule2, "v2_stop": stop2, "v2_activated": act2,
+            "v2_would_exit": bool(act2 and bid is not None and bid <= stop2),
+            "v1_tsl_pct": pct1, "v1_rule": rule1, "v1_stop": stop1,
+            "structure_stop": s_stop, "structure_level_name": s_name, "structure_level": s_level}
 
     # Virtual (shadow re-entry) trades also need the journal's exits.
     if st.virtual and bid is not None and bid <= st.initial_sl and not activated:
@@ -582,6 +737,7 @@ class Chain:
     hold_ms: int
     band_floor: float
     original_lots: int = 0
+    setup_level: str = ""                 # pivot level of the original setup (R1, S1, ...) for unblocking
     state: str = IN_TRADE
     active_trade_id: str = ""
     reentries_used: int = 0
@@ -727,6 +883,30 @@ def revert_pending(chain: Chain, now_ms: int, cfg: TSLConfig) -> Chain:
     """ICARE did not approve the re-entry: the attempt does not count; wait and retry."""
     return replace(chain, state=WAITING, reentries_used=max(chain.reentries_used - 1, 0),
                    pending_since_ms=None, retry_after_ms=now_ms + int(cfg.retry_sec * 1000))
+
+
+def is_new_setup(block: dict, signal: dict, now_ms: int) -> Tuple[bool, str]:
+    """
+    A block after two failed re-entries lasts "until a completely new setup": a fresh entry
+    signal (not a re-entry) for the same symbol + side, generated AFTER the block, that
+    breaks a DIFFERENT pivot level than the blocked chain's setup.
+    (Supertrend flipping and end of day also clear the block — maintained by the engine.)
+    """
+    if str(signal.get("reentry") or "") == "1":
+        return False, "REENTRY_SIGNAL"
+    try:
+        sig_ts = int(float(signal.get("entry_bar_ts_ms") or signal.get("signal_ts_ms") or now_ms))
+    except (TypeError, ValueError):
+        sig_ts = now_ms
+    if sig_ts <= int(block.get("ts_ms") or 0):
+        return False, "SIGNAL_BEFORE_BLOCK"
+    old = str(block.get("level") or "").strip().upper()
+    new = str(signal.get("entry_level") or "").strip().upper()
+    if not new:
+        return False, "NO_LEVEL"
+    if old and new == old:
+        return False, "SAME_LEVEL"
+    return True, f"NEW_LEVEL:{old or '?'}->{new}"
 
 
 def exit_output(chain: Chain) -> dict:

@@ -243,6 +243,21 @@ TSL_COOLDOWN_MIN=10
 TSL_HARD_BREACH_PCT=3        # exit without confirmation this far below the trailing stop
 TSL_CONFIRM_MAX_SEC=60       # or after this long below it
 TSL_RANGE_STRONG_LOW_VOL=4,6 # trail % ranges (also _STRONG_HIGH_VOL, _MODERATE, _WEAK, _EXPIRY, _GAMMA)
+TSL_V2_MODE=shadow           # Module 18 V2: market regime (NEWS_DRIVEN from a VIX jump or a shock bar,
+                             # VOLATILE from India VIX, STRONG_TRENDING from breadth + trend), IV LEVEL in
+                             # the volatility score, and a market-structure stop (nearest swing / pivot /
+                             # Fibonacci level mapped to the premium through delta; tighten-only).
+                             # shadow = published as v2_* fields next to the live stop; active = applied
+                             # (V1 kept as v1_* fields). Compare ADAPTIVE_TSL vs ADAPTIVE_TSL_V2 in the
+                             # Fyers backtest (reports/phase2_exit_policies.md) before switching.
+TSL_VIX_VOLATILE=20          # V2: India VIX at/above -> VOLATILE (trail % treated as high volatility)
+TSL_VIX_SHOCK_PCT=8          # V2: VIX up this % on the day -> NEWS_DRIVEN (no news feed: shock proxy)
+TSL_SHOCK_BAR_ATR=3          # V2: last 1-min bar range >= this x ATR -> NEWS_DRIVEN
+TSL_RANGE_NEWS=15,20         # V2: trail % range while NEWS_DRIVEN
+TSL_IV_LO=15 / TSL_IV_HI=60  # V2: IV level (%) mapped to volatility 0..100
+TSL_STRUCTURE_MIN_ROOM_PCT=3 # V2: a structure level closer than this to the bid is skipped (noise)
+                             # Block after 2 failed re-entries also clears on a NEW setup: a fresh entry
+                             # on a different pivot level after the block (ICARE removes the block).
 EXEC_MODE=shadow             # Module 14: shadow = simulate execution, journal opens at the ask as before;
                              # paper = journal opens from md:exec:fill (actual simulated fill / lots);
                              # live = REAL orders, refused unless EXEC_LIVE_ENABLED=1 + EXEC_STATIC_IP matches

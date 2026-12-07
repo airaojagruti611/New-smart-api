@@ -68,6 +68,7 @@ class RunnerBreadthTest(unittest.TestCase):
         self.assertIn("breadth_fail(BEARISH)", out[0]["reason"])
         self.assertEqual(out[0]["market_breadth"], "BEARISH")
         self.assertEqual(SYM, out[0]["symbol"])
+        t.doCleanups()
 
 
 if __name__ == "__main__":

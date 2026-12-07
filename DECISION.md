@@ -4,7 +4,7 @@ Status: **ACCEPTED** with defaults (Q1–Q6) · P0–P8 ✅ implemented (shadow 
 
 Addendum 2026-10-04: **Adaptive Trailing Stop Loss & Re-entry Engine** (Module 18) — **ACCEPTED** with defaults (T-Q1…T-Q7) · P9–P15 ✅ implemented (shadow mode default) · §5.
 
-Addendum 2026-10-04: **Trade Ranking Engine** (Module 13) — **ACCEPTED** with defaults (R-Q1…R-Q8) · P16–P21 ✅ implemented, P22 ✅ except the live-Redis run / archive replay (shadow mode default) · §6.
+Addendum 2026-10-04: **Trade Ranking Engine** (Module 13) — **ACCEPTED** with defaults (R-Q1…R-Q8) · P16–P21 ✅ implemented, P22 ✅ (real-Redis run 2026-12-07; archive replay impossible, no md:probability archive) (shadow mode default) · §6.
 
 Addendum 2026-10-04: **Order Executor / Trade Entry Engine** (Module 14) — **ACCEPTED**, scope: shadow + paper now, live code disabled (X-Q1), live blocked until a static IP is registered (X-Q11); X-Q2…X-Q10 defaults accepted; checked against the 2026 SEBI / NSE / Angel One rules (§7.6) · P23–P28 ✅ implemented, P29 ◐ (live adapter + gates done and disabled; order WebSocket, exit path E17 and the 1-lot live check still open), P30 ✅ except a live-Redis run (shadow mode default) · §7. Also **T14**: the trailing stop distance is a % of the current (highest) premium, not of the entry price · §5.2.
 
@@ -867,7 +867,7 @@ values; calibrated later from journal outcomes (R16), never auto-tuned live (D11
 | Daily loss | day PnL ≤ −`ICARE_DAILY_LOSS_LIMIT_PCT` | `md:account:latest` |
 | Exposure | open trades ≥ `ICARE_MAX_OPEN_TRADES` or portfolio risk ≥ limit | same env as ICARE |
 | Stale data | critical input stale | R6 → DATA_INSUFFICIENT |
-| Circuit | price within `RANK_CIRCUIT_BAND_PCT` (1 %) of circuit limit | **no source today** → flag `CIRCUIT_UNCHECKED`, gate inactive (R-Q6) |
+| Circuit | price within `RANK_CIRCUIT_BAND_PCT` (1 %) of either circuit limit | contract SNAP_QUOTE band via `md:bidask:latest:{TSYM}` (`ltp`, `upper_circuit`, `lower_circuit`; 2026-12-07). No band in the feed → flag `CIRCUIT_UNCHECKED`, gate passes |
 | Direction conflict | agreement < 50 % | R7 |
 | EV | EV ≤ 0 / below profile | R9 |
 
@@ -924,7 +924,7 @@ as the Module 13 view; P3 keeps writing the old zset until switch-over.
 | **P19** ✅ | Integration (only active mode changes behaviour): `ICARE_INPUT_STREAM`, CONDITIONAL cap; journal stores `rank_*` fields | `run_icare.py`, `app/icare.py`, `run_trade_journal.py`, their tests |
 | **P20** ✅ | Wiring: `run_all.sh/.ps1`, `stop_all.ps1`, layers archiver (`md:ranking`, `md:ranking:cycle`), `pipeline_health.py` (Module 13 → `md:ranking:rank`; Module 16 kill switch partial), Streamlit ranking table + kill-switch toggle, client Excel rows, RUN.md, spec index | existing files |
 | **P21** ✅ | Offline report: `learn_weights.py` "trade ranking" section | `learn_weights.py` |
-| **P22** ◐ | Verification: unit tests + end-to-end on Redis DB 15 with 3 simultaneous scripted candidates (one TAKE, one CORRELATED, one REJECT) and one all-reject cycle → NO_TRADE; replay 2026-09-21 archive in shadow mode | — |
+| **P22** ✅ | Verification: unit tests + end-to-end on Redis DB 15 with 3 simultaneous scripted candidates (one TAKE, one CORRELATED, one REJECT) and one all-reject cycle → NO_TRADE; replay 2026-09-21 archive in shadow mode | — |
 
 P16 is testable with no Redis; P18 gives shadow output; P19 is the only step
 that changes existing behaviour, and only with `RANK_MODE=active`.
@@ -1007,10 +1007,34 @@ functions on an **in-memory Redis** (the `md_redis` container was stopped and wa
 re-emitted next cycle), INFY CE 86.7 WATCH `CORRELATED_SECTOR`, RELIANCE PE REJECT
 `SPREAD_ABOVE_MAX`; ICARE APPROVED the emission with the probability decision intact; journal
 attached the ranking verdict; kill switch → NO_TRADE; stale quote → DATA_INSUFFICIENT; book expiry.
-**Not yet done:** a run on real Redis (DB 15) and the 2026-09-21 archive replay in shadow mode.
+**Real Redis (2026-12-07):** the same scenario plus slot release, circuit gate and kill switch passed on a
+throwaway `redis:7` DB 15 (the `md_redis` container does not start: corrupt
+`appendonly.aof.112.incr.aof`). The 2026-09-21 archive replay cannot be run: `data_lake` holds no
+`md_probability` / `md_strike_intel` partitions for any date.
 
-**Known limitation:** an emitted candidate keeps its sector / slot in the ranking until it leaves
-the book (120 s), even if ICARE rejects it — a same-sector runner-up waits up to 2 minutes.
+**Why `scanned=0` on 2026-12-04:** not a ranking fault. Entry trigger emitted no BUY in that session:
+Module 1 raised 27 BUY signals and every one failed `htf_fail` + `greeks_phase_fail` (23 also
+`oi_positioning_fail`), so SIE / Probability / Ranking received nothing.
+
+**Entry gates in shadow (2026-12-07, user approved):** `ENTRY_GATE_MODE=shadow` in `.env`. The five
+confirmation gates (`ENTRY_SHADOW_GATES`, default htf, volume, oi_positioning, greeks_phase, breadth) are still
+evaluated but only recorded: `md:entry:trigger` carries `gate_mode` and `gate_shadow` (the failures), `reason`
+= `shadow_call|…` / `shadow_put|…`. Module 1 (Supertrend + EMA + pivot break) is always enforced. HTF, OI and
+greeks phase still vote in Ranking's direction agreement (R7), so the decision moves to SIE / Probability /
+Ranking / ICARE instead of the entry trigger. `ENTRY_GATE_MODE=enforce` (code default) restores the old rule.
+
+**Slot release (2026-12-07, was a known limitation):** ICARE forwards `rank_candidate_id`; each cycle the
+runner reads `md:icare:latest:{SYM}` and an emitted candidate that ICARE REJECTED (matched by
+`rank_candidate_id`, or contract @ entry bar / `fallback_from` in shadow mode) is marked `released`:
+it stops holding its sector / slot and is never re-emitted for the same signal.
+
+**Circuit gate (2026-12-07):** `ws_producer` now writes the SNAP_QUOTE `upper/lower_circuit_limit` on option
+ticks too; `run_bidask_analyzer` carries them into `md:bidask:latest:{TSYM}`; each limit is checked on its
+own (near upper: nobody to buy from; near lower: nobody to exit to). Needs the producer / bid-ask
+analyzer restarted to take effect.
+
+**TSL activation = trail %** is deliberate: it is what Module 18 does (`adaptive_tsl` activates at
+entry × (1 + pct)), so the ranker reports the real behaviour, not the brief's 10 % / 7 % example.
 
 **Before switching to `RANK_MODE=active`:** run a few sessions in shadow, then check
 `python learn_weights.py` → "by ranking decision" (did WATCH / REJECT trades lose money?) and
@@ -1367,7 +1391,7 @@ simulated fill (`exec_slippage`, fill ratio, rejections by reason), then switch 
 | **P27** ✅ | Runner: consume `md:icare` APPROVED (and re-entries), idempotency lock, `md:exec:active` slots, loop on `EXEC_POLL_MS`, publish `md:exec` / latest / state / `md:exec:fill`; shadow / paper modes | `run_order_executor.py`, `tests/test_order_executor_runner.py` |
 | **P28** ✅ | Integration: journal opens from `md:exec:fill` in paper / live, `exec_*` fields in all modes, net-of-charges PnL; ICARE / Ranking exposure counts executing trades. Wiring: `run_all.sh/.ps1`, layers archiver (`md:exec`, `md:exec:fill`), `pipeline_health.py` (Module 14 → implemented), Streamlit "Execution" panel (working orders, slippage, rejections), client Excel row, `learn_weights.py` "execution" section, RUN.md, spec index | `run_trade_journal.py`, `app/trade_journal.py`, existing files |
 | **P29** ◐ | Live path (code only, **disabled**: X-Q1; startup refuses live without a matching static IP: X-Q11): `AngelBroker` (LIMIT + DAY only; place / modify / cancel; order-update WebSocket + status fallback; trade-book reconcile; cancel-after-fill race; LPP rejection handling), Redis order-rate bucket (5 / s), static-IP / session pre-check, limit-only exit SELL path (E17), live-mode gates. Tests use a fake SmartConnect; modify-quantity behaviour is confirmed live with 1 lot | `app/order_executor/broker.py`, `run_trade_journal.py`, tests |
-| **P30** ◐ | Verification: unit tests; end-to-end on Redis DB 15 with scripted quotes (full fill, partial → continue, partial → stop, timeout, slippage abort, kill mid-fill); replay of the 2026-09-21 archive in shadow mode; the earlier 207 tests stay green | — |
+| **P30** ✅ (no full-session replay: archive too short) | Verification: unit tests; end-to-end on Redis DB 15 with scripted quotes (full fill, partial → continue, partial → stop, timeout, slippage abort, kill mid-fill); replay of the 2026-09-21 archive in shadow mode; the earlier 207 tests stay green | — |
 
 P25–P26 are testable without Redis. P27 produces shadow output. P28 is the first step that changes
 existing behaviour, and only with `EXEC_MODE=paper`. Nothing reaches the broker until P29 **and** X-Q1.
@@ -1538,13 +1562,97 @@ Sources:
     than these random strikes. Paper fills are optimistic (§7.4).
   - Reproduce with `python scripts/replay_executor.py [YYYY-MM-DD]` (read-only).
 
-**Not yet done:** a run on real Redis (the `md_redis` container is stopped) and a full-session
-replay (the archive only covers the last ~40 minutes of each day).
+**Real Redis (2026-12-07):** paper-mode end-to-end on a throwaway `redis:7` DB 15 with scripted quotes, 16/16
+checks: full fill (4 lots in 2 orders, avg 100.875, journal opens at the actual fill), partial → `PARTIAL_FILL_TIMEOUT`
+2 / 4 + missed-move scheduled, runaway ask → `ABORTED_SLIPPAGE_LIMIT` with no order above the 101.50 cap,
+kill mid-fill → `PARTIAL_KILLED` with the partial fill published, kill before → no order, duplicate message → one
+execution, restart → recovered `PARTIAL_FILL_STOPPED`. **Still not possible:** a full-session replay (the archive only
+covers the last ~40 minutes of each day).
+
+**Test fix (2026-12-07):** 8 executor tests had been failing since the circuit breaker's per-order caps
+(`CB_MAX_ORDER_VALUE` ₹1,00,000) were added: the brief's 750 × ₹100 lot is ₹75,000, so every slice was clipped to
+1 lot. `tests/conftest.py` turned the caps off, but only under pytest, which this project does not use. The five
+executor test modules now do it in `setUpModule` (`tests/breaker_caps.py`); the cap itself stays covered by
+`test_circuit_breaker_v2.EngineOrderCapTest`. No production change.
+
+**Executor → Ranking feedback (brief §27, 2026-12-07):** Ranking's EV is now also net of the expected
+round-trip slippage vs mid (`app/trade_ranking/slippage.py`): Module 19's `estimate_slippage` on the live depth5
+book for `RANK_TARGET_LOTS`, BUY at the ask ladder + SELL at the bid ladder, plus each side's ACCEPTED
+calibration bias from real fills (`md:slippage:calib:{bucket}`, the same buckets the executor's slippage gate uses).
+Output: `rank_slippage_cost` (₹ per lot) and `expected_slippage_per_lot` in `ranking_json`; no depth → no deduction,
+flag `SLIPPAGE_UNESTIMATED`. Off with `RANK_INCLUDE_SLIPPAGE=0`.
 
 **Before `EXEC_MODE=paper`:** run a few sessions in shadow, then check `python learn_weights.py`
 → "Module 14 execution" (status mix, slippage by spread bucket, missed move). **Before `live`:**
 register a static IP (X-Q11), build the E17 exit path and the order WebSocket, check `charges.json`
 against a contract note, and get a separate go-ahead (X-Q1).
+
+
+**Circuit breaker (2026-12-07).** Startup grace: the 2026-12-04 halt came from the breaker starting before
+the producer, so the last tick in Redis was hours old and STALE_FEED went CRITICAL on the first check.
+Now (`check_feed(..., watch_since_ms)`) a stale feed is a WARNING block (non-latching, kill switch set
+and cleared by itself) as long as its silence, counted from the later of the last tick and the breaker
+start, is ≤ `CB_FEED_DEAD_SEC`; past that it is the CRITICAL latched halt as before. ICARE liveness:
+`run_icare` writes `md:icare:heartbeat` each loop; `check_risk_engine` gives `RISK_ENGINE_STOPPED` with
+the same rule (`CB_RISK_STALE_SEC` 60 / `CB_RISK_DEAD_SEC` 300) and it is part of the reset's
+engine-health check. Redis `stop_grace_period: 120s`. Tests: `tests/test_circuit_startup_grace.py`.
+`CB_EMERGENCY_EXIT=1` enabled in `.env` by the operator the same day.
+
+
+**Risk Management §18.3 / §18.4 (2026-12-07).** ONE deployable-budget rule,
+`app/risk_management.deploy_budget`, used by ICARE and the Capital Allocation Engine: reserve = total
+capital x `CAPITAL_RESERVE_PCT`, C_deploy = max(0, available - reserve), B_new = min(C_deploy, available
+x `CAPITAL_U_MAX_PCT`). Before, the allocator used reserve = available x % and B_new = C_deploy x U_max
+(Rs 64,000 vs ICARE's Rs 80,000 on Rs 1,00,000). The brief's own formula (Rs 80,000) was kept; its
+Rs 64,000 example = `CAPITAL_U_MAX_PCT=64`. The allocator's reserve base is `total_capital` from a fresh
+md:account:latest, else `TOTAL_CAPITAL`. Allocation score S_i (`capital_alloc.allocation_score`) now
+uses the Trade Ranking view md:ranking:latest:{SYM}:{SIDE} when fresh (`CAPITAL_RANK_MAX_AGE_SEC` 300):
+trade_score x min(1, EV per risk / `CAPITAL_EDGE_REF_EV_PER_RISK` 0.5) x decision factor (TAKE 1,
+WATCH `CAPITAL_RANK_WATCH_FACTOR` 0.5, correlated WATCH `CAPITAL_RANK_CORRELATED_FACTOR` 0.25, REJECT /
+DATA_INSUFFICIENT / EV <= 0 -> 0); EV is net of charges and expected slippage. No fresh ranking ->
+strike_score x confidence as before (`score_source` says which). `ICARE_DEPLOY_MODE` /
+`ICARE_SCORE_ALLOC_MODE` stay shadow. tests/test_capital_alloc.py (plain pytest functions) now also runs
+under unittest. Tests: tests/test_risk_budget_shared.py.
+
+
+**Slippage Estimator follow-up (2026-12-07).**
+* Only REAL fills train the applied calibration (`SLIPPAGE_CALIB_MODES`, default `live`). Shadow / paper
+  fills come from the PaperBroker simulator: still joined and published on md:slippage:fill_error
+  (`exec_mode`, `calibrates=0`) but kept in `md:slippage:sim_calib:*`, which nothing applies. Calibration
+  written before this date was all simulated: move it once with
+  `python run_slippage_estimator.py --move-calib-to-sim`.
+* Executor re-check (spec §10): the slippage gate runs again before every re-price (MODIFY) and every later
+  slice, sized for the remaining lots, on the fresh quote. Enforce: REJECT -> wind down
+  (`SLIPPAGE_RECHECK` -> PARTIAL_FILL_STOPPED / ABORTED_SLIPPAGE_LIMIT, fills kept), WAIT -> no re-price /
+  no new slice, max_lots / cap tighten that order. Shadow: event SLIPPAGE_RECHECK on a decision change,
+  report `slippage_recheck`. Calibration map + vol regime cached `EXEC_SLIPPAGE_INPUT_CACHE_SEC` (30).
+* Buckets get a market tag: `|EXP` on the contract's expiry day, else `|HV` when the market vol regime
+  (app/market_vol.py: md:vol:regime:latest / md:vix:latest, same rule as ICARE) is HIGH / EXTREME. A tagged
+  bucket without an ACCEPTED calibration falls back to its untagged base (`lookup_calibration`). Applied in
+  the estimator (entry + exit), the executor gate and Trade Ranking.
+* Fill records split the cost: `spread_cost_per_unit` / `spread_cost` (mid -> best quote at decision) +
+  `actual_slippage_per_unit` / `slippage_cost` (beyond that quote) = `mid_to_fill`; `charges` separate.
+* `EXEC_SLIPPAGE_GATE_MODE` stays shadow. Tests: tests/test_slippage_followup.py.
+
+
+**Portfolio Intelligence follow-up (2026-12-07).**
+* Budget: the recommender (`capital_budget`) now uses the shared §18.3 rule
+  (`risk_management.deploy_budget`): reserve on TOTAL capital, U_max cap; `PI_RESERVE_PCT` / `PI_U_MAX_PCT`
+  default to `CAPITAL_RESERVE_PCT` / `CAPITAL_U_MAX_PCT`. Before: reserve = 20 % of available, no U_max
+  (Rs 40,000 vs Rs 30,000 on Rs 1,00,000 total with Rs 50,000 available) — its per-candidate lots cap ICARE.
+* Vol history backfilled from data_lake 1-min candles (2026-12-04 only): 20 symbols x ~1,226 samples —
+  the whole configured universe (symbols.txt = 20). 2026-12-04 had VOL_REGIME_UNKNOWN on 33 % of cycles.
+* Correlation: candidates now also WAIT (`CORRELATED_POSITION_LIMIT`, `PI_MAX_CORRELATED_POSITIONS` 2) when
+  open + pending + already-selected positions are aligned with them at rho >= `PI_CORRELATION_THRESHOLD` 0.6,
+  using ICARE's model (run_icare.CorrelationCache: daily returns > intraday > sector). `PI_CORRELATION=0` off.
+  The sector rule stays. On 2026-12-07 data all 190 pairs had daily-return rho; 8 pairs >= 0.6 incl.
+  cross-sector SBIN-LT, AXISBANK-BAJFINANCE.
+* Stress test (app/portfolio_intel/stress.py): every stop gaps `PI_STRESS_GAP_PCT` 25 % below its trigger
+  (capped at position value; pending: risk x 1.25 capped at capital) -> `stress_loss`; correlated clusters
+  (union-find on aligned rho) -> worst `cluster_loss`. REDUCE_SIZE `STRESS_LOSS_HIGH` when stress > risk
+  limit x `PI_STRESS_LIMIT_MULT` 1.5; `CORRELATED_CLUSTER_RISK` when the worst cluster > `PI_CLUSTER_RISK_PCT`
+  60 % of the limit. Never a block. Snapshot `stress`, stream `stress_loss` / `cluster_loss`.
+  Tests: tests/test_portfolio_intel_followup.py.
 
 ---
 

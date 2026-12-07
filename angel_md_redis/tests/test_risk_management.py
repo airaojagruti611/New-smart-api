@@ -186,7 +186,7 @@ class CapitalAllocSpecTest(unittest.TestCase):
         out = allocate([self._cand("A", 90, 400.0)], 10_000, self.LOOSE)[0]     # 20,000+ per lot
         self.assertEqual(out.status, "SKIP")
         self.assertGreater(out.min_lot_cost, 20_000.0)
-        self.assertAlmostEqual(out.capital_shortfall, out.min_lot_cost - 6_400.0, places=2)
+        self.assertAlmostEqual(out.capital_shortfall, out.min_lot_cost - 8_000.0, places=2)   # B_new = min(8,000, 10,000 x 80 %)
 
     def test_risk_per_lot_includes_costs(self):
         o = StrikeOption(1.0, "X", "X", 100.0, 50)

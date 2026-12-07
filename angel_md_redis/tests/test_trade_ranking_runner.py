@@ -169,6 +169,46 @@ class RankingRunnerTest(unittest.TestCase):
         other = with_ranking(self.r, dict(icare_msg, tradingsymbol="TCS26OCT2200CE"))
         self.assertNotIn("rank_decision", other)
 
+    def _emitted(self):
+        return [m["tradingsymbol"] for m in self.r.streams.get("md:ranking", []) if m["rank_emit"] == "1"]
+
+    def test_icare_reject_releases_sector_slot(self):
+        del self.msgs["RELIANCE"]
+        self._add_all(age_ms=5000)
+        rtr.run_cycle(self.r, self.engine, SECTORS)
+        self.assertEqual(self._emitted(), ["TCS26OCT2100CE"])        # INFY waits: same sector (IT)
+
+        # ICARE rejects the TCS emission (active mode: matched by rank_candidate_id).
+        self.r.set("md:icare:latest:TCS", json.dumps({
+            "status": "REJECTED", "tradingsymbol": "TCS26OCT2100CE", "entry_bar_ts_ms": "1000",
+            "rank_candidate_id": "TCS26OCT2100CE@1000"}))
+        rtr.run_cycle(self.r, self.engine, SECTORS)
+        self.assertEqual(self._emitted(), ["TCS26OCT2100CE", "INFY26OCT1500CE"])
+        self.assertTrue(json.loads(self.r.hget("md:ranking:book", "TCS:CE"))["released"])
+        self.assertNotIn("TCS:CE", self.r.zsets["md:ranking:rank"])
+
+        # The same signal arriving again is not re-emitted.
+        rtr.add_to_book(self.r, self.msgs["TCS"], self.now)
+        rtr.run_cycle(self.r, self.engine, SECTORS)
+        self.assertEqual(self._emitted().count("TCS26OCT2100CE"), 1)
+
+    def test_icare_rejected_matching(self):
+        entry = {"candidate_id": "TCS26OCT2100CE@1000"}
+        shadow = {"status": "REJECTED", "tradingsymbol": "TCS26OCT2200CE", "fallback_from": "TCS26OCT2100CE",
+                  "entry_bar_ts_ms": "1000"}
+        self.assertTrue(rtr.icare_rejected(shadow, entry))                       # fallback strike
+        self.assertFalse(rtr.icare_rejected(dict(shadow, status="APPROVED"), entry))
+        self.assertFalse(rtr.icare_rejected(dict(shadow, entry_bar_ts_ms="2000"), entry))   # other signal
+        self.assertFalse(rtr.icare_rejected({}, entry))
+
+    def test_circuit_limits_read_from_bidask(self):
+        self.r.set("md:bidask:latest:TCS26OCT2100CE", json.dumps({
+            "ts_ms": str(self.now), "mid": "20", "spread_pct": "1", "ltp": "20",
+            "upper_circuit": "20.1", "lower_circuit": "0.05"}))
+        self._add_all(age_ms=5000)
+        rtr.run_cycle(self.r, self.engine, SECTORS)
+        self.assertIn("CIRCUIT_LIMIT", json.loads(self._latest("TCS:CE")["rank_reject_reasons"]))
+
     def test_no_trade_cycle_and_kill_switch(self):
         self.r.set("md:control:kill_switch", "1")
         self._add_all(age_ms=5000)

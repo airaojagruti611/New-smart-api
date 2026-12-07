@@ -51,7 +51,7 @@ from app.portfolio_intel.breadth import compute_breadth
 from app.portfolio_intel.config import IntelConfig
 from app.portfolio_intel.recommender import evaluate
 from app.portfolio_intel.volatility import classify_market, stock_vol
-from run_icare import ACCOUNT_KEY, CFG as ICARE_CFG, load_sectors
+from run_icare import ACCOUNT_KEY, CFG as ICARE_CFG, CorrelationCache, load_sectors
 from app.utils import safe_float
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
@@ -76,6 +76,8 @@ INTEL_STREAM = os.getenv("STREAM_PORTFOLIO_INTEL", "md:portfolio:intel:stream")
 MODEL_KEY = os.getenv("PI_MODEL_KEY", "md:portfolio:intel:model")
 
 INTERVAL_SEC = float(os.getenv("PI_INTERVAL_SEC", "10"))
+# correlation model for the candidate limit + stress clusters: ICARE's (daily returns > intraday > sector)
+CORRELATION_ENABLED = os.getenv("PI_CORRELATION", "1").strip() == "1"
 VOL_INTERVAL_SEC = float(os.getenv("PI_VOL_INTERVAL_SEC", "60"))
 VOL_HISTORY_SAMPLE_SEC = float(os.getenv("PI_VOL_HISTORY_SAMPLE_SEC", "300"))
 VOL_HISTORY_MAX = int(os.getenv("PI_VOL_HISTORY_MAX", "3000"))
@@ -252,6 +254,7 @@ class Engine:
         self.universe = universe
         self.sectors = sectors
         self.ticks = TickState()
+        self.corr = CorrelationCache(sectors) if CORRELATION_ENABLED else None
         self.series: Deque[Tuple[int, Optional[float], Optional[float]]] = deque()
         self.vol: dict = {}
         self.last_vol_ms = 0
@@ -305,9 +308,18 @@ class Engine:
         kill = str(r.get(KILL_SWITCH_KEY) or "").strip() == "1"
         circuit = dict(_json(r.get(CB_STATE_KEY), {}) or {}, kill_switch=kill)
         model = _json(r.get(MODEL_KEY), None)
+        exposure, pending = _json(r.get(EXPOSURE_KEY), {}) or {}, load_pending(r)
+        corr_model = None
+        if self.corr is not None:
+            syms = set(self.universe) | {str(c.get("symbol") or "").upper() for c in candidates} \
+                | {str(p.get("symbol") or "").upper() for p in (exposure.get("positions") or []) + pending}
+            try:
+                corr_model = self.corr.get(r, sorted(s for s in syms if s), now_ms)
+            except Exception as e:      # never stop the cycle: the sector rule still applies
+                log.warning("CORRELATION unavailable (%s): sector rule only", e)
         snap = evaluate({"breadth": breadth, "volatility": vol_pub}, candidates,
-                        _json(r.get(EXPOSURE_KEY), {}) or {}, load_pending(r), _json(r.get(ACCOUNT_KEY), {}) or {},
-                        risk_limits(), model, circuit, CFG, now_ms, self.sectors)
+                        exposure, pending, _json(r.get(ACCOUNT_KEY), {}) or {},
+                        risk_limits(), model, circuit, CFG, now_ms, self.sectors, corr_model=corr_model)
         r.set(BREADTH_KEY, json.dumps(breadth, separators=(",", ":")), ex=LATEST_TTL_SEC)
         r.set(VOL_KEY, json.dumps(vol_pub, separators=(",", ":")), ex=LATEST_TTL_SEC)
         doc = json.dumps(snap, separators=(",", ":"))
@@ -334,6 +346,8 @@ def stream_fields(snap: dict, breadth: dict, vol: dict, doc: str) -> Dict[str, s
         "vix": s(((vol.get("components") or {}).get("vix") or {}).get("value")),
         "deployable": s((snap.get("capital") or {}).get("deployable")),
         "risk_remaining": s((snap.get("risk") or {}).get("remaining")),
+        "stress_loss": s((snap.get("stress") or {}).get("stress_loss")),
+        "cluster_loss": s((snap.get("stress") or {}).get("cluster_loss")),
         "data": doc,
     }
 

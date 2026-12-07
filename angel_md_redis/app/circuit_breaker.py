@@ -139,6 +139,8 @@ class CircuitConfig:
     # fault monitor (app/circuit_faults.py)
     feed_stale_sec: float = 30.0             # market feed silent this long (market hours) -> entry block
     feed_dead_sec: float = 300.0             # ... this long -> TRADING_HALTED
+    risk_stale_sec: float = 60.0             # ICARE heartbeat silent this long (market hours) -> entry block
+    risk_dead_sec: float = 300.0             # ... this long -> TRADING_HALTED (failed risk control, spec §2.5)
     max_clock_skew_sec: float = 5.0          # local vs Redis / exchange clock
     exit_engine_max_age_sec: float = 120.0   # exit engine state for an open position older than this
     cancel_verify_sec: float = 60.0          # pending entry still working this long after the kill switch
@@ -185,6 +187,8 @@ class CircuitConfig:
             check_mismatch_entries=os.getenv("EXEC_MODE", "shadow").lower() != "shadow",
             feed_stale_sec=g("CB_FEED_STALE_SEC", d.feed_stale_sec),
             feed_dead_sec=g("CB_FEED_DEAD_SEC", d.feed_dead_sec),
+            risk_stale_sec=g("CB_RISK_STALE_SEC", d.risk_stale_sec),
+            risk_dead_sec=g("CB_RISK_DEAD_SEC", d.risk_dead_sec),
             max_clock_skew_sec=g("CB_MAX_CLOCK_SKEW_SEC", d.max_clock_skew_sec),
             exit_engine_max_age_sec=g("CB_EXIT_ENGINE_MAX_AGE_SEC", d.exit_engine_max_age_sec),
             cancel_verify_sec=g("CB_CANCEL_VERIFY_SEC", d.cancel_verify_sec),

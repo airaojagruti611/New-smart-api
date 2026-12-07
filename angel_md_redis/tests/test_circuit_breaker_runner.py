@@ -187,5 +187,16 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(mk(FakeRedis()).load_state().state, C.ARMED)  # first start: nothing persisted
 
 
+_SAVED_RISK_KEY = []
+
+
+def setUpModule():  # these tests cover other checks: no ICARE heartbeat in their fake Redis
+    _SAVED_RISK_KEY.append(rcb.RISK_HEARTBEAT_KEY)
+    rcb.RISK_HEARTBEAT_KEY = ""          # the risk-engine check has its own tests (test_circuit_startup_grace)
+
+
+def tearDownModule():
+    rcb.RISK_HEARTBEAT_KEY = _SAVED_RISK_KEY.pop()
+
 if __name__ == "__main__":
     unittest.main()

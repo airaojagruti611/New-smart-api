@@ -9,9 +9,10 @@ It RECOMMENDS; it never places orders and never raises a hard limit:
     multiplier can only cut risk (<= 1).
 
 Capital
-    C_reserve    = max(reserve_min, available x reserve_pct / 100)
+    Shared spec §18.3 rule (app/risk_management.deploy_budget — same as ICARE / Capital Allocation):
     C_available  = broker available cash - capital reserved for pending entry orders
-    C_deployable = max(0, C_available - C_reserve)
+    C_reserve    = max(reserve_min, total capital x reserve_pct / 100)   (total unknown -> available)
+    C_deployable = min(max(0, C_available - C_reserve), C_available x u_max_pct / 100)
 Risk
     R_portfolio  = sum(remaining loss to SL of open positions) + pending-order risk
     R_remaining  = max(0, R_limit - R_portfolio)
@@ -36,6 +37,8 @@ import math
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 from app.portfolio_intel.config import IntelConfig
+from app.risk_management import deploy_budget
+from app.portfolio_intel.stress import correlated_count, stress_test
 
 DECISIONS = ("APPROVE", "REDUCE_SIZE", "WAIT", "REJECT")
 _RANK = {d: i for i, d in enumerate(DECISIONS)}
@@ -62,16 +65,22 @@ def direction(side: str) -> str:
 
 # ── Capital & risk ──────────────────────────────────────────────────────
 
-def capital_budget(available: float, pending_reserved: float, cfg: IntelConfig) -> Dict[str, float]:
+def capital_budget(available: float, pending_reserved: float, cfg: IntelConfig,
+                   total_capital: Optional[float] = None) -> Dict[str, float]:
     available = max(_f(available, 0.0) or 0.0, 0.0)
     pending_reserved = max(_f(pending_reserved, 0.0) or 0.0, 0.0)
-    reserve = max(cfg.reserve_min, available * cfg.reserve_pct / 100.0)
     c_avail = max(0.0, available - pending_reserved)
+    total = _f(total_capital)
+    reserve, c_deploy, b_new = deploy_budget(total if total and total > 0 else available, c_avail,
+                                             cfg.reserve_pct, cfg.u_max_pct)
+    if cfg.reserve_min > reserve:
+        reserve = cfg.reserve_min
+        b_new = min(max(0.0, c_avail - reserve), b_new)
     return {
         "available": round(available, 2),
         "pending_reserved": round(pending_reserved, 2),
         "reserve": round(reserve, 2),
-        "deployable": round(max(0.0, c_avail - reserve), 2),
+        "deployable": round(b_new, 2),
     }
 
 
@@ -175,6 +184,7 @@ def evaluate(
     cfg: IntelConfig,
     now_ms: int,
     sectors: Optional[Mapping[str, str]] = None,
+    corr_model=None,
 ) -> Dict[str, object]:
     """
     market    {"breadth": compute_breadth(...), "volatility": classify_market(...)}
@@ -244,7 +254,7 @@ def evaluate(
     available = _f(funds.get("available_cash"), total_cap) or 0.0
     pend_cap = sum(_f(p.get("capital"), 0.0) or 0.0 for p in pending)
     pend_risk = sum(_f(p.get("risk"), 0.0) or 0.0 for p in pending)
-    cap = capital_budget(available, pend_cap, cfg)
+    cap = capital_budget(available, pend_cap, cfg, total_capital=total_cap)
     if cap["deployable"] <= 0:
         flag("REJECT", "NO_DEPLOYABLE_CAPITAL")
 
@@ -260,6 +270,14 @@ def evaluate(
         flag("REJECT", "PORTFOLIO_RISK_BUDGET_EXHAUSTED")
     elif used_pct is not None and used_pct >= cfg.risk_budget_warn_pct:
         flag("REDUCE_SIZE", "PORTFOLIO_RISK_BUDGET_HIGH")
+    stress = stress_test(exposure.get("positions") or [], pending, corr_model, sectors or {},
+                         cfg.stress_gap_pct, cfg.correlation_threshold)
+    stress["limit"] = round(r_limit * cfg.stress_limit_mult, 2)
+    stress["cluster_limit"] = round(r_limit * cfg.cluster_risk_pct / 100.0, 2)
+    if r_limit > 0 and stress["stress_loss"] > stress["limit"]:
+        flag("REDUCE_SIZE", "STRESS_LOSS_HIGH")
+    if r_limit > 0 and len(stress["worst_cluster"]) > 1 and stress["cluster_loss"] > stress["cluster_limit"]:
+        flag("REDUCE_SIZE", "CORRELATED_CLUSTER_RISK")
     max_open = int(_f(limits.get("max_open_trades"), 5) or 5)
     slots = max(0, max_open - open_n - len(pending))
     if slots <= 0:
@@ -346,8 +364,20 @@ def evaluate(
             concentration.append(f"{sec}:{d}:{group_count[(sec, d)]}_open")
     open_concentration = bool(concentration)
     selected: List[Dict[str, object]] = []
+    book = sorted(open_syms)
     for c in eligible:
         k = (c["sector"], c["direction"])
+        if corr_model is not None:
+            n_corr, with_ = correlated_count(corr_model, (c["symbol"], c["side"]),
+                                             book + [(x["symbol"], x["side"]) for x in selected],
+                                             sectors or {}, cfg.correlation_threshold)
+            if n_corr >= cfg.max_correlated_positions:
+                out_rows.append({**c, "decision": "WAIT", "reasons": ["CORRELATED_POSITION_LIMIT"], "lots": 0,
+                                 "allocated": 0.0, "correlated_with": with_})
+                w = f"{c['symbol']}:{c['direction']}:correlated_with_{n_corr}"
+                if w not in concentration:
+                    concentration.append(w)
+                continue
         if group_count.get(k, 0) >= cfg.max_same_sector_positions:
             out_rows.append({**c, "decision": "WAIT", "reasons": ["CORRELATED_SECTOR_LIMIT"], "lots": 0,
                              "allocated": 0.0})
@@ -440,6 +470,7 @@ def evaluate(
                      "deployed": _f(exposure.get("deployed"), 0.0), "net_delta": _f(exposure.get("net_delta")),
                      "by_sector_pct": exposure.get("by_sector_pct") or {}, "flags": eflags},
         "concentration_warnings": concentration,
+        "stress": stress,
         "market": {"regime": regime, "participation": part, "breadth_pct": breadth.get("breadth_pct"),
                    "coverage_pct": (breadth.get("coverage") or {}).get("coverage_pct"), "divergence": div,
                    "min_score": min_score},

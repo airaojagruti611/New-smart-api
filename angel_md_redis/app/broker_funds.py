@@ -45,3 +45,23 @@ def get_available_funds(r=None, now_ms: Optional[int] = None) -> Optional[float]
         return None
     now = int(time.time() * 1000) if now_ms is None else now_ms
     return funds_from_snapshot(doc, now, ACCOUNT_MAX_AGE_SEC * 1000)
+
+
+def get_total_capital(r=None, now_ms: Optional[int] = None) -> Optional[float]:
+    """Account size (`total_capital`) from a fresh md:account:latest — the base of the spec §18.3
+    reserve, same as ICARE; None when unknown/stale."""
+    if r is None:
+        return None
+    try:
+        raw = r.get(ACCOUNT_KEY)
+        doc = json.loads(raw) if raw else None
+    except Exception:
+        return None
+    now = int(time.time() * 1000) if now_ms is None else now_ms
+    if funds_from_snapshot(doc, now, ACCOUNT_MAX_AGE_SEC * 1000) is None:
+        return None
+    try:
+        tc = float(doc.get("total_capital"))
+    except (TypeError, ValueError):
+        return None
+    return tc if math.isfinite(tc) and tc > 0 else None

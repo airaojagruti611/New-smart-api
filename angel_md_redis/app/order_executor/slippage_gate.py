@@ -31,7 +31,7 @@ from __future__ import annotations
 
 from typing import Dict, List, Optional
 
-from ..slippage_calibration import CalibrationConfig, bucket_key
+from ..slippage_calibration import CalibrationConfig, bucket_key, lookup_calibration, market_tag
 from ..slippage_estimator import SlippagePolicy, evaluate_execution
 from .command import Context, ExecCommand
 from .market import Quote
@@ -50,8 +50,9 @@ def _policy() -> SlippagePolicy:
 
 
 def calibration_bias(calib: Optional[Dict[str, dict]], bucket: str) -> float:
-    rec = (calib or {}).get(bucket) or {}
-    if rec.get("status") != "ACCEPTED":
+    """ACCEPTED bias of the bucket, else of its untagged base bucket (|EXP / |HV fallback), else 0."""
+    rec = lookup_calibration(calib, bucket)
+    if not rec:
         return 0.0
     try:
         return float(rec.get("bias_pct") or 0.0)
@@ -76,7 +77,8 @@ def evaluate_gate(cmd: ExecCommand, q: Optional[Quote], ctx: Context, now_ms: in
     if q is not None:
         visible = sum(sz for _px, sz in q.ask_levels) if q.ask_levels else q.ask_qty
     bucket = bucket_key("BUY", q.spread_pct if q else None, q.ask if q else None,
-                        cmd.requested_lots * cmd.lot_size, visible, CalibrationConfig())
+                        cmd.requested_lots * cmd.lot_size, visible, CalibrationConfig(),
+                        market=market_tag(ctx.vol_regime, ctx.expiry_today))
     bias = calibration_bias(ctx.slippage_calib, bucket)
     ex = evaluate_execution(q, cmd.requested_lots, cmd.lot_size, now_ms, "BUY", pol,
                             gross_ev_per_lot=cmd.ev_per_lot, charges_total=cmd.charges_total,

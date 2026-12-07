@@ -48,11 +48,21 @@ class IntelConfig:
     risk_multiplier: Dict[str, float] = field(default_factory=lambda: {
         "LOW": 1.0, "NORMAL": 1.0, "HIGH": 0.75, "EXTREME": 0.5, "UNKNOWN": 0.75})
     # ── Recommender ─────────────────────────────────────────────────────
-    reserve_pct: float = 20.0               # protected cash reserve (% of available funds)
+    # spec §18.3 shared rule (app/risk_management.deploy_budget, same as ICARE and the Capital
+    # Allocation Engine): reserve = total capital x reserve_pct, B_new = min(avail - reserve, avail x U_max).
+    # Defaults follow CAPITAL_RESERVE_PCT / CAPITAL_U_MAX_PCT unless PI_RESERVE_PCT / PI_U_MAX_PCT are set.
+    reserve_pct: float = 20.0               # protected cash reserve (% of TOTAL capital)
     reserve_min: float = 0.0                # ... and never less than this (₹)
+    u_max_pct: float = 80.0                 # max share of available funds deployable
     max_position_pct: float = 45.0          # one candidate <= this % of the new budget
     max_sector_pct: float = 60.0            # one sector <= this % of the new budget
     max_same_sector_positions: int = 2      # open + new positions per sector & direction
+    # correlation (app/correlation_risk model, daily returns > intraday > sector proxy) + stress test
+    max_correlated_positions: int = 2       # open + pending + new positions aligned with a candidate
+    correlation_threshold: float = 0.6      # aligned rho at or above = the same bet
+    stress_gap_pct: float = 25.0            # stops fill this % below their trigger in the stress test
+    stress_limit_mult: float = 1.5          # stress loss > risk limit x this -> REDUCE_SIZE
+    cluster_risk_pct: float = 60.0          # worst correlated cluster's stress loss > this % of the risk limit
     # regime -> max NEW positions this cycle (possible outcomes, not targets)
     regime_max_new: Dict[str, int] = field(default_factory=lambda: {
         "LOW": 3, "NORMAL": 5, "HIGH": 8, "EXTREME": 2, "UNKNOWN": 3})
@@ -93,4 +103,10 @@ class IntelConfig:
                     kw[f.name] = raw
             except (TypeError, ValueError):
                 continue
+        for name, shared in (("reserve_pct", "CAPITAL_RESERVE_PCT"), ("u_max_pct", "CAPITAL_U_MAX_PCT")):
+            if name not in kw and os.getenv(shared, "").strip():
+                try:
+                    kw[name] = float(os.getenv(shared))
+                except ValueError:
+                    pass
         return cls(**kw)

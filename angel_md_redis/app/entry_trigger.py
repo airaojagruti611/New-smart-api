@@ -21,6 +21,10 @@ _PUT_LEVELS = frozenset({"P", "S1", "S2"})
 #   off    : not evaluated
 BREADTH_MODES = ("strict", "oppose", "off")
 
+# Confirmation gates that ENTRY_GATE_MODE=shadow can record instead of enforce.
+# Module 1 (Supertrend + EMA + pivot break) is never shadowed.
+CONFIRMATION_GATES = ("htf", "volume", "oi_positioning", "greeks_phase", "breadth")
+
 
 def breadth_gate(signal: str, breadth: Optional[str], mode: str = "oppose") -> tuple[bool, str]:
     """(passed, reason when failed). signal is "BUY CALL" / "BUY PUT"."""
@@ -47,6 +51,19 @@ class EntryTriggerResult:
     oi_target_strike: Optional[float] = None
     module1_signal: str = "NEUTRAL"
     module1_reason: str = ""
+    # Gate failures recorded but NOT enforced (ENTRY_GATE_MODE=shadow), "|"-joined.
+    gate_shadow: str = ""
+
+
+def _gate_key(fail: str) -> str:
+    """'htf_fail(NEUTRAL)' -> 'htf'; 'greeks_phase_fail(phase_ce=X)' -> 'greeks_phase'."""
+    return fail.split("_fail", 1)[0]
+
+
+def split_fails(fails: list, shadow_gates) -> tuple[list, list]:
+    """(enforced, shadowed) gate failures."""
+    sg = frozenset(shadow_gates or ())
+    return [f for f in fails if _gate_key(f) not in sg], [f for f in fails if _gate_key(f) in sg]
 
 
 def _module1_decision(
@@ -105,12 +122,15 @@ def entry_trigger(
     greeks_phase_pe: str = "",
     market_breadth: Optional[str] = None,
     breadth_mode: str = "oppose",
+    shadow_gates=(),
 ) -> EntryTriggerResult:
     """
     Module 1 (ST + EMA + pivot) is computed independently of confirmation
     gates (HTF, volume, OI, Greeks MARKUP, market breadth). Final BUY requires both.
     market_breadth=None skips the breadth gate (legacy callers); the runner
     passes "" for missing / stale breadth so strict mode fails it.
+    `shadow_gates` (subset of CONFIRMATION_GATES): failures of these gates are
+    reported in `gate_shadow` and do not block the Module 1 signal.
     """
     htf = (htf_bias or "").strip().upper()
     bias = (st_bias or "").strip().upper()
@@ -164,6 +184,7 @@ def entry_trigger(
         b_ok, b_reason = breadth_gate("BUY CALL", market_breadth, breadth_mode)
         if not b_ok:
             fails.append(b_reason)
+        fails, shadowed = split_fails(fails, shadow_gates)
         if not fails:
             out_strength = m1_strength
             if vol.startswith("Strong"):
@@ -172,10 +193,11 @@ def entry_trigger(
                 "BUY CALL",
                 out_strength,
                 lvl,
-                "aligned_call",
+                "aligned_call" if not shadowed else "shadow_call|" + "|".join(shadowed),
                 oi_target_strike=oi_resistance,
                 module1_signal=m1_signal,
                 module1_reason=m1_reason,
+                gate_shadow="|".join(shadowed),
             )
             log.info("LOGIC_OUT %s", result)
             return result
@@ -203,6 +225,7 @@ def entry_trigger(
         b_ok, b_reason = breadth_gate("BUY PUT", market_breadth, breadth_mode)
         if not b_ok:
             fails.append(b_reason)
+        fails, shadowed = split_fails(fails, shadow_gates)
         if not fails:
             out_strength = m1_strength
             if vol.startswith("Strong"):
@@ -211,10 +234,11 @@ def entry_trigger(
                 "BUY PUT",
                 out_strength,
                 lvl,
-                "aligned_put",
+                "aligned_put" if not shadowed else "shadow_put|" + "|".join(shadowed),
                 oi_target_strike=oi_support,
                 module1_signal=m1_signal,
                 module1_reason=m1_reason,
+                gate_shadow="|".join(shadowed),
             )
             log.info("LOGIC_OUT %s", result)
             return result

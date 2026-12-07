@@ -26,7 +26,7 @@ def report(avg="98.5", filled="150", **kw):
     rep = {"exit_id": "EXT_20261117_001", "trade_id": "P1", "tradingsymbol": TSYM, "symbol": "TCS",
            "reason": "SL", "status": "EXIT_FILLED", "requested_qty": "150.0", "filled_qty": filled,
            "remaining_qty": "0.0", "avg_price": avg, "reference_bid": "99.0", "slippage": "0.5",
-           "charges": "12.5", "signal_ts_ms": "900", "received_ms": "1000", "exec_mode": "paper"}
+           "charges": "12.5", "signal_ts_ms": "900", "received_ms": "1000", "exec_mode": "live"}   # live: only real fills calibrate (2026-12-07)
     rep.update(kw)
     return rep
 

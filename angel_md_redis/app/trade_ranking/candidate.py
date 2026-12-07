@@ -66,6 +66,9 @@ class Candidate:
     history_avg_loss_pct: Optional[float] = None
     # Module 7 safe lots
     liquidity_max_lots: Optional[float] = None
+    # Expected round-trip execution slippage vs mid, Rs per lot (app/trade_ranking/slippage.py,
+    # Module 19 estimate + calibration bias from real fills). None = not estimated.
+    slippage_cost_per_lot: Optional[float] = None
     # Module 18 proposal (runner computes it with app/adaptive_tsl)
     tsl_pct: Optional[float] = None
     tsl_rule: str = ""
@@ -147,6 +150,7 @@ class RankResult:
     sector: str = ""
     gross_ev: Optional[float] = None            # per lot, before charges (expected_value is net)
     charges: Optional[float] = None             # expected round-trip charges for feasible_lots
+    slippage_cost: Optional[float] = None       # expected round-trip slippage, Rs per lot (deducted from EV)
 
     def to_dict(self) -> dict:
         return asdict(self)

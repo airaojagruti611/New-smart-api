@@ -173,6 +173,9 @@ def _to_payload(key: str, kind: str, res: BidAskResult, now_ms: int, tick: Optio
         "ask_depth5": str(tick.get("ask_depth5") or ""),
         "bid_depth5_px": str(tick.get("bid_depth5_px") or ""),
         "ask_depth5_px": str(tick.get("ask_depth5_px") or ""),
+        # SNAP_QUOTE circuit band (Trade Ranking circuit gate, DECISION.md §6 R13)
+        "upper_circuit": str(tick.get("upper_circuit_limit") or ""),
+        "lower_circuit": str(tick.get("lower_circuit_limit") or ""),
     }
 
 

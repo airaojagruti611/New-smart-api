@@ -100,6 +100,13 @@ class LevelBreakTrackerTests(unittest.TestCase):
 # ── Fixes 1-3: entry_trigger runner ────────────────────────────────────────
 class EntryTriggerRunnerTests(unittest.TestCase):
     def setUp(self):
+        # These tests cover ENFORCED gates; .env may set ENTRY_GATE_MODE=shadow.
+        import run_entry_trigger as ret
+        from unittest import mock
+        for name, val in (("GATE_MODE", "enforce"), ("SHADOW_GATES", frozenset())):
+            p = mock.patch.object(ret, name, val)
+            p.start()
+            self.addCleanup(p.stop)
         self.now = int(time.time() * 1000)
         self.msg_id = f"{self.now - 5_000}-0"
         self.fields = {

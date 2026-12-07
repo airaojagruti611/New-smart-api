@@ -9,4 +9,5 @@ cd scenario_lab
 python run_all.py --raw "D:\path\to\fyers"
 ```
 
-Send back `scenario_lab/reports/` and `scenario_lab/data/models/`.
+Send back `scenario_lab/reports/` (includes `backtest_evidence.sqlite3`), `scenario_lab/data/models/` and
+`scenario_lab/data/runs/` (Phase 2b run records). Keep `data/runs/` on your computer between runs.

@@ -7,6 +7,8 @@ formulas have one source of truth.
   EV per lot   = icare.ev_breakdown NET of round-trip charges for the feasible lots
                  (model until the journal bucket has >= 30 trades); gross_ev_per_lot /
                  charges reported alongside
+                 and, when cfg.include_slippage and the runner could estimate it, net of the
+                 expected round-trip slippage vs mid (Module 19 + fill calibration, slippage.py)
   ev_per_risk  = EV per lot / risk per lot
   reward_risk  = projected gain / SL points
   risk_factor  = clamp(base + slope x reward_risk, base, 1)
@@ -45,6 +47,7 @@ class Economics:
     expected_value: Optional[float]           # net EV x feasible lots
     gross_ev_per_lot: Optional[float] = None  # before charges
     charges: Optional[float] = None           # expected round-trip charges for the feasible lots
+    slippage_cost: Optional[float] = None     # expected round-trip slippage per lot, deducted from EV
 
 
 def risk_factor(reward_risk: Optional[float], cfg: RankConfig) -> float:
@@ -67,7 +70,7 @@ def evaluate(c: Candidate, ctx: Context, cfg: RankConfig, icfg: ICAREConfig) -> 
     sl_pts = stop_loss_points(premium, c.adverse_change, icfg)
     gain = c.projected_gain if c.projected_gain is not None and c.projected_gain > 0 else None
     rr = round(gain / sl_pts, 4) if gain and sl_pts else None
-    ev = p_win = gross = charges = None
+    ev = p_win = gross = charges = slip = None
     source = "none"
     risk_lot = round(sl_pts * lot, 2)
     room = daily_loss_room(ctx.total_capital, ctx.day_pnl, ctx.daily_loss_limit_pct) if ctx.total_capital > 0 else None
@@ -86,6 +89,9 @@ def evaluate(c: Candidate, ctx: Context, cfg: RankConfig, icfg: ICAREConfig) -> 
         if bd is not None:
             ev, source, p_win = bd["net_ev"], bd["source"], bd["p_win"]
             gross, charges = bd["gross_ev"], bd["charges"]
+            if cfg.include_slippage and c.slippage_cost_per_lot is not None and ev is not None:
+                slip = round(c.slippage_cost_per_lot, 2)
+                ev = round(ev - slip, 2)
     return Economics(
         sl_pts=sl_pts,
         initial_sl_pct=round(sl_pts / premium * 100.0, 4),
@@ -105,4 +111,5 @@ def evaluate(c: Candidate, ctx: Context, cfg: RankConfig, icfg: ICAREConfig) -> 
         expected_value=None if ev is None else round(ev * max(lots, 1), 2),
         gross_ev_per_lot=gross,
         charges=charges,
+        slippage_cost=slip,
     )

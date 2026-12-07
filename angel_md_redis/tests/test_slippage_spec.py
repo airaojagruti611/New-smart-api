@@ -170,7 +170,7 @@ class RunnerJoinTest(unittest.TestCase):
         self.assertIn("md:slippage:by_source:5-0", r.kv)
         report = {"event": "REPORT", "trade_id": "T1", "source_id": "5-0", "option_symbol": "TCS26OCT2100CE",
                   "average_fill_price": "100.9", "filled_qty": "150", "reference_price": "100",
-                  "received_ms": "1000", "remaining_lots": "0", "charges": json.dumps({"total": 55.0})}
+                  "received_ms": "1000", "remaining_lots": "0", "mode": "live", "charges": json.dumps({"total": 55.0})}
         rec = rse.handle_fill(r, report, 2000)
         self.assertAlmostEqual(rec["actual_slippage_per_unit"], 0.9)
         self.assertAlmostEqual(rec["error_per_unit"], 0.9 - est["entry"]["slippage_per_unit"], places=4)

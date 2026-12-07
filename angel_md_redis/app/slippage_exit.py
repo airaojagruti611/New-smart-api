@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from typing import Dict, FrozenSet, Optional, Tuple
 
 from app.order_executor.market import Quote
-from app.slippage_calibration import CalibrationConfig, bucket_key, join_fill
+from app.slippage_calibration import CalibrationConfig, bucket_key, join_fill, lookup_calibration
 from app.slippage_estimator import check_quote, estimate_slippage
 from .utils import env_float
 
@@ -92,7 +92,7 @@ def exit_bucket(base: str, klass: str) -> str:
 def build_exit_estimate(req: dict, q: Optional[Quote], now_ms: int,
                         calib: Optional[Dict[str, dict]] = None,
                         cfg: ExitSlippageConfig = ExitSlippageConfig(),
-                        calib_cfg: CalibrationConfig = CalibrationConfig()) -> dict:
+                        calib_cfg: CalibrationConfig = CalibrationConfig(), market: str = "") -> dict:
     """
     SELL estimate for one md:exec:exit_request at the moment of the request. `calib` maps
     bucket -> calibration record (only an ACCEPTED bias is applied). estimate_available False
@@ -145,11 +145,12 @@ def build_exit_estimate(req: dict, q: Optional[Quote], now_ms: int,
         return out
     ref = _f(est.get("best_price")) or q.bid
     visible = sum(sz for _px, sz in q.bid_levels) if q.bid_levels else q.bid_qty
-    bucket = exit_bucket(bucket_key("SELL", est.get("spread_pct"), ref, qty, visible, calib_cfg), klass)
-    cal = (calib or {}).get(bucket) or {}
-    bias = float(cal.get("bias_pct") or 0.0) if cal.get("status") == "ACCEPTED" else 0.0
+    bucket = exit_bucket(bucket_key("SELL", est.get("spread_pct"), ref, qty, visible, calib_cfg, market=market), klass)
+    cal = lookup_calibration(calib, bucket)           # tagged bucket, else its untagged base (|URGENT kept)
+    bias = float(cal.get("bias_pct") or 0.0) if cal else 0.0
     exp_unit = float(est["slippage_per_unit"]) + ref * bias / 100.0
     out.update(estimate_available=True, bucket=bucket, calibration_bias_pct=bias, reference_bid=ref,
+               market_tag=market, calibration_bucket=cal.get("used_bucket") if cal else None,
                expected_slippage_per_unit=round(exp_unit, 4), expected_fill_price=round(ref - exp_unit, 4),
                depth_units=(_f(est.get("filled_qty")) or 0.0) + (_f(est.get("unfilled_qty")) or 0.0))
     return out

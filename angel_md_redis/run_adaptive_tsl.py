@@ -21,6 +21,11 @@ Reads (None when missing or older than TSL_MAX_INPUT_AGE_SEC):
   md:oi:underlying:latest:{SYM}  md:htf:trend:latest:{SYM}  md:pivots:prevday:{SYM}
   md:candles:1m (ATR, swings, fib)  md:regime:latest  md:composite:latest:{SYM}
   md:icare:origin:{TSYM} (probability input of the approved trade, written by ICARE)
+  md:vix:latest (India VIX level + day change; V2 regime)
+
+TSL_V2_MODE=shadow (default): V2 (market regime, IV level, market-structure stop) is computed
+and published next to the live stop (v2_* fields) but the V1 stop is what exits. active: V2 is
+the stop (V1 kept in v1_* fields for comparison).
 
 Emits:
   Stream : md:tsl            events (stop moved, activation, exit, re-entry, chain changes)
@@ -115,6 +120,9 @@ HTF_PREFIX = os.getenv("HTF_TREND_LATEST_PREFIX", "md:htf:trend:latest:")
 PIVOTS_PREFIX = os.getenv("PIVOTS_PREFIX", "md:pivots:prevday:")
 COMPOSITE_PREFIX = os.getenv("COMPOSITE_LATEST_PREFIX", "md:composite:latest:")
 REGIME_KEY = os.getenv("REGIME_LATEST_KEY", "md:regime:latest")
+VIX_KEY = os.getenv("DERIVS_VIX_KEY", "md:vix:latest")
+V2_MODE = os.getenv("TSL_V2_MODE", "shadow").strip().lower()
+VIX_MAX_AGE_MS = int(float(os.getenv("TSL_VIX_MAX_AGE_SEC", "300")) * 1000)   # poller writes every ~60 s
 JOURNAL_STATS_KEY = os.getenv("JOURNAL_STATS_KEY", "md:journal:stats")
 CANDLES_1M = os.getenv("STREAM_CANDLES_1M", "md:candles:1m")
 
@@ -146,6 +154,16 @@ CFG = TSLConfig(
     watch_min=float(os.getenv("TSL_REENTRY_WATCH_MIN", str(_D.watch_min))),
     pending_ack_sec=float(os.getenv("TSL_REENTRY_ACK_SEC", str(_D.pending_ack_sec))),
     retry_sec=float(os.getenv("TSL_REENTRY_RETRY_SEC", str(_D.retry_sec))),
+    v2_active=V2_MODE == "active",
+    iv_lo=float(os.getenv("TSL_IV_LO", str(_D.iv_lo))),
+    iv_hi=float(os.getenv("TSL_IV_HI", str(_D.iv_hi))),
+    vix_volatile=float(os.getenv("TSL_VIX_VOLATILE", str(_D.vix_volatile))),
+    vix_shock_pct=float(os.getenv("TSL_VIX_SHOCK_PCT", str(_D.vix_shock_pct))),
+    shock_bar_atr=float(os.getenv("TSL_SHOCK_BAR_ATR", str(_D.shock_bar_atr))),
+    range_news=_env_range("TSL_RANGE_NEWS", _D.range_news),
+    strong_trend_tighten=float(os.getenv("TSL_STRONG_TREND_TIGHTEN", str(_D.strong_trend_tighten))),
+    structure_buffer_pct=float(os.getenv("TSL_STRUCTURE_BUFFER_PCT", str(_D.structure_buffer_pct))),
+    structure_min_room_pct=float(os.getenv("TSL_STRUCTURE_MIN_ROOM_PCT", str(_D.structure_min_room_pct))),
 )
 
 log = setup_logger("adaptive_tsl")
@@ -206,6 +224,7 @@ class Inputs:
         self.now = dt.datetime.fromtimestamp(now_ms / 1000.0, IST)
         self.regime = load_json_dict(r, REGIME_KEY)
         self.volume = load_json_dict(r, VOLUME_KEY)
+        self.vix = fresh(load_json_dict(r, VIX_KEY), now_ms, VIX_MAX_AGE_MS)
         self._docs: Dict[str, dict] = {}
 
     def doc(self, key: str, check_age: bool = True) -> dict:
@@ -284,6 +303,11 @@ def build_snapshot(inp: Inputs, sym: str, tsym: str, expiry: str = "", probabili
         fib=fib_levels(max((c.h for c in today), default=None), min((c.l for c in today), default=None)),
         probability=probability,
         eod=is_eod(inp.now),
+        iv=safe_float(greeks.get("iv")),
+        vix=safe_float(inp.vix.get("value")),
+        vix_change_pct=safe_float(inp.vix.get("change_pct")),
+        bar_range_pct=round((cs[-1].h - cs[-1].l) / cs[-1].c * 100.0, 6) if live_cs and cs[-1].c else None,
+        breadth=str(inp.regime.get("regime") or "") or None,
     )
 
 
@@ -387,6 +411,7 @@ def ensure_chain(r: redis.Redis, pos: dict, st: TradeState) -> Chain:
         sl_pct=round(st.risk_pts / entry, 6) if entry else 0.3,
         hold_ms=max(int((safe_float(pos.get("time_stop_ms")) or 0) - (safe_float(pos.get("entry_ts_ms")) or 0)), 0),
         band_floor=band_floor(origin.get("decision")), original_lots=int(safe_float(pos.get("lots")) or 0),
+        setup_level=str(origin.get("entry_level") or ""),
         state=IN_TRADE, active_trade_id=st.trade_id,
     )
     save_chain(r, c)
@@ -589,7 +614,7 @@ def set_block(r: redis.Redis, c: Chain, inp: Inputs) -> None:
         return
     eod = inp.now.replace(hour=23, minute=59, second=0, microsecond=0)
     ttl = max(int((eod - inp.now).total_seconds()), 60)
-    doc = {"chain_id": c.chain_id, "ts_ms": inp.now_ms, "side": c.side, "flipped": False}
+    doc = {"chain_id": c.chain_id, "ts_ms": inp.now_ms, "side": c.side, "flipped": False, "level": c.setup_level}
     r.set(f"{BLOCK_PREFIX}{c.symbol}:{c.side}", json.dumps(doc), ex=ttl)
     log.info("BLOCK symbol=%s side=%s chain=%s ttl=%ss", c.symbol, c.side, c.chain_id, ttl)
 
@@ -606,7 +631,7 @@ def maintain_blocks(r: redis.Redis, inp: Inputs) -> None:
 
 def main():
     r = redis.from_url(REDIS_URL, decode_responses=True)
-    log.info("START mode=%s loop=%ss writing %s / %s (cfg=%s)", MODE, LOOP_SEC, OUT_STREAM, REENTRY_STREAM, CFG)
+    log.info("START mode=%s v2=%s loop=%ss writing %s / %s (cfg=%s)", MODE, V2_MODE, LOOP_SEC, OUT_STREAM, REENTRY_STREAM, CFG)
     while True:
         t0 = time.time()
         try:

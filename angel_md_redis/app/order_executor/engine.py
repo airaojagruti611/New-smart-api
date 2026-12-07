@@ -18,6 +18,7 @@ Rules the step enforces:
 from __future__ import annotations
 
 import copy
+from dataclasses import replace as dc_replace
 from typing import List, Optional, Sequence, Tuple
 
 from . import state as S
@@ -224,6 +225,36 @@ def _slippage_gate(st: S.ExecState, cmd: ExecCommand, q: Quote, ctx: Context, no
     return [], cap, g.get("max_lots")
 
 
+def _recheck_slippage(st: S.ExecState, cmd: ExecCommand, q: Quote, ctx: Context, now_ms: int, cfg: ExecConfig,
+                      remaining_lots: int, events: List[dict]) -> Tuple[str, Optional[int], Optional[float]]:
+    """
+    Spec Module 18 §10: re-run the Slippage Estimator on the fresh quote before every re-price (MODIFY)
+    and every later slice, for the lots still to buy. Returns (verdict, max_lots, cap):
+      verdict ''    go on (cap / max_lots may tighten this order)
+              WAIT  do not re-price / place now (stale quote, no liquidity inside the limit)
+              STOP  costs now exceed the edge or the limit -> wind down, fills kept
+    Shadow mode only records (event SLIPPAGE_RECHECK when the decision changes; st.slippage_recheck).
+    """
+    if remaining_lots < 1:
+        return "", None, None
+    g = slippage_gate(dc_replace(cmd, requested_lots=remaining_lots), q, ctx, now_ms, cfg.slippage_gate_mode)
+    if g["mode"] == "off":
+        return "", None, None
+    prev = st.slippage_recheck or {}
+    summ = dict(_gate_summary(g), remaining_lots=remaining_lots)
+    if (prev.get("decision"), prev.get("reasons")) != (summ.get("decision"), summ.get("reasons")):
+        events.append(_event("SLIPPAGE_RECHECK", now_ms, **summ))
+    st.slippage_recheck = dict(summ, n=int(prev.get("n") or 0) + 1, ts_ms=now_ms)
+    if not g["enforced"]:
+        return "", None, None
+    if g["block_reasons"]:
+        return "STOP", None, None
+    if g["wait"]:
+        return "WAIT", None, None
+    gcap = g.get("cap")
+    return "", g.get("max_lots"), (max(float(gcap), q.ask) if gcap is not None else None)
+
+
 def _drive(st: S.ExecState, q: Optional[Quote], ctx: Context, now_ms: int, cfg: ExecConfig,
            rates: ChargeRates, actions: List[dict], events: List[dict]) -> None:
     cmd = _cmd(st)
@@ -270,7 +301,19 @@ def _drive(st: S.ExecState, q: Optional[Quote], ctx: Context, now_ms: int, cfg: 
             return
         if (now_ms - w["priced_ms"] >= cfg.step_sec * 1000 and w["price"] < st.cap - 1e-9
                 and w["filled"] < w["qty"]):
-            new_px = next_price(w["price"], st.step, st.cap)
+            verdict, _ml, gcap = _recheck_slippage(st, cmd, q, ctx, now_ms, cfg, remaining_lots, events)
+            if verdict == "STOP":
+                st.closing = "SLIPPAGE_RECHECK"
+                events.append(_event("SLIPPAGE_REJECT", now_ms, at="MODIFY", slippage_gate=st.slippage_recheck))
+                _wind_down(st, now_ms, actions, events)
+                return
+            if verdict == "WAIT":
+                st.block_reason = SLIPPAGE_WAIT                 # the order rests at its price meanwhile
+                return
+            cap_now = st.cap if gcap is None else min(st.cap, gcap)
+            if w["price"] >= cap_now - 1e-9:
+                return                                          # the fresh limit allows no higher price
+            new_px = next_price(w["price"], st.step, cap_now)
             actions.append({"type": "MODIFY", "order_id": w["order_id"], "price": new_px,
                             "qty": w["qty"], "prev_price": w["price"], "tradingsymbol": cmd.tradingsymbol})
             # Angel modifyOrder takes the order's TOTAL quantity (filled + open), not the remainder
@@ -302,9 +345,24 @@ def _drive(st: S.ExecState, q: Optional[Quote], ctx: Context, now_ms: int, cfg: 
     if size < 1:
         st.block_reason = "NO_DEPTH"
         return
-    price = start_price(q, cmd.tick, st.cap, cfg)
+    slice_cap = st.cap
+    if st.orders:            # the first order was checked in _start; re-check every later slice
+        verdict, max_lots, gcap = _recheck_slippage(st, cmd, q, ctx, now_ms, cfg, remaining_lots, events)
+        if verdict == "STOP":
+            st.closing = "SLIPPAGE_RECHECK"
+            events.append(_event("SLIPPAGE_REJECT", now_ms, at="SLICE", slippage_gate=st.slippage_recheck))
+            _wind_down(st, now_ms, actions, events)
+            return
+        if verdict == "WAIT":
+            st.block_reason = SLIPPAGE_WAIT
+            return
+        if max_lots is not None:
+            size = min(size, max_lots)
+        if gcap is not None:
+            slice_cap = min(st.cap, gcap)
+    price = start_price(q, cmd.tick, slice_cap, cfg)
     if st.lpp_last_price is not None:
-        price = band_requote_buy(q, cmd.tick, st.cap, st.lpp_last_price)
+        price = band_requote_buy(q, cmd.tick, slice_cap, st.lpp_last_price)
     if cmd.sl_premium is not None and price <= cmd.sl_premium + 1e-9:
         st.closing = "PRICE_BELOW_STOP"                   # the market fell to ICARE's SL: signal invalid
         events.append(_event("PRICE_BELOW_STOP", now_ms, price=price, sl=cmd.sl_premium))
@@ -450,6 +508,7 @@ def _wind_down(st: S.ExecState, now_ms: int, actions: List[dict], events: List[d
         "BROKER_REJECTED": S.PARTIAL_FILL_STOPPED if filled else S.REJECTED_BY_BROKER,
         "RESTART": S.PARTIAL_FILL_STOPPED if filled else S.CANCELLED_TIMEOUT,
         "PRICE_BELOW_STOP": S.PARTIAL_FILL_STOPPED if filled else S.CANCELLED_TIMEOUT,
+        "SLIPPAGE_RECHECK": S.PARTIAL_FILL_STOPPED if filled else S.ABORTED_SLIPPAGE_LIMIT,
     }.get(st.closing)
     if status is None:   # TIMEOUT
         if filled:
@@ -513,6 +572,7 @@ def build_report(st: S.ExecState, rates: ChargeRates, mode: str) -> dict:
         "timestamp": st.finished_ms,
         "partial_decision": st.decision,
         "slippage_gate": st.slippage_gate,
+        "slippage_recheck": st.slippage_recheck,
         "mode": mode,
     }
     if avg is not None and st.reference:

@@ -88,6 +88,7 @@ from typing import Dict, List, Optional
 
 import redis
 
+from app.adaptive_tsl import is_new_setup
 from app.broker_account import paper_snapshot
 from app.candle_io import read_last_candles_multi
 from app.config import load_symbols
@@ -123,6 +124,8 @@ TSL_MODE = os.getenv("TSL_MODE", "shadow").strip().lower()
 OUT_STREAM = os.getenv("STREAM_ICARE", "md:icare")
 OUT_MAXLEN = int(os.getenv("STREAM_MAXLEN_ICARE", "200000"))
 LATEST_KEY_PREFIX = os.getenv("ICARE_LATEST_PREFIX", "md:icare:latest:")
+HEARTBEAT_KEY = os.getenv("ICARE_HEARTBEAT_KEY", "md:icare:heartbeat")
+HEARTBEAT_TTL_SEC = int(os.getenv("ICARE_HEARTBEAT_TTL_SEC", "600"))
 
 ACCOUNT_KEY = os.getenv("ACCOUNT_LATEST_KEY", "md:account:latest")
 POSITION_OPEN_PREFIX = os.getenv("POSITION_OPEN_PREFIX", "md:position:open:")
@@ -570,6 +573,7 @@ def build_payload(
               "spread_pct", "strike_score", "hold_minutes", "entry_signal", "entry_bar_ts_ms",
               "reentry", "chain_id", "parent_trade_id", "reentry_no",
               "trade_score", "rank", "rank_decision", "rank_confidence", "rank_mode", "rank_components",
+              "rank_candidate_id",
               "regime", "bucket_key", "bucket_key_ext", "hist_score", "learning_bucket"):
         payload.setdefault(k, str(prob.get(k) or ""))
     payload["risk_taken"] = payload["expected_max_loss"]
@@ -703,6 +707,25 @@ def trade_plan(res: ICAREResult, msg: dict, payload: Dict[str, str], now_ms: int
     }
 
 
+def block_active(r: redis.Redis, sym: str, side: str, fields: dict, now_ms: int) -> bool:
+    """Module 18 block after two failed re-entries. It also ends on a completely new setup
+    (a fresh entry on a different pivot level, after the block): the block is then removed."""
+    key = f"{BLOCK_PREFIX}{sym}:{side}"
+    raw = r.get(key)
+    if raw is None:
+        return False
+    try:
+        doc = json.loads(raw)
+    except Exception:
+        doc = {}
+    ok, why = is_new_setup(doc if isinstance(doc, dict) else {}, fields, now_ms)
+    if ok:
+        r.delete(key)
+        log.info("UNBLOCK_NEW_SETUP symbol=%s side=%s %s chain=%s", sym, side, why, doc.get("chain_id"))
+        return False
+    return True
+
+
 def handle_message(
     r: redis.Redis, stream: str, msg_id, fields: dict, symbols: set, sectors: Dict[str, str], now_ms: int,
     max_signal_age_ms: int = MAX_SIGNAL_AGE_MS, corr: Optional[CorrelationCache] = None,
@@ -718,7 +741,7 @@ def handle_message(
         return None
 
     pf, base_flags, positions = load_portfolio(r, sectors, now_ms)
-    blocked = bool(r.exists(f"{BLOCK_PREFIX}{sym}:{str(fields.get('side') or '').upper()}"))
+    blocked = block_active(r, sym, str(fields.get("side") or "").upper(), fields, now_ms)
     fo_banned = bool(r.sismember(FO_BAN_KEY, sym))
     model = None
     if corr is not None:
@@ -808,6 +831,10 @@ def main():
     corr = CorrelationCache(sectors) if CORR_ENABLED else None
 
     while True:
+        # Liveness for the circuit breaker (CB_RISK_HEARTBEAT_KEY): written every loop, idle or not,
+        # so "Risk Management not responding" is detectable (spec 17 §2.5).
+        r.set(HEARTBEAT_KEY, json.dumps({"ts_ms": int(time.time() * 1000), "worker": "icare"}),
+              ex=HEARTBEAT_TTL_SEC)
         resp = r.xreadgroup(groupname=GROUP, consumername=CONSUMER,
                             streams={IN_STREAM: ">", REENTRY_STREAM: ">"}, count=500, block=2000)
         if not resp:

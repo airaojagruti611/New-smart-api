@@ -62,12 +62,9 @@ def hard_gates(
         ctx.open_positions < ctx.max_open_trades
         and ctx.open_risk < capital * ctx.max_portfolio_risk_pct / 100.0
     )
-    if c.ltp is not None and c.upper_circuit and c.lower_circuit:
-        band = cfg.circuit_band_pct / 100.0
-        g["circuit"] = c.lower_circuit * (1 + band) < c.ltp < c.upper_circuit * (1 - band)
-    else:
-        g["circuit"] = True
-        flags.append("CIRCUIT_UNCHECKED")
+    g["circuit"], circ_flag = circuit_gate(c, cfg)
+    if circ_flag:
+        flags.append(circ_flag)
     g["direction"] = not direction_conflict
     g["ev"] = ev_per_lot is not None and ev_per_lot > 0
     g["ev_min"] = ev_per_risk is not None and ev_per_risk >= cfg.profile.min_ev_r
@@ -75,6 +72,23 @@ def hard_gates(
     if tv_flag:
         flags.append(tv_flag)
     return g, flags
+
+
+def circuit_gate(c: Candidate, cfg: RankConfig) -> Tuple[bool, str]:
+    """(passed, flag). Blocks when the contract trades within circuit_band_pct of either
+    limit (near upper: no sellers to buy from; near lower: no buyers to exit to). Each
+    limit is checked on its own when present (> 0); no LTP or no limit -> passes,
+    flagged CIRCUIT_UNCHECKED (feed omitted the band)."""
+    up = c.upper_circuit if c.upper_circuit and c.upper_circuit > 0 else None
+    lo = c.lower_circuit if c.lower_circuit and c.lower_circuit > 0 else None
+    if c.ltp is None or c.ltp <= 0 or (up is None and lo is None):
+        return True, "CIRCUIT_UNCHECKED"
+    band = cfg.circuit_band_pct / 100.0
+    if up is not None and c.ltp >= up * (1 - band):
+        return False, ""
+    if lo is not None and c.ltp <= lo * (1 + band):
+        return False, ""
+    return True, ""
 
 
 def trend_vol_gate(c: Candidate, cfg: RankConfig) -> Tuple[bool, str]:

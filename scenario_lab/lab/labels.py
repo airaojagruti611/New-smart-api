@@ -27,8 +27,11 @@ import numpy as np
 import pandas as pd
 
 from lab.live_code import IST
+from dataclasses import replace as dc_replace
+
+from app.journal_engine.exit_probability import label_trade
 from app.journal_engine.exit_replay import (ExitPolicy, ReplayResult, TradePath, evaluate, parse_policies,
-                                            replay)
+                                            profit_lock_policy, replay)
 from app.journal_engine.path import PathPoint
 from app.journal_engine.recommendation import validate_candidate
 from app.order_executor.charges import ChargeRates, charges
@@ -41,6 +44,15 @@ MILESTONES = (20.0, 40.0, 60.0, 100.0)
 DEFAULT_POLICIES = ("SL15_T10:15:10:0;SL10_T8:10:8:0;SL10_T12:10:12:0;SL15_T12_A10:15:12:10;"
                     "SL20_T15_A20:20:15:20;SL15_TGT40:15:-:0:40;SL25_NOTRAIL:25:-:0")
 BASE_POLICY = "SL15_T10"
+LIVE_POLICY = "ADAPTIVE_TSL"           # what runs live today (Module 18): the exit verdict's baseline
+
+# Profit-lock + runner (spec Module 20 §5). Before +40 % it is SL15_T10; from +40 % half the lots
+# trail 8 % ("lock") and the other half trail 12 % while the Supertrend votes still back the trade
+# ("runner"; else 8 %). Replayed on a 2-lot unit (a 1-lot trade cannot split) with the buy charged
+# as two 1-lot orders, so its costs per lot equal the 1-lot rules'.
+PROFIT_LOCK_LOTS = 2
+EXTRA_POLICIES = (profit_lock_policy("PROFIT_LOCK", 15.0, 10.0, 40.0, 8.0, 12.0, 0.5),)
+STRONG_VOTES = 3                       # >= 3 of 4 Supertrend timeframes on the trade's side = trend strong
 
 
 def load_lots() -> Dict[str, int]:
@@ -75,6 +87,42 @@ def path_points(path: pd.DataFrame, half_spread_pct: float, tick: float = 0.05) 
     return tuple(pts)
 
 
+def with_trend(points: Sequence[PathPoint], ctx, side: str) -> Tuple[PathPoint, ...]:
+    """Mark each observation strong / not strong from the underlying bar CLOSED at or before it
+    (causal: lab.adaptive.Context.at). CE needs bullish votes, PE bearish."""
+    key = "st_bull" if str(side).upper() == "CE" else "st_bear"
+    out = []
+    for p in points:
+        c = ctx.at(p.ts_ms) if ctx is not None else None
+        v = c.get(key) if c else None
+        strong = None if v is None or not np.isfinite(v) else bool(v >= STRONG_VOTES)
+        out.append(dc_replace(p, strong=strong))
+    return tuple(out)
+
+
+def two_lot_cost(cost_fn):
+    """Profit-lock unit: the 2-lot buy is charged as two 1-lot orders (fair vs the 1-lot rules)."""
+    return lambda side, turnover, orders: cost_fn(side, turnover, orders * (PROFIT_LOCK_LOTS if side == "BUY" else 1))
+
+
+PROB_MILESTONES = MILESTONES
+PROB_FIELDS = ("trade_id", "policy", "entry_ts_ms", "exit_ts_ms", "hit_fixed_stop", "meaningful_profit", "reversal",
+               "preserved", "exceptional", *(f"reach_{int(m)}" for m in MILESTONES),
+               *(f"before_{int(m)}" for m in MILESTONES))
+
+
+def prob_row(tp: TradePath, policy, res: ReplayResult) -> dict:
+    """The live Module 20 §4 labels (exit_probability.label_trade) flattened for Parquet."""
+    lab = label_trade(tp, policy, res, PROB_MILESTONES)
+    row = {k: lab[k] for k in ("trade_id", "policy", "entry_ts_ms", "hit_fixed_stop", "meaningful_profit",
+                               "reversal", "preserved", "exceptional")}
+    row["exit_ts_ms"] = res.exit_ts_ms
+    for m in MILESTONES:
+        row[f"reach_{int(m)}"] = lab["reach"][f"{m:g}"]
+        row[f"before_{int(m)}"] = lab["before_stop"][f"{m:g}"]
+    return row
+
+
 def milestone_labels(points: Sequence[PathPoint], entry: float, sl_pct: float,
                      until_ms: int) -> Dict[str, object]:
     """+m % reached BEFORE the fixed SL (whole path up to the time stop), MFE / MAE."""
@@ -101,14 +149,24 @@ def milestone_labels(points: Sequence[PathPoint], entry: float, sl_pct: float,
 
 def label_symbol(setups: pd.DataFrame, paths: pd.DataFrame, policies: Sequence[ExitPolicy], lot: int,
                  rates: ChargeRates, hold_min: float = 60.0, half_spread_pct: float = 0.5,
-                 base: str = BASE_POLICY) -> Tuple[pd.DataFrame, List[ReplayResult]]:
-    """One row per ENTERED setup x strike offset: features + per-policy net % + base-policy labels."""
+                 base: str = BASE_POLICY, adaptive: Sequence = (), context: Optional[pd.DataFrame] = None,
+                 extra: Sequence[ExitPolicy] = (), prob_rows: Optional[list] = None,
+                 ) -> Tuple[pd.DataFrame, List[ReplayResult]]:
+    """One row per ENTERED setup x strike offset: features + per-policy net % + base-policy labels.
+    `adaptive` (lab.adaptive.AdaptivePolicy) rules also run the live Module 18 engine on the same
+    path; they need `context` (Phase 1 context.parquet). `extra` = profit-lock rules (2-lot unit,
+    trend strength from `context`). `prob_rows`, when a list, receives one prob_row() per result."""
     entered = setups[setups["entered"].fillna(False)].copy()
     if entered.empty:
         return pd.DataFrame(), []
     grouped = {k: g.sort_values("ts_ms") for k, g in paths.groupby(["setup_id", "strike_offset"])}
     cost_fn = cost_fn_for(rates)
     base_pol = next(p for p in policies if p.name == base)
+    ctx = None
+    if adaptive or (extra and context is not None):
+        from .adaptive import Context, greeks_points, replay_adaptive
+        ctx = Context(context)
+    cost_2lot = two_lot_cost(cost_fn)
     rows, results = [], []
     for r in entered.itertuples(index=False):
         g = grouped.get((r.setup_id, r.strike_offset))
@@ -124,13 +182,30 @@ def label_symbol(setups: pd.DataFrame, paths: pd.DataFrame, policies: Sequence[E
         row = r._asdict()
         row["lot_size"] = lot
         row["trade_id"] = tid
+        done = []
         for pol in policies:
-            res = replay(tp, pol, 0.0, cost_fn)
+            done.append((tp, pol, replay(tp, pol, 0.0, cost_fn)))
+        if extra:
+            tp2 = dc_replace(tp, qty=float(lot * PROFIT_LOCK_LOTS),
+                             points=with_trend(pts, ctx, str(r.side)) if ctx is not None else pts)
+            for pol in extra:
+                res = replay(tp2, pol, 0.0, cost_2lot)
+                k = float(PROFIT_LOCK_LOTS)          # rupees per lot, comparable with the 1-lot rules
+                done.append((tp2, pol, dc_replace(res, gross_pnl=round(res.gross_pnl / k, 2),
+                                                  costs=round(res.costs / k, 2), net_pnl=round(res.net_pnl / k, 2))))
+        if adaptive:
+            gk = greeks_points(g)
+            for ap in adaptive:
+                done.append((tp, ap, replay_adaptive(tid, r, pts, gk, ctx, ap, lot, time_stop, eod_ms(entry_ts),
+                                                     cost_fn)))
+        for tpx, pol, res in done:
             row[f"net_pct__{pol.name}"] = res.net_pct
             row[f"net_rs__{pol.name}"] = res.net_pnl
             row[f"exit_reason__{pol.name}"] = res.exit_reason
             row[f"exit_ts__{pol.name}"] = res.exit_ts_ms
             results.append(res)
+            if prob_rows is not None:
+                prob_rows.append(prob_row(tpx, pol, res))
         row.update(milestone_labels(pts, float(r.entry_price), base_pol.sl_pct, time_stop))
         row["y_net_pct"] = row[f"net_pct__{base}"]
         row["y_win"] = row["y_net_pct"] > 0
@@ -176,6 +251,18 @@ def policy_report(results: Sequence[ReplayResult], policies: Sequence[ExitPolicy
             vals.append(validate_candidate(p.name, base, res, base_res, holdout_frac, min_holdout, 0.5, 20.0, 4))
         del res
     return pd.DataFrame(rows), vals
+
+
+def all_policy_names(policies: Sequence[ExitPolicy], extra: Sequence = EXTRA_POLICIES,
+                     adaptive: Sequence = ()) -> List[str]:
+    return [p.name for p in policies] + [p.name for p in extra] + [p.name for p in adaptive]
+
+
+def prob_frame(rows: Sequence[dict]) -> pd.DataFrame:
+    df = pd.DataFrame(list(rows), columns=list(PROB_FIELDS))
+    for c in PROB_FIELDS[4:]:
+        df[c] = df[c].astype("int8")
+    return df
 
 
 def parse(raw: Optional[str]) -> List[ExitPolicy]:

@@ -102,7 +102,7 @@ FORWARD_FIELDS = (
     "liquidity_score", "liquidity_band", "spread_pct", "lot_size", "projected_premium",
     "projected_premium_gain", "projected_premium_gain_iv_down", "projected_premium_change_adverse",
     "projected_delta", "reasons", "top", "entry_signal", "entry_strength", "entry_price",
-    "entry_bar_ts_ms", "regime", "bucket_key", "bucket_key_ext", "hist_score", "learning_bucket",
+    "entry_bar_ts_ms", "entry_level", "regime", "bucket_key", "bucket_key_ext", "hist_score", "learning_bucket",
 )
 
 # Calibration (brief: "a real probability"): calibrated_probability = score shrunk toward the

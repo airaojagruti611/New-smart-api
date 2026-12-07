@@ -14,8 +14,11 @@ def cand(sym, score=80.0, conf=100.0, side="CE", opts=None, side_pct=None):
     return Candidate(sym, side, score, conf, "TREND", side_pct, tuple(opts or [opt(ts=sym)]))
 
 
-def test_budget_64000():
-    assert deployable_budget(100000) == (20000, 80000, 64000)
+def test_budget_shared_rule():
+    # spec §18.3 formula (shared with ICARE): B_new = min(C_deploy, available x U_max)
+    assert deployable_budget(100000) == (20000, 80000, 80000)
+    assert deployable_budget(100000, CapitalConfig(u_max_pct=64.0)) == (20000, 80000, 64000)  # brief's example
+    assert deployable_budget(50000, total_capital=100000) == (20000, 30000, 30000)            # reserve on TOTAL
 
 
 def test_charges_positive_and_zero_guard():
@@ -26,14 +29,14 @@ def test_charges_positive_and_zero_guard():
 def test_scenario_a_four_trades():
     out = allocate([cand(f"S{i}") for i in range(4)], 100000, LOOSE)
     assert all(a.status == "OK" and a.lots == 3 for a in out)  # 16000 / ~5050 -> 3
-    assert sum(a.allocated for a in out) <= 64000
+    assert sum(a.allocated for a in out) <= 80000
     assert all(a.binding_limit == "L_budget" for a in out)
 
 
 def test_scenario_b_twelve_trades():
     out = allocate([cand(f"S{i}") for i in range(12)], 100000, LOOSE)
     assert all(a.lots == 1 for a in out)  # 5333 each -> 1 lot
-    assert sum(a.allocated for a in out) <= 64000
+    assert sum(a.allocated for a in out) <= 80000
 
 
 def test_zero_denominator():
@@ -43,8 +46,8 @@ def test_zero_denominator():
 
 
 def test_floor_never_rounds_up():
-    a = allocate([cand("A")], 100000, LOOSE)[0]  # 64000 / ~5050 = 12.67
-    assert a.lots == 12 and a.allocated <= 64000
+    a = allocate([cand("A")], 100000, LOOSE)[0]  # 80000 / ~5050 = 15.8
+    assert a.lots == 15 and a.allocated <= 80000
 
 
 def test_fallback_to_affordable_strike():
@@ -91,3 +94,16 @@ def test_fallback_strike_never_borrows_primary_premium():
     assert [o.tradingsymbol for o in c.options] == ["A"]  # B has no own price -> dropped
     assert c.options[0].liquidity_score == 30             # primary enriched from its top3 row
     assert c.regime_class == "HIGH_VOL"
+
+
+# pytest is not installed here: run the plain test functions under `unittest discover` too
+import unittest  # noqa: E402
+
+
+class CapitalAllocFunctions(unittest.TestCase):
+    pass
+
+
+for _n, _fn in list(globals().items()):
+    if _n.startswith("test_") and callable(_fn):
+        setattr(CapitalAllocFunctions, _n, (lambda f: lambda self: f())(_fn))

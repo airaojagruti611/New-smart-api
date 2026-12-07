@@ -23,6 +23,11 @@ Capital Allocation Engine (app/capital_alloc.py) share. No I/O.
       L_budget = floor(A_i / (E x Q + C_entry))
   §5  Low-capital mode: when no whole lot fits, report the minimum capital shortfall
       (cheapest suitable lot cost - money available) instead of forcing a trade.
+  §3  Deployable budget (ONE formula, used by ICARE and the Capital Allocation Engine):
+        reserve  = total capital x reserve_pct      (share of TOTAL capital: does not shrink as money is used)
+        C_deploy = max(0, available - reserve)
+        B_new    = min(C_deploy, available x U_max)  (Rs 1,00,000 at 20 % / 80 % -> Rs 80,000;
+                   the brief's Rs 64,000 example corresponds to CAPITAL_U_MAX_PCT=64)
   §8  Pending-order reservation: capital / stop risk promised to approvals still being
       executed is taken off the budget so the same funds are never allocated twice.
 
@@ -205,6 +210,17 @@ def risk_per_lot(
     slip = slip_unit * lot
     return {"price_risk": round(price_risk, 2), "charges": round(ch, 2), "slippage_buffer": round(slip, 2),
             "risk_per_lot": round(price_risk + ch + slip, 2)}
+
+
+def deploy_budget(total_capital: Optional[float], available: Optional[float],
+                  reserve_pct: float, u_max_pct: float) -> Tuple[float, float, float]:
+    """Spec §18.3 (reserve, C_deploy, B_new). `available` is already net of pending reservations.
+    total_capital None -> available (no separate account size known)."""
+    avail = max(float(available or 0.0), 0.0)
+    cap = avail if total_capital is None else max(float(total_capital), 0.0)
+    reserve = cap * max(reserve_pct, 0.0) / 100.0
+    c_deploy = max(0.0, avail - reserve)
+    return reserve, c_deploy, min(c_deploy, avail * max(u_max_pct, 0.0) / 100.0)
 
 
 def floor_lots(numer: Optional[float], per_lot: Optional[float]) -> int:

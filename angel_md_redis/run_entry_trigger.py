@@ -15,7 +15,7 @@ import time
 import redis
 
 from app.config import load_symbols
-from app.entry_trigger import entry_trigger
+from app.entry_trigger import CONFIRMATION_GATES, entry_trigger
 from app.freshness import env_ms, is_fresh_ts, is_stale_message, ts_field_ms
 from app.logging_setup import setup_logger
 from app.redis_store import ensure_group
@@ -35,6 +35,15 @@ GREEKS_PHASE_UNDERLYING_PREFIX = os.getenv("GREEKS_PHASE_UNDERLYING_PREFIX", "md
 # Market breadth gate (md:regime:latest from run_market_regime.py): strict | oppose | off.
 REGIME_LATEST_KEY = os.getenv("REGIME_LATEST_KEY", "md:regime:latest")
 BREADTH_MODE = os.getenv("ENTRY_BREADTH_GATE", "oppose").strip().lower()
+# enforce (default): every confirmation gate must pass. shadow: the gates in
+# ENTRY_SHADOW_GATES are evaluated and recorded (gate_shadow field) but a
+# Module 1 BUY is emitted even when they fail.
+GATE_MODE = os.getenv("ENTRY_GATE_MODE", "enforce").strip().lower()
+SHADOW_GATES = frozenset(
+    g.strip().lower()
+    for g in os.getenv("ENTRY_SHADOW_GATES", ",".join(CONFIRMATION_GATES)).split(",")
+    if g.strip().lower() in CONFIRMATION_GATES
+) if GATE_MODE == "shadow" else frozenset()
 
 OUT_STREAM = os.getenv("STREAM_ENTRY_TRIGGER", "md:entry:trigger")
 OUT_MAXLEN = int(os.getenv("STREAM_MAXLEN_ENTRY_TRIGGER", "200000"))
@@ -198,6 +207,7 @@ def process_level_message(r, msg_id, fields: dict, now_ms: int, symbols) -> dict
         greeks_phase_pe=str(gp_pe.get("phase") or ""),
         market_breadth=None if BREADTH_MODE == "off" else breadth,
         breadth_mode=BREADTH_MODE,
+        shadow_gates=SHADOW_GATES,
     )
     reason = result.reason
     if not fresh_vol and raw_volume_signal:
@@ -235,6 +245,8 @@ def process_level_message(r, msg_id, fields: dict, now_ms: int, symbols) -> dict
         "oi_positioning": oi_positioning,
         "market_breadth": breadth,
         "breadth_gate": BREADTH_MODE,
+        "gate_mode": GATE_MODE,
+        "gate_shadow": result.gate_shadow,
         "oi_target_strike": "" if result.oi_target_strike is None else str(result.oi_target_strike),
     }
 
@@ -294,12 +306,15 @@ def main():
 
     log.info(
         "START reading %s + HTF/ST/EMA/volume latest, writing %s "
-        "(max_age_ms=%s max_signal_age_ms=%s symbols=%d)",
+        "(max_age_ms=%s max_signal_age_ms=%s symbols=%d gate_mode=%s shadow_gates=%s breadth=%s)",
         IN_LEVEL,
         OUT_STREAM,
         MAX_AGE_MS,
         MAX_SIGNAL_AGE_MS,
         len(symbols),
+        GATE_MODE,
+        ",".join(sorted(SHADOW_GATES)) or "-",
+        BREADTH_MODE,
     )
 
     # Re-read our own pending (delivered but un-ACKed, e.g. after a crash)

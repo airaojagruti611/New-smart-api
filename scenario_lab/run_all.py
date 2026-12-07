@@ -7,11 +7,15 @@ Backtest + AI model, every offline phase in order (the client runs this one comm
 
   Phase 1   phase1.py           clean Fyers files + replay entry rules -> data/setups
   Phase 2   phase2_labels.py    label outcomes, compare exit rules      -> data/labels
+  Phase 2b  phase2b_exit_learning.py  exit rules vs live ADAPTIVE_TSL per market condition, locked
+                                final period, evidence for the live journal -> reports, data/journal
   Phase 3   phase3_baselines.py simple models, walk-forward             -> reports
   Phase 4   phase4_model.py     LightGBM, calibration, verdict, model   -> data/models
   Phase 4b  phase4b_backtest.py portfolio backtest on out-of-sample     -> reports
 
-Every phase is resumable / re-runnable. Results: reports/*.md (send back) + data/models/ (send back).
+Phase 2b runs LAST because its AI_TOP scope uses Phase 4's out-of-sample picks.
+Every phase is resumable / re-runnable. Results: reports/ (send back, includes backtest_evidence.sqlite3)
++ data/models/ (send back).
 """
 
 from __future__ import annotations
@@ -31,7 +35,7 @@ def main() -> int:
     ap.add_argument("--raw", help="Fyers folder with eq_1d/ eq_1m/ fut_1m/ opt_1m/ (needed for Phase 1)")
     ap.add_argument("--symbols")
     ap.add_argument("--workers", type=int)
-    ap.add_argument("--from", dest="start", default="1", choices=["1", "2", "3", "4", "4b"])
+    ap.add_argument("--from", dest="start", default="1", choices=["1", "2", "3", "4", "4b", "2b"])
     ap.add_argument("--min-train-months", type=int, default=3)
     ap.add_argument("--base", help="exit rule the model learns (default SL15_T10)")
     a = ap.parse_args()
@@ -44,7 +48,8 @@ def main() -> int:
                     *(["--workers", str(a.workers)] if a.workers else [])]),
              ("3", [sys.executable, "phase3_baselines.py", *mtm]),
              ("4", [sys.executable, "phase4_model.py", *mtm]),
-             ("4b", [sys.executable, "phase4b_backtest.py"])]
+             ("4b", [sys.executable, "phase4b_backtest.py"]),
+             ("2b", [sys.executable, "phase2b_exit_learning.py"])]     # last: AI_TOP needs Phase 4
     order = [s for s, _ in steps]
     env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}   # Windows consoles / logs
     for name, cmd in steps[order.index(a.start):]:
@@ -55,7 +60,8 @@ def main() -> int:
         if rc not in (0, 1):
             print(f"stopped at Phase {name}; fix the message above and re-run with --from {name}")
             return rc
-    print("\nAll phases done. Send back: scenario_lab/reports/ and scenario_lab/data/models/")
+    print("\nAll phases done. Send back: scenario_lab/reports/ (incl. backtest_evidence.sqlite3) and "
+          "scenario_lab/data/models/")
     return 0
 
 

@@ -13,6 +13,10 @@ compare it with the pre-trade estimate, and recalibrate. No I/O.
 
   Buckets (separate parameters, spec §7): side x liquidity (spread) x premium band x size
       BUY|LIQ|P20-100|SMALL ...
+  + market tag (2026-12-07, spec §5 / §7 volatility + time to expiry):
+      |EXP  expiry day of the contract           |HV  market vol regime HIGH / EXTREME
+      (EXP wins; normal days keep the untagged bucket). A tagged bucket with no ACCEPTED
+      calibration yet falls back to its untagged base bucket (lookup_calibration).
 
   Recalibration — never blindly after every trade:
       * at least `min_samples` errors in the bucket,
@@ -60,12 +64,39 @@ def premium_band(premium: Optional[float]) -> str:
     return "P300+"
 
 
+MARKET_TAGS = ("EXP", "HV")
+
+
+def market_tag(vol_regime: Optional[str] = None, expiry_today: bool = False) -> str:
+    """'EXP' on the contract's expiry day, 'HV' when the market vol regime is HIGH / EXTREME, else ''."""
+    if expiry_today:
+        return "EXP"
+    return "HV" if str(vol_regime or "").strip().upper() in ("HIGH", "EXTREME") else ""
+
+
 def bucket_key(side: str, spread_pct: Optional[float], premium: Optional[float],
-               qty: Optional[float], depth_units: Optional[float], cfg: CalibrationConfig = CalibrationConfig()) -> str:
+               qty: Optional[float], depth_units: Optional[float], cfg: CalibrationConfig = CalibrationConfig(),
+               market: str = "") -> str:
     liq = "LIQ" if spread_pct is not None and spread_pct <= cfg.liquid_spread_pct else "ILLIQ"
     size = "LARGE" if (qty and depth_units and depth_units > 0 and qty > depth_units * cfg.large_depth_share) \
         else "SMALL"
-    return f"{side.upper()}|{liq}|{premium_band(premium)}|{size}"
+    base = f"{side.upper()}|{liq}|{premium_band(premium)}|{size}"
+    return f"{base}|{market}" if market in MARKET_TAGS else base
+
+
+def base_bucket(bucket: str) -> str:
+    """The bucket without its market tag (|EXP / |HV); other suffixes (|URGENT) are kept."""
+    return "|".join(p for p in str(bucket or "").split("|") if p not in MARKET_TAGS)
+
+
+def lookup_calibration(calib: Optional[Dict[str, dict]], bucket: str) -> Dict[str, object]:
+    """The ACCEPTED calibration record for `bucket`, else for its untagged base bucket, else {}.
+    The result carries `used_bucket`."""
+    for b in (bucket, base_bucket(bucket)):
+        rec = (calib or {}).get(b) or {}
+        if rec.get("status") == "ACCEPTED":
+            return dict(rec, used_bucket=b)
+    return {}
 
 
 def join_fill(estimate: dict, report: dict, cfg: CalibrationConfig = CalibrationConfig()) -> Optional[dict]:
@@ -109,6 +140,11 @@ def join_fill(estimate: dict, report: dict, cfg: CalibrationConfig = Calibration
         "error_pct": round(act["pct"] - est_pct, 4),            # vs the published (calibrated) estimate
         "model_error_pct": round(act["pct"] - raw_unit / ref_decision * 100.0, 4),   # recalibration input
         "mid_to_fill": round((fill - mid) if side == "BUY" else (mid - fill), 4) if mid else None,
+        # spec §10 cost split, per unit: spread crossing (mid -> best quote at decision) + slippage beyond
+        # that quote (actual_slippage_per_unit) = mid_to_fill; charges are kept separately below
+        "spread_cost_per_unit": round((ref_decision - mid) if side == "BUY" else (mid - ref_decision), 4) if mid else None,
+        "spread_cost": round(((ref_decision - mid) if side == "BUY" else (mid - ref_decision)) * filled, 2) if mid else None,
+        "slippage_cost": round(act["per_unit"] * filled, 2),
         "improvement": act["per_unit"] < 0,
         "partial": (finite_float(report.get("remaining_lots")) or 0) > 0,
         "charges": (report.get("charges") or {}).get("total") if isinstance(report.get("charges"), dict)

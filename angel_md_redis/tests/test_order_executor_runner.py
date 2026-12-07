@@ -253,5 +253,14 @@ class IntegrationTest(unittest.TestCase):
         self.assertEqual(loss["win"], 0)                             # gross +300, net -260
 
 
+def setUpModule():  # breaker per-order caps off (tests/breaker_caps.py; conftest.py is pytest-only)
+    from tests import breaker_caps
+    breaker_caps.disable()
+
+
+def tearDownModule():
+    from tests import breaker_caps
+    breaker_caps.restore()
+
 if __name__ == "__main__":
     unittest.main()

@@ -45,6 +45,7 @@ ICARE consumes md:ranking (rank_emit=1 only).
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import os
 import time
@@ -61,6 +62,11 @@ from app.trade_ranking import Candidate, Context, RankConfig, RankResult, TradeR
 from app.trade_ranking.config import WEIGHTS
 from app.trade_ranking.portfolio import CycleSummary
 from app.trade_ranking.sl_tsl import propose_tsl, trend_vol
+from app.trade_ranking.slippage import round_trip_slippage_per_lot
+from app.market_vol import load_vol_regime
+from app.option_pricing import IST
+from app.slippage_calibration import market_tag
+from app.order_executor.market import quote_from_bidask
 from run_adaptive_tsl import CFG as TSL_CFG
 from run_adaptive_tsl import Inputs, build_snapshot
 from run_icare import CFG as ICARE_CFG
@@ -86,6 +92,8 @@ PI_GATE_CFG = PIGateConfig.from_env()
 
 ACCOUNT_KEY = os.getenv("ACCOUNT_LATEST_KEY", "md:account:latest")
 BLOCK_PREFIX = os.getenv("TSL_BLOCK_PREFIX", "md:tsl:block:")
+ICARE_LATEST_PREFIX = os.getenv("ICARE_LATEST_PREFIX", "md:icare:latest:")   # run_icare.py verdict
+SLIPPAGE_CALIB_PREFIX = os.getenv("SLIPPAGE_CALIB_PREFIX", "md:slippage:calib:")  # run_slippage_estimator.py
 INDICATOR_PREFIX = os.getenv("INDICATOR_SCORE_LATEST_PREFIX", "md:indicator:score:latest:")
 IMBALANCE_PREFIX = os.getenv("IMBALANCE_LATEST_PREFIX", "md:imbalance:latest:")
 BIDASK_PREFIX = os.getenv("BIDASK_LATEST_PREFIX", "md:bidask:latest:")
@@ -130,6 +138,7 @@ CFG = RankConfig(
     circuit_band_pct=float(os.getenv("RANK_CIRCUIT_BAND_PCT", str(_D.circuit_band_pct))),
     max_per_sector=int(os.getenv("RANK_MAX_PER_SECTOR", str(_D.max_per_sector))),
     veto_weak_trend_high_vol=os.getenv("RANK_VETO_WEAK_HIGH_VOL", "1") == "1",
+    include_slippage=os.getenv("RANK_INCLUDE_SLIPPAGE", "1") == "1",
 )
 
 log = setup_logger("trade_ranking")
@@ -178,7 +187,20 @@ def em_fit_from_top(prob: dict) -> Optional[float]:
 
 # ── candidate assembly ─────────────────────────────────────────────────
 
-def build_candidate(prob: dict, inp: Inputs, sectors: Dict[str, str]) -> Candidate:
+def load_slippage_calib(r: redis.Redis) -> Dict[str, dict]:
+    """bucket -> md:slippage:calib:{bucket} (Module 19 recalibration from real fills)."""
+    out: Dict[str, dict] = {}
+    for k in r.scan_iter(match=f"{SLIPPAGE_CALIB_PREFIX}*", count=500):
+        if k.startswith(f"{SLIPPAGE_CALIB_PREFIX}stats:"):
+            continue
+        rec = _json(r.get(k), {})
+        if isinstance(rec, dict) and rec:
+            out[k[len(SLIPPAGE_CALIB_PREFIX):]] = rec
+    return out
+
+
+def build_candidate(prob: dict, inp: Inputs, sectors: Dict[str, str],
+                    slippage_calib: Optional[Dict[str, dict]] = None, vol_regime: str = "") -> Candidate:
     """Probability message (+ SIE context) + live latest keys -> Candidate. Stale -> None."""
     now = inp.now_ms
     sym = str(prob.get("symbol") or "").upper()
@@ -211,6 +233,13 @@ def build_candidate(prob: dict, inp: Inputs, sectors: Dict[str, str]) -> Candida
     snap = build_snapshot(inp, sym, tsym, str(prob.get("expiry") or ""))
     tsl_pct, tsl_rule = propose_tsl(snap, side, TSL_CFG)
     trend_label, vol_band = trend_vol(snap, side, TSL_CFG)
+    lot_size = safe_float(prob.get("lot_size"))
+    slip_lot = None
+    if CFG.include_slippage and ba and lot_size:
+        today = dt.datetime.fromtimestamp(now / 1000, IST).date().isoformat()
+        market = market_tag(vol_regime, str(prob.get("expiry") or "")[:10] == today)
+        slip_lot, _ = round_trip_slippage_per_lot(quote_from_bidask(ba), CFG.target_lots, lot_size, slippage_calib,
+                                                  market=market)
     try:
         hist_samples = int(safe_float(prob.get("history_samples")) or 0)
     except Exception:
@@ -248,7 +277,8 @@ def build_candidate(prob: dict, inp: Inputs, sectors: Dict[str, str]) -> Candida
         st_bias=_s(st.get("bias")),
         amd_phase=_s(greeks.get("phase")),
         premium=safe_float(ba.get("mid")) or safe_float(prob.get("premium")),
-        lot_size=safe_float(prob.get("lot_size")),
+        lot_size=lot_size,
+        slippage_cost_per_lot=slip_lot,
         projected_gain=safe_float(prob.get("projected_premium_gain")),
         projected_gain_iv_down=safe_float(prob.get("projected_premium_gain_iv_down")),
         adverse_change=safe_float(prob.get("projected_premium_change_adverse")),
@@ -259,6 +289,9 @@ def build_candidate(prob: dict, inp: Inputs, sectors: Dict[str, str]) -> Candida
         liquidity_max_lots=liquidity_max_lots(liq),
         tsl_pct=tsl_pct,
         tsl_rule=tsl_rule,
+        ltp=safe_float(ba.get("ltp")),
+        upper_circuit=safe_float(ba.get("upper_circuit")),
+        lower_circuit=safe_float(ba.get("lower_circuit")),
         stale=frozenset(stale),
         sector=sectors.get(sym, ""),
         trend_strength=trend_label,
@@ -331,6 +364,7 @@ def brief_object(res: RankResult, now_ms: int) -> dict:
     out.update({
         "expected_gain_pct": res.expected_gain_pct,
         "expected_value": res.expected_value,
+        "expected_slippage_per_lot": res.slippage_cost,
         "initial_stop_loss_pct": res.initial_stop_loss_pct,
         "trailing_stop_pct": res.trailing_stop_pct,
         "trailing_activation_pct": res.trailing_activation_pct,
@@ -408,8 +442,42 @@ def add_to_book(r: redis.Redis, prob: dict, now_ms: int, signal_ms: Optional[int
         "arrived_ms": prev.get("arrived_ms", now_ms) if same else now_ms,
         "emitted": bool(prev.get("emitted")) if same else False,
         "last_decision": prev.get("last_decision", "") if same else "",
+        # ICARE rejected this emission: it no longer holds a sector / slot and is
+        # never re-emitted (a repeated message for the same signal keeps the flag).
+        "released": bool(prev.get("released")) if same else False,
     }
     r.hset(BOOK_KEY, field, json.dumps(entry, separators=(",", ":")))
+
+
+def icare_rejected(icare: dict, entry: dict) -> bool:
+    """ICARE's latest verdict for the symbol is a REJECTED for this book entry's emission.
+    Matched by rank_candidate_id (active mode) or contract @ entry bar (shadow mode,
+    where ICARE sizes md:probability; the fallback strike is matched via fallback_from)."""
+    if not icare or str(icare.get("status") or icare.get("execution_status") or "").upper() != "REJECTED":
+        return False
+    cid = entry.get("candidate_id")
+    if str(icare.get("rank_candidate_id") or "") == cid:
+        return True
+    bar = icare.get("entry_bar_ts_ms") or ""
+    tsyms = {str(icare.get("tradingsymbol") or ""), str(icare.get("fallback_from") or "")} - {""}
+    return any(f"{t}@{bar}" == cid for t in tsyms)
+
+
+def release_rejected(r: redis.Redis, book: Dict[str, dict]) -> List[str]:
+    """Mark emitted entries that ICARE rejected as released (they stop holding a sector /
+    slot, so a same-sector runner-up can be emitted on this cycle, DECISION.md §6.6)."""
+    released = []
+    for field, entry in book.items():
+        if not entry.get("emitted") or entry.get("released"):
+            continue
+        sym = field.split(":", 1)[0]
+        if icare_rejected(_json(r.get(f"{ICARE_LATEST_PREFIX}{sym}"), {}), entry):
+            entry["released"] = True
+            r.hset(BOOK_KEY, field, json.dumps(entry, separators=(",", ":")))
+            r.zrem(RANK_KEY, field)
+            released.append(field)
+            log.info("RELEASE icare_rejected field=%s candidate=%s", field, entry.get("candidate_id"))
+    return released
 
 
 def emission_ready(results: List[RankResult], book: Dict[str, dict], now_ms: int) -> bool:
@@ -454,11 +522,18 @@ def run_cycle(r: redis.Redis, engine: TradeRankingEngine, sectors: Dict[str, str
         # pipeline health can tell "running, idle" from "worker dead".
         _publish_cycle(r, CycleSummary(0, 0, 0, 0, 0, 0, "NO_TRADE", []), [], now_ms)
         return
+    release_rejected(r, book)
+    book = {f: e for f, e in book.items() if not e.get("released")}
+    if not book:
+        _publish_cycle(r, CycleSummary(0, 0, 0, 0, 0, 0, "NO_TRADE", []), [], now_ms)
+        return
     inp = Inputs(r, now_ms)
     ctx, ctx_flags = build_context(r, sectors, now_ms)
+    calib = load_slippage_calib(r) if CFG.include_slippage else {}
+    vol_regime = load_vol_regime(r, now_ms) if CFG.include_slippage else ""
     cands = []
     for entry in book.values():
-        c = build_candidate(entry["prob"], inp, sectors)
+        c = build_candidate(entry["prob"], inp, sectors, calib, vol_regime)
         log.debug("LOGIC_IN candidate=%s", c)
         cands.append(c)
     results, summary = engine.rank(cands, ctx)
@@ -478,10 +553,10 @@ def run_cycle(r: redis.Redis, engine: TradeRankingEngine, sectors: Dict[str, str
         if emit or changed:
             r.xadd(OUT_STREAM, payload, maxlen=OUT_MAXLEN, approximate=True)
             log.info(
-                "LOGIC %s %s rank=%s score=%s decision=%s conf=%s prob=%s agree=%s ev=%s(%s) lots=%s "
+                "LOGIC %s %s rank=%s score=%s decision=%s conf=%s prob=%s agree=%s ev=%s(%s) slip/lot=%s lots=%s "
                 "tsl=%s(%s) reasons=%s flags=%s mode=%s",
                 "EMIT" if emit else "CHANGE", res.option, res.rank, res.trade_score, res.decision, res.confidence,
-                res.probability, res.agreement, res.expected_value, res.ev_source, res.feasible_lots,
+                res.probability, res.agreement, res.expected_value, res.ev_source, res.slippage_cost, res.feasible_lots,
                 res.trailing_stop_pct, res.tsl_rule, res.reject_reasons, res.flags + ctx_flags, MODE,
             )
         if emit or changed:

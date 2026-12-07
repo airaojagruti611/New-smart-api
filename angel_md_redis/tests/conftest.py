@@ -1,4 +1,4 @@
-"""Shared test setup."""
+"""Shared test setup (pytest only; unittest modules use tests/breaker_caps.py)."""
 from dataclasses import replace
 
 import pytest

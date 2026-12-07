@@ -2,9 +2,10 @@
 
 ## Complete guide for the person running it
 
-Written 2026-12-07 (updated the same day: lower memory, parallel Phase 2, slim install, outputs section).
+Written 2026-12-07 (updated the same day: lower memory, parallel Phase 2, slim install, outputs section;
+later: **Phase 2b exit learning** — exit rules vs the live adaptive stop per market condition, see §6, §7).
 Code: `option_rider_phase1.zip`, made by `scenario_lab/make_client_bundle.sh`.
-Background and design reasons: `AI_LEARNING_AGENT_PLAN.md`.
+Background and design reasons: `AI_LEARNING_AGENT_PLAN.md`; exit learning (Phase 2b): `JOURNAL_FYERS_TEST_PLAN.md`.
 
 ---
 
@@ -18,7 +19,10 @@ stop-loss / trailing-stop rules on the same price paths, after brokerage, taxes 
 bid/ask spread. From those thousands of past trades it trains an AI model that predicts
 which signals and strikes are worth taking. The model is tested only on months it never
 saw. Finally, a portfolio backtest compares "take every signal" vs "today's live filters"
-vs "AI-picked".
+vs "AI-picked". Phase 2b then asks the trade-journal question: for each kind of setup and market
+condition (trend, market breadth, sector, volatility, expiry, IV, ...), which exit rule keeps the most
+money compared with the trailing stop the live algo uses today, on trades it never saw, confirmed once
+on a final period that was locked away from every choice.
 
 Everything runs **offline**:
 - no broker login and no passwords;
@@ -117,7 +121,7 @@ cd scenario_lab
 ```
 
 It must print, in this order:
-- `===== Phase 1 ...` through `===== Phase 4b finished`;
+- `===== Phase 1 ...` through `===== Phase 4b finished`, then `===== Phase 2b finished`;
 - then `All phases done.`
 
 > The trial numbers mean nothing: two stocks are far too little data.
@@ -140,7 +144,10 @@ Linux / macOS:
 ../venv/bin/python run_all.py --raw ~/fyers
 ```
 
-**Expected time** on an 8-core laptop is roughly 30–90 minutes in total. Phase 1 is the longest.
+**Expected time** on an 8-core laptop is roughly 1–2 hours in total. Phases 1 and 2 are the longest.
+Phase 2b (runs last) adds roughly 30–60 minutes on the full data (estimate: 9 s for 4,000 trial entries).
+The adaptive trailing-stop replay makes Phase 2 about 3–4 times slower. To skip it, run Phase 2 separately
+with `python phase2_labels.py --no-adaptive`.
 
 **Memory.** Each worker keeps one stock and one option expiry in memory at a time, about 150–300 MB.
 - 16 GB RAM: the default number of workers is fine.
@@ -149,7 +156,11 @@ Linux / macOS:
 **If it stops** (power cut, error), run the same command again. Finished work is skipped.
 
 **To redo only the later phases**, for example after changing an option: add `--from 2`
-(or `3`, `4`, `4b`).
+(or `3`, `4`, `4b`, `2b`). Phase 2b runs **last** (after 4b), because one of its groups is the AI's picks;
+`--from 2b` runs only Phase 2b.
+
+**Keep `data/runs/`** between runs: `data/runs/final_lock.json` records when the final test period was
+first looked at. If later runs look at it with different settings, the report says its result is optimistic.
 
 ### Useful options
 
@@ -162,6 +173,9 @@ Linux / macOS:
 | `--from 2` | start from this phase | 1 |
 
 Each phase also has its own script with more options (`python phase2_labels.py --help`, etc.).
+Phase 2b options (`python phase2b_exit_learning.py --help`): `--final-from 2026-09-01` (start of the locked
+final period; default the last 1–3 months), `--scopes ALL,LIVE_GATES,AI_TOP`, `--fields side,trend,...`
+(market conditions to split by), `--min-bucket 100` (smallest group reported), `--rebuild-context`.
 
 ---
 
@@ -169,11 +183,12 @@ Each phase also has its own script with more options (`python phase2_labels.py -
 
 | Phase | Script | Reads | Writes | What it means |
 |---|---|---|---|---|
-| **1** Clean + replay | `phase1.py` (`curate_fyers.py` + `replay_fyers.py`) | `fyers/` | `data/setups/` + `reports/fyers_quality.md`, `replay_summary.md` | Cleans the files. Every minute, rebuilds Supertrend (30/10/5/1m, 3 of 4 agree) + EMA 9/26 + pivot break with the live algo's own code. When the core rule fires, it "buys" ATM−2..ATM+2 at the next minute that really traded, then records each option's price until 15:30. |
-| **2** Labels + exit rules | `phase2_labels.py` | `data/setups/` | `data/labels/parts/` (per stock), `data/labels/labels.parquet`, `reports/phase2_exit_policies.md` | Replays 7 stop-loss / trailing-stop rules on the same price paths, with costs (Angel charges + 0.5 % half-spread each way, 60-minute time stop, 15:20 cut-off). Marks every entry win / loss and whether +20/40/60/100 % came before the stop. |
+| **1** Clean + replay | `phase1.py` (`curate_fyers.py` + `replay_fyers.py`) | `fyers/` | `data/setups/` + `reports/fyers_quality.md`, `replay_summary.md` | Cleans the files. Every minute, rebuilds Supertrend (30/10/5/1m, 3 of 4 agree) + EMA 9/26 + pivot break with the live algo's own code. When the core rule fires, it "buys" ATM−2..ATM+2 at the next minute that really traded, then records each option's price until 15:30. Also saves the stock's minute context (ATR, Supertrend, EMA, swings) for the adaptive-stop replay. |
+| **2** Labels + exit rules | `phase2_labels.py` | `data/setups/` | `data/labels/parts/` (per stock: labels, results, prob), `data/labels/labels.parquet`, `reports/phase2_exit_policies.md` | Replays 7 fixed stop-loss / trailing-stop rules, the **profit-lock + runner** rule (`PROFIT_LOCK`: from +40 % half the lots trail 8 %, the other half trail 12 % while the Supertrend still backs the trade; replayed on 2 lots, ₹ per lot) **plus the live algo's adaptive trailing stop** (`ADAPTIVE_TSL`, and the new version `ADAPTIVE_TSL_V2`) on the same price paths, with costs (Angel charges + 0.5 % half-spread each way, 60-minute time stop, 15:20 cut-off). Marks every entry win / loss and whether +20/40/60/100 % came before the stop, and per rule the live journal's odds labels (stop touched, +m % reached, profit given back / kept). Compares every rule with the base rule **and with `ADAPTIVE_TSL`** (what runs live). |
 | **3** Baselines | `phase3_baselines.py` | labels | `reports/phase3_baselines.md` | Simple models (overall win rate, bucket win rates, logistic regression), scored month by month on unseen months. Answers: do the signals carry any information at all? |
 | **4** AI model | `phase4_model.py` | labels | `data/models/ai_<date>_<id>/`, `oos_predictions.parquet`, `reports/phase4_model.md` | LightGBM win-probability model + expected-return model, calibrated, explained (which inputs matter), checked per stock / side / strike / month. Gives a **verdict** (below). Saves the final model. |
 | **4b** Backtest | `phase4b_backtest.py` | Phase 4 predictions + labels | `reports/phase4b_backtest.md`, trade lists, `backtest_equity.csv` | Portfolio simulation over unseen months only: Rs 5 lakh capital, max 5 open, 1 lot each, one position per stock, 2 % daily loss stop. Compares ALL signals vs LIVE gates vs AI-picked. |
+| **2b** Exit learning (runs last) | `phase2b_exit_learning.py` | Phase 2 parts + labels, `data/candles/tf=1m` (all stocks), Phase 4 predictions | `reports/phase2b_exit_learning.md` + 3 CSVs, `reports/backtest_evidence.sqlite3`, `data/context/`, `data/labels/exit_prob.parquet`, `data/runs/<run>/manifest.json` | The trade-journal test. (1) Builds market context from every stock's 1-minute closes: breadth, sector breadth, an equal-weight 216-stock index (Fyers has no NIFTY), each stock's volatility regime; all read only from bars closed before the decision. (2) Splits time: a **development** period and a **locked final period** (default the last 1–3 months) that is never used to choose. (3) Odds per rule and condition (stop, +20/40/60/100 %, target before stop, profit given back / kept, average and worst-10 % result, share of profit from +100 % trades). (4) Checks the odds on later trades (Brier score). (5) Every rule vs `ADAPTIVE_TSL` per entry group (ALL signals, LIVE_GATES, AI_TOP) and per condition: holdout + walk-forward, the live journal's own test; a pass must then repeat on the final period. (6) Writes the evidence in the live journal's table layout, in a separate file. |
 
 ---
 
@@ -206,7 +221,23 @@ Compare the three strategies on:
 ### `reports/phase2_exit_policies.md`
 
 Shows which stop-loss / trailing-stop rule kept the most money on the same trades. A rule
-is only recommended when it also wins on the later, unseen 30 % of trades.
+is only recommended when it also wins on the later, unseen 30 % of trades. The last section
+compares every rule with `ADAPTIVE_TSL`, the trailing stop the live algo uses today.
+
+### `reports/phase2b_exit_learning.md` — exit rules per market condition
+
+| Section | Read it as |
+|---|---|
+| 1. Rules that passed | The only recommendations: better than `ADAPTIVE_TSL` on unseen development trades (by ≥ 0.5 % per trade, t ≥ 2, wins most walk-forward folds, drawdown within limit) **and** again on the locked final period (95 % interval above 0). Each is one sentence: "For setup scope ALL / trend=STRONG, rule X produced better out-of-sample net expectancy than ADAPTIVE_TSL (…). Evidence strength: sufficient. Recommended action: paper test." Below: rules that passed development but **not** the final period (not recommended), and how many such comparisons could pass by luck alone |
+| 2. Every rule vs ADAPTIVE_TSL | All entries, per entry group: average difference per trade, 95 % interval, t, walk-forward wins |
+| 3. Odds per rule | Chance of the fixed stop, of +20 / +40 % before the stop, of giving back half an open profit, average and worst-10 % result, share of profit from +100 % trades |
+| 4. Best rule per condition | Leads; only `VALIDATED` rows are recommendations |
+| 5. Calibration | Are the odds right on later trades? Lower Brier = better; "best field" = the market condition that predicts best |
+
+Status words: **VALIDATED** = paper-test candidate; **INSUFFICIENT_EVIDENCE** = keep collecting;
+**REJECTED** = significantly worse, or better but too small / failed walk-forward, drawdown or the final period.
+On the 3-stock trial: 567 comparisons, 3 passed (all `SL15_TGT40` in narrow conditions). That is too
+little data to act on; it shows the format.
 
 ---
 
@@ -220,7 +251,12 @@ Everything is written inside `scenario_lab/`. There are three groups.
 |---|---|
 | `fyers_quality.md` / `.csv` | Data health per stock and expiry: missing days, missing Greeks, tiny (stub) files skipped, any files that failed |
 | `replay_summary.md` / `.csv` | Per stock: days replayed, how many times the entry rule fired, how many strikes were really entered |
-| `phase2_exit_policies.md` / `.csv` | The 7 stop-loss / trailing-stop rules on the same trades: win rate, average net %, total ₹, drawdown. Also whether each rule beats the base rule on the later, unseen 30 % of trades |
+| `phase2_exit_policies.md` / `.csv` | The 7 fixed stop-loss / trailing-stop rules, `PROFIT_LOCK` and the 2 adaptive trailing stops on the same trades: win rate, average net %, total ₹, drawdown. Also whether each rule beats the base rule, and the live `ADAPTIVE_TSL`, on the later, unseen 30 % of trades |
+| `phase2b_exit_learning.md` | Exit rules vs the live adaptive stop per entry group and market condition, with the locked final-period check (see §7) |
+| `phase2b_verdicts.csv` | Every rule × entry group × condition comparison: difference per trade, interval, t, walk-forward, final-period result, status, sentence |
+| `phase2b_exit_probability.csv` | Odds per rule × entry group × condition with 95 % intervals |
+| `phase2b_calibration.csv` | How well the odds predicted later trades (Brier), per rule |
+| `backtest_evidence.sqlite3` | The same results in the live trade journal's table layout (a few MB), for our live machine |
 | `phase3_baselines.md` | Whether simple models (overall win rate, win rate per group, logistic regression) predict anything on unseen months |
 | `phase4_model.md` | **The main result** (detail below) |
 | `phase4b_backtest.md` | Portfolio backtest with ₹5 lakh: ALL signals vs LIVE filters vs AI-picked, overall and month by month |
@@ -258,7 +294,11 @@ Everything is written inside `scenario_lab/`. There are three groups.
 |---|---|
 | `data/candles/`, `data/options/` | Cleaned copies of the Fyers data |
 | `data/setups/` | Every signal found, with the option price paths after entry |
-| `data/labels/labels.parquet` | Every entry with its result under all 7 exit rules |
+| `data/labels/labels.parquet` | Every entry with its result under all 10 exit rules (7 fixed + profit-lock + 2 adaptive) |
+| `data/labels/exit_prob.parquet` | Phase 2b odds per rule × entry group × condition |
+| `data/context/` | Market breadth per minute and each stock's daily volatility regime (rebuilt only when candles change) |
+| `data/journal/backtest_evidence.sqlite3` | Phase 2b evidence (copied to `reports/`) |
+| `data/runs/<run>/manifest.json`, `data/runs/final_lock.json` | What each Phase 2b run used (settings, periods, code version, row counts) and when the final period was first looked at. Keep this folder |
 | `data/manifest/` | Which files were processed (so a re-run skips finished work) |
 
 **There are no trading signals and no orders.** The run produces only reports and a model file.
@@ -269,9 +309,10 @@ Everything is written inside `scenario_lab/`. There are three groups.
 
 Zip and share (e.g. via Drive):
 
-1. `scenario_lab/reports/`: everything, small.
+1. `scenario_lab/reports/`: everything, small (includes `backtest_evidence.sqlite3`).
 2. `scenario_lab/data/models/`: the trained model, a few MB.
-3. Optional: `scenario_lab/data/labels/labels.parquet`, the full labelled dataset, for deeper analysis.
+3. `scenario_lab/data/runs/`: the Phase 2b run records, tiny.
+4. Optional: `scenario_lab/data/labels/labels.parquet`, the full labelled dataset, for deeper analysis.
 
 Do **not** send `data/raw`, `data/candles`, `data/options` or `data/setups` (large copies of the Fyers data).
 
@@ -284,7 +325,16 @@ Do **not** send `data/raw`, `data/candles`, `data/options` or `data/setups` (lar
   - liquidity is judged by option volume, OI and how often the option traded.
 - Options exist for about **95 of 216** stocks. RELIANCE, TCS, SBIN, ITC, BAJFINANCE, NIFTY and BANKNIFTY have no option data.
 - The live algo's OI-positioning, Greeks-phase and market-breadth gates are not reproduced. HTF and volume gates are recorded as yes/no features.
+- Phase 2b's market breadth and "index direction" come from the downloaded stocks' 1-minute closes (equal
+  weight; Fyers has no NIFTY / BANKNIFTY candles). No PCR, India VIX or order-book context. The volatility
+  regime needs about 60 sessions of history per stock, so the first months show `UNKNOWN`.
+- Many conditions × rules are compared, so some pass by luck: Phase 2b counts them, and only rules that also
+  pass the locked final period are recommended.
+- `PROFIT_LOCK` needs 2 lots to split; it is replayed on 2 lots and its ₹ are per lot.
 - Stops are tested on each minute's **low** and **close**, never its high (conservative). Real fills can still differ.
+- The adaptive trailing stop is the live engine's own code, but Fyers has no expected move, direction score,
+  volume intensity, AMD phase, bid/ask, India VIX or market breadth. The engine works with what it has
+  (Supertrend, EMA, ATR, Greeks, swings, pivots, Fibonacci), so live results can differ.
 - Lot sizes are today's (`lab/lot_sizes.json`). They only affect the rupee charges.
 - Tested on Linux with Python 3.11 and 3.14, with pandas 2.3 and 3.1 (identical results). The code avoids
   Windows pitfalls (UTF-8 files, parallel workers), but it has not yet run on a real Windows machine: do the
@@ -317,6 +367,7 @@ These need the live pipeline, so they are not part of the client's run:
 | 6 Drift + approval | `drift_status()` compares live outcomes with predictions and cuts or disables the model if it was over-confident. A person approves each change. | live pipeline |
 | 7 Go-live | One switch at a time: strike choice, then exit rule, then size cuts. Each starts on paper. | live pipeline |
 | 8 Optional | Bandit over approved exit rules (paper); daily AI review summary | later |
+| Exit evidence | Copy `reports/backtest_evidence.sqlite3` to `angel_md_redis/data_lake/journal/`, then `python run_journal_engine.py --backtest` (add `--all` for every status). Read-only, labelled `BACKTEST_EVIDENCE`, never mixed into the live journal, never applied. A `VALIDATED` rule goes to paper testing only after a person decides, and is approved only when live paper trades agree. | live machine |
 
 Hard rule for every phase: the AI may only **skip** trades or **shrink** size.
 - It never raises risk limits.

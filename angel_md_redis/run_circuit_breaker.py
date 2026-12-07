@@ -80,6 +80,7 @@ HEARTBEAT_STREAMS = [k for k in os.getenv("CB_HEARTBEAT_STREAMS", "").split(",")
 FEED_STREAMS = [k.strip() for k in os.getenv("CB_FEED_STREAMS", "md:ticks:eq,md:ticks:opt").split(",") if k.strip()]
 TICK_SAMPLE = int(os.getenv("CB_TICK_SAMPLE", "200"))
 EXIT_ENGINE_PREFIX = os.getenv("CB_EXIT_ENGINE_PREFIX", "md:tsl:state:")    # "" disables the check
+RISK_HEARTBEAT_KEY = os.getenv("CB_RISK_HEARTBEAT_KEY", "md:icare:heartbeat")  # run_icare.py; "" disables
 SECTORS_FILE = Path(os.getenv("CB_SECTORS_FILE", str(Path(__file__).resolve().parent / "sectors.json")))
 MARKET_HOURS_ONLY = os.getenv("CB_MARKET_HOURS_ONLY", "1") == "1"   # feed / heartbeat / exit-engine checks 09:15-15:30 IST
 MAXLEN = int(os.getenv("STREAM_MAXLEN_CIRCUIT", "20000"))
@@ -173,6 +174,7 @@ class CircuitRunner:
         self.recon: Optional[R.ReconResult] = None
         self.recon_ms = 0
         self.cancel_alerted: Tuple[str, ...] = ()
+        self.started_ms: Optional[int] = None       # first evaluation: latched feed / risk halts count from here
 
     # ── state persistence ──
     def load_state(self) -> C.BreakerState:
@@ -335,8 +337,15 @@ class CircuitRunner:
 
     def _fault_findings(self, now_ms: int, positions, exec_states, exit_states, raw_exec, placed) -> List[C.Finding]:
         is_open = market_open(now_ms) or not MARKET_HOURS_ONLY
+        if self.started_ms is None:
+            self.started_ms = now_ms
         ticks = self._ticks() if FEED_STREAMS else []
-        out = F.check_feed(self.cfg, now_ms, {s: self._newest_ms(s) for s in FEED_STREAMS}, is_open)
+        out = F.check_feed(self.cfg, now_ms, {s: self._newest_ms(s) for s in FEED_STREAMS}, is_open,
+                           watch_since_ms=self.started_ms)
+        if RISK_HEARTBEAT_KEY:
+            hb = _load(self.r, RISK_HEARTBEAT_KEY)
+            hb_ms = int(float(hb["ts_ms"])) if hb and hb.get("ts_ms") not in (None, "") else None
+            out += F.check_risk_engine(self.cfg, now_ms, hb_ms, is_open, watch_since_ms=self.started_ms)
         out += F.check_prices(ticks, positions)
         out += F.check_clock(self.cfg, now_ms, self._server_ms(), ticks)
         lot_sizes = {str(p.get("tradingsymbol")): C._f(p.get("lot_size")) for p in positions if p.get("lot_size")}
@@ -471,7 +480,8 @@ class CircuitRunner:
     def _recovery_checks(self, findings: List[C.Finding], pnl: dict, sess: dict, pending_cancel: List[str]) -> List[C.Check]:
         codes = {f.code for f in findings}
         feed_bad = sorted(c for c in codes if c in ("STALE_FEED", "INVALID_PRICE", "CLOCK_SKEW"))
-        eng_bad = sorted(f"{f.code}:{f.key}" for f in findings if f.code in ("EXIT_ENGINE_STOPPED", "STALE_HEARTBEAT"))
+        eng_bad = sorted(f"{f.code}:{f.key}" for f in findings if f.code in ("EXIT_ENGINE_STOPPED", "STALE_HEARTBEAT",
+                                                                         "RISK_ENGINE_STOPPED"))
         crit = sorted({f"{f.code}:{f.key}" if f.key else f.code for f in findings
                        if C._SEV_RANK.get(f.severity, 0) >= C._SEV_RANK[C.SEV_CRITICAL]})
         rc = self.recon

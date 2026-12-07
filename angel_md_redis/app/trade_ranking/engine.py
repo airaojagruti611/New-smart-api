@@ -74,6 +74,8 @@ class TradeRankingEngine:
                 status = "SCORED"
                 reject = band_reasons
         reasons, warnings = reasons_and_warnings(comps, d.agreement, cfg)
+        if cfg.include_slippage and eco.ev_per_lot is not None and eco.slippage_cost is None:
+            flags.append("SLIPPAGE_UNESTIMATED")
         if eco.ev_source == "model":
             warnings.append("EV from model (journal bucket < min samples)")
 
@@ -118,6 +120,7 @@ class TradeRankingEngine:
             sector=c.sector,
             gross_ev=eco.gross_ev_per_lot,
             charges=eco.charges,
+            slippage_cost=eco.slippage_cost,
         )
 
     def rank(self, candidates: List[Candidate], ctx: Context) -> Tuple[List[RankResult], CycleSummary]:

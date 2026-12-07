@@ -241,6 +241,20 @@ class TestHardGates(unittest.TestCase):
     def test_circuit_unchecked_flag(self):
         self.assertIn("CIRCUIT_UNCHECKED", ENGINE.evaluate(_cand(), CTX).flags)
 
+    def test_circuit_each_limit_checked_alone(self):
+        cases = [
+            ({"ltp": 100.5, "upper_circuit": 101.0}, False),                       # near upper, no lower
+            ({"ltp": 0.06, "upper_circuit": 50.0, "lower_circuit": 0.06}, False),  # at lower band
+            ({"ltp": 20.0, "upper_circuit": 60.0, "lower_circuit": 0.05}, True),   # well inside
+            ({"ltp": 20.0, "upper_circuit": 60.0, "lower_circuit": 0.0}, True),    # lower 0 = absent
+        ]
+        for over, ok in cases:
+            with self.subTest(over=over):
+                r = ENGINE.evaluate(_cand(**over), CTX)
+                self.assertEqual(r.gates["circuit"], ok)
+                self.assertNotIn("CIRCUIT_UNCHECKED", r.flags)
+        self.assertIn("CIRCUIT_UNCHECKED", ENGINE.evaluate(_cand(ltp=20.0), CTX).flags)
+
 
 class TestBandsAndProfiles(unittest.TestCase):
     def test_bands(self):

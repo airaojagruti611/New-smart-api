@@ -233,11 +233,12 @@ Fyers parquet on Google Drive (folder `fyers`, shared read-only), 2024-12 → 20
 | 3 Baselines | **Built + tested** | `phase3_baselines.py`, `lab/models.py` |
 | 4 LightGBM + verdict | **Built + tested** | `phase4_model.py`, `lab/models.py`, `lab/features.py` |
 | 4b Portfolio backtest | **Built + tested** | `phase4b_backtest.py`, `lab/backtest.py` |
+| 2b Exit learning (Module 20 on Fyers) | **Built + tested** (2026-12-07; runs after 4b) | `phase2b_exit_learning.py`, `lab/exit_learning.py`, `lab/market_context.py`, `lab/evidence.py`; plan `JOURNAL_FYERS_TEST_PLAN.md` |
 | 5 Shadow scoring | Scorer contract built (`lab/ai_score.py`); live worker **not yet** | after the client's model returns |
 | 6 Drift + approval | `drift_status()` built; dashboard approval **not yet** | live pipeline |
 | 7-8 | Not started | — |
 
-- One command runs phases 1-4b: `run_all.py`.
+- One command runs phases 1-4b and 2b: `run_all.py`.
 - The client guide is `BACKTEST_AND_AI_GUIDE.md`.
 - The client package is `scenario_lab/dist/option_rider_phase1.zip`.
 
@@ -251,6 +252,9 @@ Fyers parquet on Google Drive (folder `fyers`, shared read-only), 2024-12 → 20
 - All text files are written as UTF-8, and `run_all.py` sets UTF-8 for its child processes (Windows).
 - Tested from the bundle with a clean install: Python 3.11 and 3.14, pandas 2.3 and 3.1, identical reports.
   29 tests pass. Not yet run on a real Windows machine.
+- Phase 2 also replays the live adaptive trailing stop (Module 18) as two extra rules: `ADAPTIVE_TSL` (as live)
+  and `ADAPTIVE_TSL_V2` (regime, IV level, structure stop). Phase 1 saves the stock's minute context for it
+  (`context.parquet`). Lab tests: 36.
 
 **Sample results (3 stocks, Aug-Nov 2026; illustrative only, far too little data):**
 - 822 signals and 4,028 entries.

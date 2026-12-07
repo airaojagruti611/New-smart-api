@@ -114,6 +114,7 @@ class Context:
     underlying_busy: bool = False   # open or executing trade on the same underlying
     funds_stale: bool = False       # live: broker funds unverified -> no PLACE (funds_guard, spec §18.9)
     slippage_calib: Optional[dict] = None   # bucket -> md:slippage:calib record (slippage gate bias)
+    vol_regime: str = ""            # market vol regime (app/market_vol) -> slippage bucket tag |HV
 
 
 def validate(cmd: ExecCommand, q: Optional[Quote], ctx: Context, now_ms: int, cfg: ExecConfig) -> List[str]:

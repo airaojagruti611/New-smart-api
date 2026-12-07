@@ -53,7 +53,7 @@ from lab.live_code import IST
 from app.htf_trend_filter import HTF_MODE_DW_VETO, htf_trend_bias
 from app.level_entry import level_entry
 from app.pivots import classic_pivots
-from app.supertrend import supertrend
+from app.supertrend import atr_wilder, supertrend
 from app.volume_analyzer import VolumeAnalyzer
 
 logging.getLogger("entry_trigger").setLevel(logging.WARNING)
@@ -135,6 +135,8 @@ class IndicatorState:
             self.st[tf] = ([b.ts_ms for b in bars], [p.direction if p else None for p in pts])
         ema = ema_cross(m1, fast=EMA_FAST, slow=EMA_SLOW)
         self.ema_state = [p.state if p else None for p in ema]
+        self.ema9 = [p.ema_fast if p else None for p in ema]
+        self.ema26 = [p.ema_slow if p else None for p in ema]
         va = VolumeAnalyzer(avg_window=VOL_WINDOW)
         self.vol_signal: List[str] = []
         self.vol_surge: List[Optional[float]] = []
@@ -150,6 +152,61 @@ class IndicatorState:
         bear = sum(1 for v in per.values() if v == "bearish")
         bias = "CALL" if bull >= ST_MAJORITY else "PUT" if bear >= ST_MAJORITY else "NEUTRAL"
         return bias, per
+
+
+    def context_frame(self, days: Optional[set] = None) -> pd.DataFrame:
+        """
+        Per underlying minute, what Module 18 (adaptive TSL) would read live, causally at the bar
+        close: close, bar range %, ATR %, Supertrend votes, EMA 9/26, last CONFIRMED swing
+        low/high (fractal 2+2) and the session high/low so far. One row per minute of `days`.
+        """
+        n = len(self.m1)
+        if n == 0:
+            return pd.DataFrame()
+        c = np.array([x.c for x in self.m1], float)
+        h = np.array([x.h for x in self.m1], float)
+        lo = np.array([x.l for x in self.m1], float)
+        ts = np.array(self.ts, np.int64)
+        atr = np.array([np.nan if v is None else v for v in atr_wilder(self.m1, 14)], float)
+        votes = {}
+        for tf in ST_TFS:
+            t_list, d_list = self.st[tf]
+            idx = np.searchsorted(np.array(t_list, np.int64), ts, side="right") - 1
+            d = np.array([None] + list(d_list), dtype=object)[idx + 1]
+            votes[tf] = d
+        bull = sum((votes[tf] == "bullish").astype(int) for tf in ST_TFS)
+        bear = sum((votes[tf] == "bearish").astype(int) for tf in ST_TFS)
+        total = sum(np.array([v is not None for v in votes[tf]], int) for tf in ST_TFS)
+        # fractal swings (SWING_LEFT/RIGHT = 2), usable only once confirmed (2 bars later)
+        swing_lo = np.full(n, np.nan)
+        swing_hi = np.full(n, np.nan)
+        last_lo = last_hi = np.nan
+        for j in range(n):
+            i = j - 2
+            if i >= 2:
+                if lo[i] < lo[i - 1] and lo[i] < lo[i - 2] and lo[i] <= lo[i + 1] and lo[i] <= lo[i + 2]:
+                    last_lo = lo[i]
+                if h[i] > h[i - 1] and h[i] > h[i - 2] and h[i] >= h[i + 1] and h[i] >= h[i + 2]:
+                    last_hi = h[i]
+            swing_lo[j], swing_hi[j] = last_lo, last_hi
+        dates = [session_date_ist(t) for t in self.ts]
+        day_hi = np.empty(n)
+        day_lo = np.empty(n)
+        for j in range(n):
+            if j and dates[j] == dates[j - 1]:
+                day_hi[j], day_lo[j] = max(day_hi[j - 1], h[j]), min(day_lo[j - 1], lo[j])
+            else:
+                day_hi[j], day_lo[j] = h[j], lo[j]
+        df = pd.DataFrame({
+            "ts_ms": ts, "und_c": c, "bar_range_pct": (h - lo) / c * 100.0, "atr_pct": atr / c * 100.0,
+            "st_bull": bull, "st_bear": bear, "st_total": total,
+            "ema9": [np.nan if v is None else v for v in self.ema9],
+            "ema26": [np.nan if v is None else v for v in self.ema26],
+            "swing_lo": swing_lo, "swing_hi": swing_hi, "day_hi": day_hi, "day_lo": day_lo,
+        })
+        if days is not None:
+            df = df[[d in days for d in dates]]
+        return df.reset_index(drop=True)
 
 
 # ── option lookups ─────────────────────────────────────────────────────────
@@ -219,11 +276,13 @@ def pick_book(books: List[OptionBook], day: dt.date) -> Optional[OptionBook]:
 
 def replay_symbol(symbol: str, m1_df: pd.DataFrame, d1_df: pd.DataFrame, books: List,
                   days: Optional[List[dt.date]] = None,
-                  paths_sink: Optional[Callable[[pd.DataFrame], None]] = None) -> Tuple[pd.DataFrame, pd.DataFrame]:
+                  paths_sink: Optional[Callable[[pd.DataFrame], None]] = None,
+                  context_sink: Optional[Callable[[pd.DataFrame], None]] = None) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """Returns (setups, paths). `days` limits which sessions emit setups (all with option data by default).
     `books` may hold OptionBook or LazyBook items; a LazyBook is loaded when its expiry is reached and
     released when the next expiry starts. With `paths_sink`, finished paths are handed to it after each
-    expiry (and the returned paths frame is empty) so they never pile up in memory."""
+    expiry (and the returned paths frame is empty) so they never pile up in memory.
+    `context_sink` receives IndicatorState.context_frame() for the replayed days (adaptive-TSL replay)."""
     m1 = to_candles(m1_df.sort_values("ts_ms"))
     if len(m1) < 100:
         return pd.DataFrame(), pd.DataFrame()
@@ -330,11 +389,13 @@ def replay_symbol(symbol: str, m1_df: pd.DataFrame, d1_df: pd.DataFrame, books: 
                                "entry_cost_per_unit": cost_per_unit(entry_px),
                                "entry_price": round(entry_px + cost_per_unit(entry_px), 4)})
                 p = g[(g["ts_ms"] >= int(eb["ts_ms"])) & (g["ts_ms"] < c_ms)][
-                    ["ts_ms", "o", "h", "l", "c", "v", "traded", "iv", "delta"]].copy()
+                    ["ts_ms", "o", "h", "l", "c", "v", "traded", "iv", "delta", "gamma"]].copy()
                 p.insert(0, "strike_offset", off)
                 p.insert(0, "setup_id", setup_id)
                 paths.append(p)
     flush()
+    if context_sink is not None:
+        context_sink(st.context_frame(set(want)))
     s = pd.DataFrame(setups)
     pth = pd.concat(kept, ignore_index=True) if kept else pd.DataFrame()
     return s, pth

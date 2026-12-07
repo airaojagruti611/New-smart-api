@@ -36,6 +36,8 @@ Operator CLI (recommendations are NEVER applied automatically):
   python run_journal_engine.py --report TRADE_ID
   python run_journal_engine.py --learn
   python run_journal_engine.py --export DIR          (every table as CSV)
+  python run_journal_engine.py --backtest [--all]    Fyers backtest evidence (separate read-only file
+                                                     JE_BACKTEST_EVIDENCE; VALIDATED only unless --all)
 """
 
 from __future__ import annotations
@@ -309,8 +311,17 @@ def cli(argv=None) -> int:
     ap.add_argument("--report", metavar="TRADE_ID")
     ap.add_argument("--learn", action="store_true")
     ap.add_argument("--export", metavar="DIR")
+    ap.add_argument("--backtest", action="store_true",
+                    help="show the Fyers backtest evidence (read-only, never applied)")
+    ap.add_argument("--all", action="store_true", help="with --backtest: every status, not only VALIDATED")
     a = ap.parse_args(argv)
     cfg = JC.from_env()
+    if a.backtest:
+        from app.journal_engine import backtest_evidence as BE
+        ev = BE.load(BE.default_path(cfg.db_path), None if a.all else "VALIDATED")
+        print(BE.render(ev, limit=1000 if a.all else 20))
+        if not any((a.list, a.paper, a.approve, a.reject, a.report, a.learn, a.export)):
+            return 0 if ev.get("available") else 1
     if not any((a.list, a.paper, a.approve, a.reject, a.report, a.learn, a.export)):
         run(cfg)
         return 0
