@@ -1,0 +1,8 @@
+# Everything the offline backtest + AI pipeline needs (Phases 1-4b). Nothing else.
+# Works on Windows / Linux / macOS, Python 3.11-3.14. No broker, Redis or web packages.
+numpy>=1.26
+pandas>=2.2
+pyarrow>=15
+scikit-learn>=1.5
+lightgbm>=4.3
+tzdata>=2024.1      # time-zone data (Windows has none built in)

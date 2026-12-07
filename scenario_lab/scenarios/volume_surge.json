@@ -1,0 +1,12 @@
+{
+  "_doc": "Volume surge variants. method: rolling = live (avg of previous `window` 1m bars); tod = time-of-day (avg volume of the SAME session minute over the previous `lookback_sessions` sessions, needs `min_sessions`). Strong = surge > threshold. Buy/Sell % rules come from the live app/volume_analyzer.py.",
+  "forward_minutes": [5, 15, 30],
+  "scenarios": [
+    {"name": "live_rolling20_x2",  "method": "rolling", "window": 20, "threshold": 2.0},
+    {"name": "rolling20_x1.5",     "method": "rolling", "window": 20, "threshold": 1.5},
+    {"name": "rolling20_x3",       "method": "rolling", "window": 20, "threshold": 3.0},
+    {"name": "tod5_x2",            "method": "tod", "lookback_sessions": 5,  "min_sessions": 3, "threshold": 2.0},
+    {"name": "tod5_x1.5",          "method": "tod", "lookback_sessions": 5,  "min_sessions": 3, "threshold": 1.5},
+    {"name": "tod10_x2",           "method": "tod", "lookback_sessions": 10, "min_sessions": 5, "threshold": 2.0}
+  ]
+}
