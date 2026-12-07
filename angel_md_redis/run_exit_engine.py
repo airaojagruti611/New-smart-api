@@ -14,6 +14,7 @@ the journal):
 
 Reads:
   md:bidask:latest:{TSYM|SYM}  md:optexit:latest:{TSYM}  md:tsl:state:{trade_id}
+  md:liquidity:score:latest:{TSYM} (band RED -> severe, like optexit EXIT_NOW)
   md:imbalance:latest:{TSYM|SYM}  md:orderflow:latest:{TSYM|SYM}  md:volume:latest
   md:oi:latest:{TSYM} (strike OI)  md:oi:futures:latest:{SYM} (when published) else
   md:oi:underlying:latest:{SYM} (option-chain vote, labelled OPTION_CHAIN)
@@ -62,7 +63,7 @@ from app.trade_journal import PaperPosition
 from app.redis_store import load_json_dict
 from app.utils import safe_float
 
-REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+from app.config import REDIS_URL  # loads .env (password) like every other worker
 POLICY = ExitPolicy.from_env()
 ENABLED = os.getenv("EXIT_ENGINE_ENABLED", "1") == "1"
 LOOP_SEC = float(os.getenv("EXIT_LOOP_SEC", "1"))
@@ -87,6 +88,8 @@ SENT_PREFIX = os.getenv("EXIT_SENT_PREFIX", "md:exit:sent:")
 POSITION_OPEN_PREFIX = os.getenv("POSITION_OPEN_PREFIX", "md:position:open:")
 BIDASK_PREFIX = os.getenv("BIDASK_LATEST_PREFIX", "md:bidask:latest:")
 OPTEXIT_PREFIX = os.getenv("OPTEXIT_LATEST_PREFIX", "md:optexit:latest:")
+LIQUIDITY_PREFIX = os.getenv("LIQUIDITY_SCORE_LATEST_PREFIX", "md:liquidity:score:latest:")
+LIQUIDITY_MAX_AGE_MS = int(float(os.getenv("EXIT_LIQUIDITY_MAX_AGE_SEC", "60")) * 1000)
 TSL_STATE_PREFIX = os.getenv("TSL_STATE_PREFIX", "md:tsl:state:")
 IMBALANCE_PREFIX = os.getenv("IMBALANCE_LATEST_PREFIX", "md:imbalance:latest:")
 ORDERFLOW_PREFIX = os.getenv("ORDERFLOW_LATEST_PREFIX", "md:orderflow:latest:")
@@ -185,6 +188,7 @@ def build_inputs(r: redis.Redis, pos: PaperPosition, now_ms: int) -> ExitInputs:
     eq = fresh(load_json_dict(r, f"{BIDASK_PREFIX}{sym}"), now_ms, QUOTE_MAX_AGE_MS)
     opt = fresh(load_json_dict(r, f"{OPTEXIT_PREFIX}{tsym}"), now_ms, QUOTE_MAX_AGE_MS)
     vanished = vanished or str(opt.get("bids_vanished") or "") == "1"
+    liq = fresh(load_json_dict(r, f"{LIQUIDITY_PREFIX}{tsym}"), now_ms, LIQUIDITY_MAX_AGE_MS)
 
     tsl = load_json_dict(r, f"{TSL_STATE_PREFIX}{pos.trade_id}")
     if str(tsl.get("trade_id") or "") != pos.trade_id or not fresh(tsl, now_ms, TSL_MAX_AGE_MS, "updated_ms"):
@@ -223,6 +227,9 @@ def build_inputs(r: redis.Redis, pos: PaperPosition, now_ms: int) -> ExitInputs:
         bid_qty=safe_float(ba.get("bid_qty")) if q_ok else None,
         bids_vanished=vanished,
         optexit_status=_s(opt.get("exit_status")),
+        liquidity_band=_s(liq.get("liquidity_band")),
+        liquidity_red_streak=(int(safe_float(liq.get("red_streak")))
+                              if safe_float(liq.get("red_streak")) is not None else None),
         spot=safe_float(eq.get("mid")) or safe_float(eq.get("ltp")),
         tsl_stop=safe_float(tsl.get("stop")),
         tsl_activated=bool(tsl.get("activated")) if tsl else None,
@@ -249,6 +256,7 @@ def build_inputs(r: redis.Redis, pos: PaperPosition, now_ms: int) -> ExitInputs:
         volume_weak_ce=_flag(vw.get("exit_ce")),
         volume_weak_pe=_flag(vw.get("exit_pe")),
         greeks_regime=_s(gr.get("regime")),
+        greeks_exit_readiness=safe_float(gr.get("exit_readiness")),
         und_swing_highs=highs,
         und_swing_lows=lows,
         greeks_fresh=bool(gk),

@@ -256,6 +256,8 @@
     function badge(text, kind) { return el("span", { "class": "badge b-" + kind, text: text }); }
     function sideKind(s) {
       s = String(s || "").toUpperCase();
+      if (s.indexOf("PUT") >= 0) return "bear";
+      if (s.indexOf("CALL") >= 0) return "bull";
       if (s.indexOf("CE") >= 0 || s.indexOf("BULL") >= 0 || s === "UP" || s === "LONG" || s === "BUY") return "bull";
       if (s.indexOf("PE") >= 0 || s.indexOf("BEAR") >= 0 || s === "DOWN" || s === "SHORT" || s === "SELL") return "bear";
       return "neu";
@@ -320,7 +322,7 @@
         { k: "chg_pct", t: "Chg %", r: 1, f: function (r) { return el("span", { "class": "num " + cls(r.chg_pct), text: pct(r.chg_pct) }); } },
         { k: "roc5_pct", t: "ROC 5m", r: 1, f: function (r) { return el("span", { "class": "num " + cls(r.roc5_pct), text: pct(r.roc5_pct) }); } },
         { k: "roc15_pct", t: "ROC 15m", r: 1, f: function (r) { return el("span", { "class": "num " + cls(r.roc15_pct), text: pct(r.roc15_pct) }); } },
-        { k: "rvol", t: "RVOL", r: 1, f: function (r) { return el("span", { "class": "num", text: fmt(r.rvol, 2) + "×" }); } },
+        { k: "rvol", t: "RVOL", r: 1, f: function (r) { return el("span", { "class": "num", text: r.rvol == null ? "—" : fmt(r.rvol, 2) + "×" }); } },
         { k: "range_pos", t: "Range Pos", r: 1, f: function (r) { return el("span", { "class": "num", text: fmt(r.range_pos, 2) }); } },
         { k: "trend_signal", t: "Trend", f: function (r) { return r.trend_signal ? badge(r.trend_signal, sideKind(r.trend_signal)) : "—"; } },
         { k: "option", t: "Option", f: function (r) { return el("span", { "class": "num", text: r.option || "—" }); } },

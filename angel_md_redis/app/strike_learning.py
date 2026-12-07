@@ -61,12 +61,23 @@ def usable(row: Dict[str, str], key_field: str = "bucket_key") -> bool:
 
 
 def compute_all_stats(rows: Iterable[Dict[str, str]], prior_n: float = PRIOR_N) -> Dict[str, BucketStats]:
-    """4-part bucket_key stats + 8-part bucket_key_ext stats (IV/OI/spread/volume) in one map.
-    Old rows without bucket_key_ext only feed the 4-part buckets."""
+    """4-part bucket_key stats + 8-part bucket_key_ext stats (IV/OI/spread/volume) + the
+    coarse bucket_key_simple fallback, in one map. Rows lacking a key skip that level."""
     rows = list(rows)
     out = compute_stats(rows, prior_n)
     out.update(compute_stats(rows, prior_n, key_field="bucket_key_ext"))
+    out.update(compute_stats(rows, prior_n, key_field="bucket_key_simple"))
     return out
+
+
+def filter_sources(rows: Iterable[Dict[str, str]], sources: Iterable[str]) -> List[Dict[str, str]]:
+    """Keep only outcome rows whose `source` is in `sources` (empty/"*" = keep all).
+    Journal rows carry source=journal; the legacy paper tracker's simulated
+    trades carry no source and are dropped when only "journal" is allowed."""
+    allowed = {s.strip().lower() for s in sources if s and s.strip()}
+    if not allowed or "*" in allowed:
+        return list(rows)
+    return [r for r in rows if str(r.get("source") or "").strip().lower() in allowed]
 
 
 def compute_stats(rows: Iterable[Dict[str, str]], prior_n: float = PRIOR_N,

@@ -8,7 +8,7 @@ import redis
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 
-REDIS_URL         = os.getenv("REDIS_URL",          "redis://localhost:6379/0")
+from .config import REDIS_URL  # loads .env (password)
 REGIME_LATEST_KEY = os.getenv("REGIME_LATEST_KEY",  "md:regime:latest")
 VOLUME_LATEST_KEY = os.getenv("VOLUME_LATEST_KEY",  "md:volume:latest")
 

@@ -7,7 +7,8 @@ ENTRY (all 5 must align on the same tick):
   1. spread_pct  < its own 20-period rolling average
   2. bid_top3 size exceeds ask_top3 size by > 20%
   3. last 5 trade-prints' net delta (signed by aggressor side) all positive
-  4. no ask level within $0.10 of the current ask is a "wall"
+  4. no ask level within wall_price_range(ask) of the current ask is a "wall"
+     (brief: "$0.10" — adapted for NSE as 0.05% of price, floor 2 ticks)
      (> 3x that level's own 50-tick rolling average size)
   5. most recent trade print was classified as a BUY (hit the ask)
 
@@ -46,11 +47,24 @@ NET_DELTA_EXIT_TICKS = 3
 
 WALL_WINDOW = 50
 WALL_MULTIPLIER = 3.0
-WALL_PRICE_RANGE = 0.10
+# Brief says "the next $0.10" (US). On NSE a fixed ₹0.10 is 2 ticks — far too
+# tight on a ₹3000 stock and too loose on a ₹50 one — so the range scales
+# with price, with a 2-tick floor.
+WALL_PRICE_RANGE_PCT = 0.05   # % of price
+TICK_SIZE = 0.05              # NSE equity tick
+WALL_MIN_TICKS = 2
 
 SWEEP_MIN_LEVELS = 3
 SWEEP_VOL_MULT = 2.0
 TICK_VOL_AVG_WINDOW = 100
+
+
+def wall_price_range(ref_price: Optional[float]) -> float:
+    """How far above the ask to look for a blocking wall (rupees)."""
+    floor = WALL_MIN_TICKS * TICK_SIZE
+    if not ref_price or ref_price <= 0:
+        return floor
+    return round(max(ref_price * WALL_PRICE_RANGE_PCT / 100.0, floor), 4)
 
 
 @dataclass(frozen=True)
@@ -107,12 +121,13 @@ class StockEntryExitDetector:
         bid_imbalance_pct = ((bid_top3 - ask_top3) / ask_top3 * 100.0) if ask_top3 > 0 else None
         ask_imbalance_pct = ((ask_top3 - bid_top3) / bid_top3 * 100.0) if bid_top3 > 0 else None
 
-        # Wall check: any ask level within WALL_PRICE_RANGE of the current
+        # Wall check: any ask level within wall_price_range() of the current
         # ask whose size exceeds WALL_MULTIPLIER x ITS OWN 50-tick rolling
         # average. Trackers are updated for every visible level regardless
         # of range, so each level's own history stays accurate.
         ask_wall_near = False
         ref = ask or (trade_price or 0.0)
+        wall_range = wall_price_range(ref)
         for i, lv in enumerate(ask_levels[:5]):
             tr = self.wall_trackers.setdefault(i, RollingStat(WALL_WINDOW))
             avg = tr.avg
@@ -121,7 +136,7 @@ class StockEntryExitDetector:
                 and lv.qty > WALL_MULTIPLIER * avg
                 and ref > 0
                 and lv.price > 0
-                and ref <= lv.price <= ref + WALL_PRICE_RANGE
+                and ref <= lv.price <= ref + wall_range
             ):
                 ask_wall_near = True
             tr.push(lv.qty)

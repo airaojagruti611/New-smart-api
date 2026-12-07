@@ -74,6 +74,7 @@ CONSUMER = os.getenv("OI_CONSUMER", "oi-analysis-1")
 # Spec uses raw sign of price/OI change. Keep env knobs; default 0.
 PRICE_CHANGE_THRESHOLD_PCT = float(os.getenv("OI_PRICE_THRESHOLD_PCT", "0"))
 OI_CHANGE_THRESHOLD_PCT = float(os.getenv("OI_CHANGE_THRESHOLD_PCT", "0"))
+OI_STRENGTH_RATIO = float(os.getenv("OI_STRENGTH_RATIO", "1.2"))  # put vs call wall dominance
 AVG_VOLUME_WINDOW = int(os.getenv("OI_AVG_VOLUME_WINDOW", "20"))
 EVAL_INTERVAL_SEC = float(os.getenv("OI_EVAL_INTERVAL_SEC", "5.0"))
 LATEST_TTL_SEC = int(os.getenv("OI_LATEST_TTL_SEC", "3600"))
@@ -374,6 +375,7 @@ def main() -> None:
                 spot=spot,
                 max_pain_strike=mp,
                 volume_participation=volume_participation,
+                strength_ratio=OI_STRENGTH_RATIO,
             )
 
             log.debug(

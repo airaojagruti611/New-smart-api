@@ -54,6 +54,20 @@ Freshness: a consumed message older than ICARE_MAX_SIGNAL_AGE_SEC (default 60;
 ACKed and skipped (SKIP stale_signal). Every md:icare message carries
 `signal_ts_ms` = that origin time; `ts_ms` stays the ICARE publish time.
 
+Trade Structuring (app/trade_structuring.py, Expected Move brief):
+  md:oi:underlying:latest:{SYM}      primary_support (CE) / primary_resistance (PE) -> smart SL =
+                                     min(25 % premium, below / above the structure level) for the
+                                     contract being sized (fallback strikes included). ICARE keeps
+                                     the TIGHTER of that and its own EM stop (ICARE_STRUCTURE_SL=1),
+                                     never under ICARE_MIN_SL_PCT. Payload: sl_source, icare_sl_points.
+  Strike fallback: with TRADE_STRUCT_DELTA_HARD=1 an alternative outside |delta| 0.5..0.7 is
+  never tried (same delta filter the primary strike passed in run_strike_select).
+  Final trade plan (brief "Final Output"), one per decision:
+    Stream : md:trade:plan          Key : md:trade:plan:latest:{SYMBOL}
+    trade, strike, type, entry_price, stop_loss, sl_source, target_price (premium),
+    underlying_target, trail_trigger / trail_pct (+ trailing_owner), position_size, lots, risk,
+    expected_move_pct, direction, confidence, strike_tier, reasons
+
 Emits the final execution report (no orders are placed anywhere):
   Stream : md:icare
   Key    : md:icare:latest:{SYMBOL}
@@ -68,6 +82,7 @@ import json
 import math
 import os
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -80,7 +95,8 @@ from app.correlation_risk import (
     CorrelationConfig, CorrelationModel, OpenExposure, correlated_exposure, intraday_pairs, log_returns,
 )
 from app.freshness import env_ms
-from app.icare import ICAREConfig, ICAREInputs, ICAREResult, PortfolioState, evaluate
+from app.icare import ICAREConfig, ICAREInputs, ICAREResult, PortfolioState, evaluate, parse_mult_table
+from app.trade_structuring import StructConfig, delta_in_band, smart_stop_loss, strike_tier
 from app.risk_management import days_to_expiry, reservation_from_approval, risk_lot_from_env, vol_sizing_from_env
 from app.logging_setup import setup_logger
 from app.portfolio_intel.gate import GateResult, PIGateConfig, evaluate_gate
@@ -134,6 +150,7 @@ CFG = ICAREConfig(
     max_sector_exposure_pct=float(os.getenv("ICARE_MAX_SECTOR_EXPOSURE_PCT", "30")),
     min_sl_pct=float(os.getenv("ICARE_MIN_SL_PCT", "10")),
     max_sl_pct=float(os.getenv("ICARE_MAX_SL_PCT", "30")),
+    use_structure_sl=os.getenv("ICARE_STRUCTURE_SL", "1").strip() == "1",
     margin_buffer_pct=float(os.getenv("ICARE_MARGIN_BUFFER_PCT", "1.0")),
     min_ev=float(os.getenv("ICARE_MIN_EV", "0")),
     min_history_samples=int(os.getenv("PROB_MIN_HISTORICAL_SAMPLES", "30")),
@@ -148,6 +165,9 @@ CFG = ICAREConfig(
     reserve_pct=float(os.getenv("CAPITAL_RESERVE_PCT", "20")),
     u_max_pct=float(os.getenv("CAPITAL_U_MAX_PCT", "80")),
     score_alloc_mode=os.getenv("ICARE_SCORE_ALLOC_MODE", "shadow").strip().lower(),
+    # cut-only; empty = neutral. e.g. ICARE_PHASE_RISK_MULT="BREAKOUT:0.8"  ICARE_HOLD_RISK_MULT="120:0.75,240:0.5"
+    phase_risk_mult=parse_mult_table(os.getenv("ICARE_PHASE_RISK_MULT", "")),
+    hold_risk_mult=parse_mult_table(os.getenv("ICARE_HOLD_RISK_MULT", ""), numeric_keys=True),
 )
 CAPITAL_ALLOC_PREFIX = os.getenv("CAPITAL_ALLOC_LATEST_PREFIX", "md:capital:alloc:latest:")
 SCORE_ALLOC_MAX_AGE_MS = env_ms("ICARE_SCORE_ALLOC_MAX_AGE_SEC", 300)
@@ -156,6 +176,13 @@ SCORE_ALLOC_MAX_AGE_MS = env_ms("ICARE_SCORE_ALLOC_MAX_AGE_SEC", 300)
 EXEC_ICARE_COPY_PREFIX = os.getenv("EXEC_ICARE_COPY_PREFIX", "md:exec:icare:")
 VOL_REGIME_KEY = os.getenv("RISK_VOL_REGIME_KEY", "md:vol:regime:latest")   # {"regime": .., "ts_ms": ..} from run_portfolio_intel
 VIX_KEY = os.getenv("RISK_VIX_KEY", "md:vix:latest")                        # {"vix"|"ltp"|"value": .., "ts_ms": ..}
+STRUCT_CFG = StructConfig.from_env()
+OI_UNDERLYING_PREFIX = os.getenv("OI_UNDERLYING_LATEST_PREFIX", "md:oi:underlying:latest:")
+STRUCTURE_MAX_AGE_MS = env_ms("ICARE_STRUCTURE_MAX_AGE_SEC", 300)
+PLAN_STREAM = os.getenv("STREAM_TRADE_PLAN", "md:trade:plan")
+PLAN_LATEST_PREFIX = os.getenv("TRADE_PLAN_LATEST_PREFIX", "md:trade:plan:latest:")
+PLAN_MAXLEN = int(os.getenv("STREAM_MAXLEN_TRADE_PLAN", "50000"))
+TSL_OWNER = os.getenv("TRADE_PLAN_TRAILING_OWNER", "adaptive_tsl")
 MARKET_VOL_MAX_AGE_MS = env_ms("RISK_MARKET_VOL_MAX_AGE_SEC", 900)
 CANDLES_1D_STREAM = os.getenv("STREAM_CANDLES_1D", "md:candles:1d")
 CORR_ENABLED = os.getenv("RISK_CORRELATION_ENABLED", "1") == "1"
@@ -500,6 +527,8 @@ def build_inputs(
         spread_pct=_f(prob.get("spread_pct")),
         correlated_exposure=correlated,
         momentum_block_reasons=list(momentum_block or []),
+        market_phase=str(prob.get("market_phase") or ""),
+        hold_minutes=_f(prob.get("hold_minutes")),
         **(alloc or {}),
         **pi_inputs(gate),
     )
@@ -540,10 +569,138 @@ def build_payload(
               "expected_move", "em_direction", "delta", "theta_per_day", "gamma", "iv", "liquidity_score",
               "spread_pct", "strike_score", "hold_minutes", "entry_signal", "entry_bar_ts_ms",
               "reentry", "chain_id", "parent_trade_id", "reentry_no",
-              "trade_score", "rank", "rank_decision", "rank_confidence", "rank_mode", "rank_components"):
+              "trade_score", "rank", "rank_decision", "rank_confidence", "rank_mode", "rank_components",
+              "regime", "bucket_key", "bucket_key_ext", "hist_score", "learning_bucket"):
         payload.setdefault(k, str(prob.get(k) or ""))
     payload["risk_taken"] = payload["expected_max_loss"]
     return payload
+
+
+# ── Strike fallback (SIE brief: "choose the highest-ranked strike that also
+# satisfies your risk constraints") ─────────────────────────────────────
+STRIKE_FALLBACK = os.getenv("ICARE_STRIKE_FALLBACK", "1") == "1"
+STRIKE_FALLBACK_MAX = int(os.getenv("ICARE_STRIKE_FALLBACK_MAX", "2"))   # try SIE ranks #2 and #3
+# Only rejections caused by THIS strike (its price / per-lot risk / book depth /
+# EV) are retried on the next strike. Anything about the setup or the account
+# (probability, kill switch, daily loss, open trades, F&O ban, sector, PI gate,
+# momentum, ...) is final: a different strike would not change it.
+STRIKE_SPECIFIC_REJECTS = frozenset({
+    "zero_lots_by_margin", "zero_lots_by_risk", "zero_lots_by_capital_allocation",
+    "zero_lots_by_liquidity", "zero_lots_by_portfolio", "zero_lots_by_daily_loss_room",
+    "no_premium", "no_projected_gain", "expected_value_not_positive", "trade_quality_below_70",
+    # money/risk caps measured in lots of THIS strike: a cheaper strike may still fit
+    # (if the bucket is really full, the next strike fails the same way and we stop).
+    "sector_exposure_exceeded", "correlated_exposure_exceeded",
+})
+# SIE `top` row -> md:probability field names (the strike-specific part of the message).
+_TOP_FIELD_MAP = {
+    "tradingsymbol": "tradingsymbol", "token": "token", "strike": "strike", "strike_score": "strike_score",
+    "greeks_score": "greeks_score", "execution_quality": "execution_quality", "premium": "premium",
+    "delta": "delta", "gamma": "gamma", "theta_per_day": "theta_per_day", "vega_per_point": "vega_per_point",
+    "iv": "iv", "greeks_source": "greeks_source", "theta_risk_pct": "theta_risk_pct",
+    "liquidity_score": "liquidity_score", "liquidity_band": "liquidity_band", "spread_pct": "spread_pct",
+    "lot_size": "lot_size", "bucket_key": "bucket_key", "bucket_key_ext": "bucket_key_ext",
+    "hist_score": "hist_score", "learning_bucket": "learning_bucket",
+}
+_PROJ_FIELD_MAP = {
+    "premium": "projected_premium", "premium_gain": "projected_premium_gain",
+    "premium_gain_iv_down": "projected_premium_gain_iv_down", "delta": "projected_delta",
+    "premium_change_adverse": "projected_premium_change_adverse",
+}
+
+
+def fallback_retryable(reasons: List[str]) -> bool:
+    """True when every reject reason is about the strike itself (so another strike may pass)."""
+    return bool(reasons) and all(r in STRIKE_SPECIFIC_REJECTS for r in reasons)
+
+
+def strike_alternatives(fields: dict, max_alts: int = STRIKE_FALLBACK_MAX) -> List[dict]:
+    """Copies of the message re-pointed at SIE's next-ranked OK strikes (#2, #3, ...).
+    Setup-level fields (probability, EM, trend, ranking) are kept: they describe the
+    signal, not the strike. Re-entries are never re-pointed (they target one contract)."""
+    if max_alts <= 0 or is_reentry(fields):
+        return []
+    try:
+        top = json.loads(fields.get("top") or "[]")
+    except Exception:
+        return []
+    first = str(fields.get("tradingsymbol") or "")
+    out: List[dict] = []
+    for row in top if isinstance(top, list) else []:
+        if not isinstance(row, dict) or row.get("status", "OK") != "OK":
+            continue
+        tsym = str(row.get("tradingsymbol") or "")
+        if not tsym or tsym == first:
+            continue
+        alt = dict(fields)
+        for src, dst in _TOP_FIELD_MAP.items():
+            v = row.get(src)
+            alt[dst] = "" if v is None else str(v)
+        proj = row.get("projection") or {}
+        for src, dst in _PROJ_FIELD_MAP.items():
+            v = proj.get(src) if isinstance(proj, dict) else None
+            alt[dst] = "" if v is None else str(v)
+        alt["strike_rank"] = str(row.get("rank") or len(out) + 2)
+        alt["fallback_from"] = first
+        out.append(alt)
+        if len(out) >= max_alts:
+            break
+    return out
+
+
+def structure_level(oi_doc: Optional[dict], side: str) -> Optional[float]:
+    """Support below spot for a CE, resistance above spot for a PE (OI walls)."""
+    if not oi_doc:
+        return None
+    return _f(oi_doc.get("primary_support" if (side or "").upper() == "CE" else "primary_resistance"))
+
+
+def structure_stop(msg: dict, oi_doc: Optional[dict], cfg: StructConfig = STRUCT_CFG) -> tuple:
+    """(smart SL premium, source) for the contract in `msg`; (None, "") without a premium."""
+    prem = _f(msg.get("premium"))
+    if not prem or prem <= 0:
+        return None, ""
+    side = str(msg.get("side") or "").upper()
+    return smart_stop_loss(prem, side, _f(msg.get("spot")), _f(msg.get("delta")),
+                           structure_level(oi_doc, side), cfg)
+
+
+def delta_ok(msg: dict, cfg: StructConfig = STRUCT_CFG) -> bool:
+    return (not cfg.delta_hard) or delta_in_band(msg.get("delta"), cfg)
+
+
+def trade_plan(res: ICAREResult, msg: dict, payload: Dict[str, str], now_ms: int,
+               cfg: StructConfig = STRUCT_CFG) -> Dict[str, str]:
+    """The brief's single "Final Output" record: prediction + structure + size in one place."""
+    def s(v):
+        return "" if v is None else str(v)
+    spot, em = _f(msg.get("spot")), _f(msg.get("expected_move"))
+    if em is not None:
+        # expected_move is unsigned points (Module 8 final_expected_move): sign by the trade side
+        em = abs(em) * (-1.0 if (res.side or "").upper() == "PE" else 1.0)
+    em_pct = (em / spot) if (em is not None and spot) else None
+    prem = res.premium
+    lots = res.recommended_lots if res.status == "APPROVED" else 0
+    return {
+        "ts_ms": str(now_ms), "signal_ts_ms": payload.get("signal_ts_ms", ""),
+        "trade": "1" if res.status == "APPROVED" else "0",
+        "symbol": res.symbol, "tradingsymbol": res.tradingsymbol, "strike": s(res.strike), "type": res.side,
+        "expiry": str(msg.get("expiry") or ""),
+        "entry_price": s(prem), "stop_loss": s(res.stop_loss_premium), "sl_source": res.sl_source,
+        "sl_pct": s(round(res.sl_points / prem * 100.0, 2) if (res.sl_points and prem) else None),
+        "target_price": s(res.target_premium),
+        "underlying_target": s(round(spot + em, 2) if (spot and em is not None) else None),
+        "trail_trigger": s(round(prem * (1.0 + cfg.trail_trigger_pct / 100.0), 2) if prem else None),
+        "trail_pct": s(cfg.trail_pct), "trailing_owner": TSL_OWNER,
+        "lots": str(lots), "position_size": s(lots * res.lot_size if res.lot_size else 0),
+        "risk": s(res.expected_max_loss if lots else 0),
+        "expected_move_pct": s(None if em_pct is None else round(em_pct, 6)),
+        "direction": str(msg.get("em_direction") or ""),
+        "confidence": str(msg.get("em_confidence") or ""),
+        "strike_tier": strike_tier(None if em_pct is None else abs(em_pct) * 100.0, cfg),
+        "delta": str(msg.get("delta") or ""),
+        "reasons": json.dumps(list(res.reasons)),
+    }
 
 
 def handle_message(
@@ -560,8 +717,7 @@ def handle_message(
                  fields.get("tradingsymbol"), None if origin is None else now_ms - origin, max_signal_age_ms)
         return None
 
-    pf, flags, positions = load_portfolio(r, sectors, now_ms)
-    tsym = str(fields.get("tradingsymbol") or "")
+    pf, base_flags, positions = load_portfolio(r, sectors, now_ms)
     blocked = bool(r.exists(f"{BLOCK_PREFIX}{sym}:{str(fields.get('side') or '').upper()}"))
     fo_banned = bool(r.sismember(FO_BAN_KEY, sym))
     model = None
@@ -569,18 +725,47 @@ def handle_message(
         held = [str(p.get("symbol") or "") for p in positions]
         model = corr.get(r, [sym] + held, now_ms) if held else CorrelationModel({}, sectors, CFG.correlation)
     correlated, corr_detail = correlation_for(sym, str(fields.get("side") or ""), positions, model)
-    gate = pi_gate(r, sym, str(fields.get("side") or "").upper(), tsym, now_ms)
-    mom_block, mom_flags = momentum_gate(r, fields, now_ms)
-    flags = flags + gate.flags + mom_flags
-    inp = build_inputs(fields, load_json_dict(r, f"{LIQUIDITY_PREFIX}{tsym}"), sectors, blocked, fo_banned,
-                       market=market_vol(r, now_ms), now_ms=now_ms, correlated=correlated, gate=gate,
-                       momentum_block=mom_block,
-                       alloc=score_alloc(load_json_dict(r, f"{CAPITAL_ALLOC_PREFIX}{sym}") or None,
-                                         str(fields.get("side") or ""), now_ms))
-    log.debug("LOGIC_IN symbol=%s inputs=%s portfolio=%s", sym, inp, pf)
 
-    res = evaluate(inp, pf, CFG)
+    oi_doc = _fresh_doc(r.get(f"{OI_UNDERLYING_PREFIX}{sym}"), now_ms, STRUCTURE_MAX_AGE_MS)
+
+    def _evaluate(msg: dict):
+        t = str(msg.get("tradingsymbol") or "")
+        s_stop, s_src = structure_stop(msg, oi_doc)
+        g = pi_gate(r, sym, str(msg.get("side") or "").upper(), t, now_ms)
+        mb, mf = momentum_gate(r, msg, now_ms)
+        i = build_inputs(msg, load_json_dict(r, f"{LIQUIDITY_PREFIX}{t}"), sectors, blocked, fo_banned,
+                         market=market_vol(r, now_ms), now_ms=now_ms, correlated=correlated, gate=g,
+                         momentum_block=mb,
+                         alloc=score_alloc(load_json_dict(r, f"{CAPITAL_ALLOC_PREFIX}{sym}") or None,
+                                           str(msg.get("side") or ""), now_ms))
+        i = replace(i, structure_stop=s_stop, structure_sl_source=s_src)
+        log.debug("LOGIC_IN symbol=%s inputs=%s portfolio=%s", sym, i, pf)
+        return evaluate(i, pf, CFG), g, mf
+
+    res, gate, mom_flags = _evaluate(fields)
+    tried: List[dict] = []
+    if STRIKE_FALLBACK and res.status != "APPROVED" and fallback_retryable(list(res.reasons)):
+        for alt in strike_alternatives(fields):
+            if not delta_ok(alt):
+                log.info("STRIKE_FALLBACK_SKIP symbol=%s alt=%s delta=%s outside band %s",
+                         sym, alt.get("tradingsymbol"), alt.get("delta"), STRUCT_CFG.delta_band)
+                continue
+            # record the strike that just failed, then try the next-ranked one
+            tried.append({"tradingsymbol": res.tradingsymbol, "reasons": list(res.reasons)})
+            a_res, a_gate, a_mf = _evaluate(alt)
+            log.info("STRIKE_FALLBACK symbol=%s from=%s to=%s(rank %s) status=%s reasons=%s",
+                     sym, alt["fallback_from"], alt["tradingsymbol"], alt["strike_rank"], a_res.status,
+                     a_res.reasons)
+            res, gate, mom_flags, fields = a_res, a_gate, a_mf, alt
+            if res.status == "APPROVED" or not fallback_retryable(list(res.reasons)):
+                break
+    tsym = str(fields.get("tradingsymbol") or "")
+    flags = base_flags + gate.flags + mom_flags + (["STRIKE_FALLBACK"] if tried else [])
     payload = build_payload(res, fields, pf, flags, now_ms, signal_ts_ms=origin)
+    payload["strike_rank"] = str(fields.get("strike_rank") or "1")
+    if tried:
+        payload["fallback_from"] = str(fields.get("fallback_from") or "")
+        payload["fallback_tried"] = json.dumps(tried, separators=(",", ":"))
     if corr_detail:
         payload["correlation_detail"] = json.dumps(corr_detail, separators=(",", ":"))
     if gate.mode != "off":
@@ -605,6 +790,9 @@ def handle_message(
         r.set(f"{ORIGIN_PREFIX}{tsym}", json.dumps(origin_doc, separators=(",", ":")), ex=ORIGIN_TTL_SEC)
     r.xadd(OUT_STREAM, payload, maxlen=OUT_MAXLEN, approximate=True)
     r.set(f"{LATEST_KEY_PREFIX}{sym}", json.dumps(payload, separators=(",", ":")), ex=3600)
+    plan = trade_plan(res, fields, payload, now_ms)
+    r.xadd(PLAN_STREAM, plan, maxlen=PLAN_MAXLEN, approximate=True)
+    r.set(f"{PLAN_LATEST_PREFIX}{sym}", json.dumps(plan, separators=(",", ":")), ex=3600)
     return payload
 
 

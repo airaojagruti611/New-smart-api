@@ -10,7 +10,8 @@ result (TRADE_STRUCT_MODE = enforce (default) | shadow | off):
   * strike tier from Module 8's move % (> 1.5 % ITM, > 0.5 % ATM): the best
     top-3 candidate of that moneyness (delta 0.5-0.7 preferred) replaces the best
   * rejects confidence < 60 (confidence_adjusted when published), move < 0.5 %,
-    |delta| > 0.85, IV > TRADE_STRUCT_MAX_IV -> status SKIP, reason trade_structuring:...
+    |delta| > 0.85, IV > TRADE_STRUCT_MAX_IV, forecast direction opposite to the
+    side (DIRECTION_MISMATCH) -> status SKIP, reason trade_structuring:...
     (shadow: fields published, status unchanged)
   * smart SL = min(25 % premium, below OI support / above OI resistance)
 Fields: ts_trade, ts_reject_reasons, ts_strike_tier, ts_stop_loss, ts_sl_source,
@@ -175,6 +176,7 @@ def apply_structuring(
         entry_premium=b.premium, spot=result.spot,
         structure_level=safe_float((oi_doc or {}).get(level_key)),
         lot_size=b.lot_size,
+        em_move_signed=safe_float((em_doc or {}).get("expected_move_pct")),
     ), cfg)
     if mode == "enforce" and not dec.trade:
         result = replace(result, status="SKIP", reason="trade_structuring:" + "+".join(dec.reject_reasons))

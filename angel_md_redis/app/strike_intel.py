@@ -11,12 +11,35 @@ and execution quality, and returns the top 3.
   strike_score = 25% liquidity        (liquidity_score 0-100, reject < 70)
                + 25% expected-move fit (inside spot ± EM = 100, linear to 0
                                         one further EM beyond the range)
-               + 20% delta suitability (100 inside the phase's |delta| band,
-                                        linear to 0 at DELTA_DECAY_WIDTH out)
-               + 15% theta efficiency  (theta over the hold as % of premium)
-               + 10% gamma opportunity (gamma / chain max; inverted if choppy)
-               +  5% vega stability    (vega per vol point as % of premium,
-                                        doubled penalty if IV is falling)
+               + 20% bid-ask / execution quality (spread vs max + book depth)
+               + 15% Greeks, split in the old 20:15:10:5 proportion:
+                      6%   delta suitability (100 inside the phase's |delta|
+                           band, linear to 0 at DELTA_DECAY_WIDTH out)
+                      4.5% theta efficiency  (theta over the hold as % of premium)
+                      3%   gamma opportunity (gamma / chain max; inverted if choppy)
+                      1.5% vega stability    (vega per vol point as % of premium,
+                           doubled penalty if IV is falling)
+               + 15% historical performance (Adaptive Learning), ONLY when the
+                     strike's learning bucket has >= learn_min_samples (30)
+                     closed trades; otherwise the other 85% is renormalised.
+                     Buckets tried most-specific first: 8-part (adds IV / OI /
+                     spread / vol-OI), then 4-part, then the coarse SIMPLE
+                     side|strike|delta bucket.
+
+OI trend (brief Step 2/5 "institutional activity"): the contract's own OI build-up
+(md:oi:latest:{TSYM}) adjusts the score AFTER the weighted blend: LONG_BUILDUP (OI up,
+premium up: buyers adding) +OI_TREND_BONUS, SHORT_BUILDUP (writers adding, premium down)
+-OI_TREND_BONUS, anything else 0. A bonus, not a weight, so the brief's final 25/25/20/15/15
+recipe is unchanged.
+
+Gates on the best strike (Strike Suitability brief + Trade Structuring), each off / shadow /
+enforce. shadow records `gate_shadow` and changes nothing; enforce turns the result into SKIP
+(probability only consumes OK, so the trade stops here):
+  score gate   best strike_score < min_top_score (brief: 90)
+  structuring  app/trade_structuring filters: EM confidence < 60, |EM| < 0.5 %, |delta| > 0.85,
+               IV too high, EM direction opposite the side, |delta| outside 0.5-0.7 (hard band).
+               In enforce, out-of-band strikes are REJECTED before ranking so the best in-band
+               strike is picked instead of skipping the trade.
 
 Missing components are excluded and the score is renormalized over the
 weight that IS known; `confidence = strike_score x completeness` so a
@@ -41,25 +64,39 @@ No I/O here — Redis wiring lives in run_strike_intel.py.
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
+from .learning_keys import (bucket_key, delta_band, em_bucket, ext_bucket_key, ext_dims,
+                            simple_bucket_key, strike_bucket)
 from .option_pricing import bs_price_greeks
+from .trade_structuring import StructConfig, StructInputs, delta_in_band
+from .trade_structuring import reject_reasons as structuring_rejects
 
 # ── Weights (design "Strike Scoring Model") ─────────────────────────────
 WEIGHTS = {
     "liquidity": 0.25,
     "em_fit": 0.25,
-    "delta": 0.20,
-    "theta": 0.15,
-    "gamma": 0.10,
-    "vega": 0.05,
+    "execution": 0.20,   # bid-ask spread + depth (execution_quality_score)
+    "delta": 0.06,       # Greeks total 15%, old 20:15:10:5 proportion kept
+    "theta": 0.045,
+    "gamma": 0.03,
+    "vega": 0.015,
 }
 GREEK_COMPONENTS = ("delta", "theta", "gamma", "vega")
+# Adaptive Learning term: blended on top of the 85% above only when the
+# strike's bucket has enough closed trades (like strike_select's w_learn).
+HISTORY_WEIGHT = 0.15
+LEARN_MIN_SAMPLES = 30          # shrinkage toward the overall average guards small buckets
 
 # ── Hard rejects ────────────────────────────────────────────────────────
 MIN_LIQUIDITY = 70.0
 POOR_LIQUIDITY_BANDS = frozenset({"RED", "POOR"})
 MAX_SPREAD_PCT = 3.0             # same default as probability_engine
+
+# ── OI trend + gates ────────────────────────────────────────────────────
+OI_TREND_BONUS = 5.0
+MIN_TOP_SCORE = 90.0             # brief: trade only if the top strike scores >= 90
+GATE_MODES = ("off", "shadow", "enforce")
 
 # ── Component shapes ────────────────────────────────────────────────────
 DELTA_DECAY_WIDTH = 0.25         # |delta| this far outside the band -> 0
@@ -91,6 +128,7 @@ DELTA_BANDS: Dict[str, Tuple[float, float]] = {
 
 TOP_N = 3
 DEFAULT_HOLD_MINUTES = 60.0
+MIN_HOLD_MINUTES = 5.0
 
 # Reason-checklist thresholds
 REASON_THETA_OK = 70.0
@@ -126,6 +164,9 @@ class StrikeCandidate:
     liquidity_score: Optional[float] = None
     liquidity_band: str = ""
     lot_size: Optional[float] = None
+    oi: Optional[float] = None                # contract open interest (learning OI bucket)
+    volume: Optional[float] = None            # contract volume (learning vol/OI bucket)
+    oi_buildup: str = ""                      # md:oi:latest buildup_type of THIS contract ("" = unknown)
 
 
 @dataclass(frozen=True)
@@ -144,6 +185,11 @@ class SIEContext:
     hold_minutes: float = DEFAULT_HOLD_MINUTES
     risk_free_rate: float = 0.0
     dividend_or_carry: float = 0.0
+    regime: str = ""                          # md:regime:latest regime (learning bucket)
+    learning_stats: Optional[Mapping[str, Mapping]] = None   # md:learning:strike_stats
+    learn_min_samples: int = LEARN_MIN_SAMPLES
+    em_confidence: Optional[float] = None     # Module 8 confidence (adjusted when published)
+    em_move_signed: Optional[float] = None    # Module 8 expected_move_pct, signed decimal
 
 
 @dataclass(frozen=True)
@@ -151,6 +197,11 @@ class SIEConfig:
     min_liquidity: float = MIN_LIQUIDITY
     max_spread_pct: float = MAX_SPREAD_PCT
     top_n: int = TOP_N
+    oi_trend_bonus: float = OI_TREND_BONUS
+    min_top_score: float = MIN_TOP_SCORE
+    score_gate_mode: str = "shadow"
+    struct_mode: str = "shadow"
+    struct: StructConfig = field(default_factory=StructConfig)
 
 
 # ── Market phase / delta band ───────────────────────────────────────────
@@ -180,6 +231,19 @@ def classify_market_phase(ctx: SIEContext) -> Tuple[str, Tuple[float, float]]:
     else:
         phase = "NORMAL_TREND"
     return phase, DELTA_BANDS[phase]
+
+
+def plan_hold_minutes(phase: str, hold_by_phase: Mapping[str, float], default: float,
+                      minutes_to_eod: Optional[float], floor: float = MIN_HOLD_MINUTES) -> float:
+    """
+    Expected holding time for THIS trade (brief "Theta Filter": theta x holding time): the
+    phase's configured hold, never past the intraday cut-off (a 14:50 entry cannot be held
+    60 minutes), never under `floor`. It also becomes the journal's time stop via ICARE.
+    """
+    hold = float(hold_by_phase.get(phase, default) or default)
+    if minutes_to_eod is not None:
+        hold = min(hold, max(minutes_to_eod, 0.0))
+    return round(max(hold, floor), 2)
 
 
 def is_choppy(ctx: SIEContext) -> bool:
@@ -383,6 +447,12 @@ class RankedStrike:
     inside_expected_move: Optional[bool]
     projection: Optional[GreeksProjection]
     reasons: List[str] = field(default_factory=list)
+    hist_score: Optional[float] = None        # learning bucket score used (None = not enough trades)
+    bucket_key: str = ""                      # 4-part learning bucket
+    bucket_key_ext: str = ""                  # 8-part learning bucket
+    learning_bucket: str = ""                 # which key supplied hist_score ("" / "ext" / "base")
+    oi_buildup: str = ""
+    oi_trend_adj: float = 0.0                 # points added for the contract's OI build-up
 
     def to_dict(self) -> dict:
         d = {k: getattr(self, k) for k in self.__dataclass_fields__ if k != "projection"}
@@ -408,6 +478,8 @@ class SIEResult:
     top: List[RankedStrike]
     ranked: List[RankedStrike]
     reason: str
+    gate_reasons: List[str] = field(default_factory=list)   # enforced gates that failed (-> SKIP)
+    gate_shadow: List[str] = field(default_factory=list)    # shadow gates that WOULD have failed
 
     @property
     def best(self) -> Optional[RankedStrike]:
@@ -433,6 +505,43 @@ def _reject_reasons(c: StrikeCandidate, cfg: SIEConfig) -> List[str]:
     return reasons
 
 
+def chain_atm_step(strikes: Sequence[float], spot: float) -> Tuple[Optional[float], Optional[float]]:
+    """(ATM strike nearest spot, strike step = smallest gap) from the candidate strikes."""
+    uniq = sorted({float(k) for k in strikes if k is not None})
+    if not uniq:
+        return None, None
+    atm = min(uniq, key=lambda k: abs(k - spot))
+    gaps = [b - a for a, b in zip(uniq, uniq[1:]) if b - a > 1e-9]
+    return atm, (min(gaps) if gaps else None)
+
+
+def learning_keys_for(c: StrikeCandidate, ctx: SIEContext, atm: Optional[float],
+                      step: Optional[float]) -> Tuple[str, str, str]:
+    """(4-part, 8-part, simple) bucket keys — the same keys strike_learning builds from outcomes."""
+    sb = strike_bucket(c.strike, atm, step, c.cp) if atm is not None and step else "NA"
+    db = delta_band(c.delta)
+    base = bucket_key(ctx.regime, em_bucket(ctx.em_pct), sb, db)
+    dims = ext_dims(c.iv, c.oi, c.spread_pct, c.volume)
+    ext = ext_bucket_key(base, dims["iv_bucket"], dims["oi_bucket"],
+                         dims["spread_bucket"], dims["volume_bucket"])
+    return base, ext, simple_bucket_key(c.cp, sb, db)
+
+
+def history_score(stats: Optional[Mapping[str, Mapping]], ext_key: str, base_key: str,
+                  min_samples: int, simple_key: str = "") -> Tuple[Optional[float], str]:
+    """hist_score (0-100) of the first bucket with n >= min_samples: extended, base, simple."""
+    if not stats:
+        return None, ""
+    for key, label in ((ext_key, "ext"), (base_key, "base"), (simple_key, "simple")):
+        st = stats.get(key) if key else None
+        try:
+            if st and int(st.get("n", 0)) >= min_samples and st.get("hist_score") is not None:
+                return _clip(float(st["hist_score"])), label
+        except (TypeError, ValueError):
+            continue
+    return None, ""
+
+
 def _checklist(r: RankedStrike, band: Tuple[float, float]) -> List[str]:
     def mark(ok: bool, text: str) -> str:
         return ("✓ " if ok else "✗ ") + text
@@ -448,7 +557,21 @@ def _checklist(r: RankedStrike, band: Tuple[float, float]) -> List[str]:
         out.append(mark(r.inside_expected_move, "Inside expected move" if r.inside_expected_move else "Outside expected move"))
     if r.projection is not None:
         out.append(mark(r.projection.premium_gain > 0, f"Projected premium gain {r.projection.premium_gain:+.2f} on EM"))
+    if r.hist_score is not None:
+        out.append(mark(r.hist_score >= 50.0, f"Past trades in this bucket score {r.hist_score:.0f}"))
+    if r.oi_trend_adj:
+        out.append(mark(r.oi_trend_adj > 0, f"OI {r.oi_buildup.replace('_', ' ').lower()} ({r.oi_trend_adj:+g})"))
     return out
+
+
+def oi_trend_adjustment(buildup: str, bonus: float = OI_TREND_BONUS) -> float:
+    """Contract-level OI build-up for an option BUYER: buyers adding (+), writers adding (-)."""
+    b = (buildup or "").strip().upper()
+    if b == "LONG_BUILDUP":
+        return bonus
+    if b == "SHORT_BUILDUP":
+        return -bonus
+    return 0.0
 
 
 def score_candidate(
@@ -458,18 +581,29 @@ def score_candidate(
     max_gamma: Optional[float],
     choppy: bool,
     cfg: SIEConfig,
+    atm: Optional[float] = None,
+    step: Optional[float] = None,
 ) -> RankedStrike:
     intrinsic, extrinsic = intrinsic_extrinsic(ctx.spot, c.strike, c.cp, c.premium)
     t_pts, t_pct = theta_risk(c.theta_per_day, c.premium, ctx.hold_minutes)
+    exec_q = execution_quality_score(c.spread_pct, c.depth, c.lot_size, cfg.max_spread_pct)
     components = {
         "liquidity": None if c.liquidity_score is None else _clip(c.liquidity_score),
         "em_fit": em_fit_score(c.strike, ctx.spot, ctx.expected_move),
+        "execution": exec_q,
         "delta": delta_suitability_score(c.delta, band),
         "theta": theta_efficiency_score(t_pct),
         "gamma": gamma_opportunity_score(c.gamma, max_gamma, choppy),
         "vega": vega_stability_score(c.vega_per_point, c.premium, ctx.iv_trend),
     }
     score, completeness = weighted_score(components)
+    bkey, ekey, skey = learning_keys_for(c, ctx, atm, step)
+    hist, hist_src = history_score(ctx.learning_stats, ekey, bkey, ctx.learn_min_samples, skey)
+    if hist is not None:
+        score = round((1.0 - HISTORY_WEIGHT) * score + HISTORY_WEIGHT * hist, 4)
+    oi_adj = oi_trend_adjustment(c.oi_buildup, cfg.oi_trend_bonus)
+    if oi_adj:
+        score = round(_clip(score + oi_adj), 4)
     greek_weights = {k: WEIGHTS[k] for k in GREEK_COMPONENTS}
     g_score, g_comp = weighted_score(components, greek_weights)
     lower, upper = expected_range(ctx.spot, ctx.expected_move)
@@ -488,7 +622,7 @@ def score_candidate(
         completeness=completeness,
         components=components,
         greeks_score=g_score if g_comp > 0 else None,
-        execution_quality=execution_quality_score(c.spread_pct, c.depth, c.lot_size, cfg.max_spread_pct),
+        execution_quality=exec_q,
         premium=c.premium,
         intrinsic=intrinsic,
         extrinsic=extrinsic,
@@ -506,6 +640,12 @@ def score_candidate(
         lot_size=c.lot_size,
         inside_expected_move=None if lower is None else (lower <= c.strike <= upper),
         projection=project_greeks(c, ctx),
+        hist_score=hist,
+        bucket_key=bkey,
+        bucket_key_ext=ekey,
+        learning_bucket=hist_src,
+        oi_buildup=(c.oi_buildup or "").upper(),
+        oi_trend_adj=oi_adj,
     )
     return replace(ranked, reasons=_checklist(ranked, band))
 
@@ -540,15 +680,22 @@ def rank_strikes(
     gammas = [abs(c.gamma) for c in side_cands if c.gamma is not None]
     max_gamma = max(gammas) if gammas else None
 
-    scored = [score_candidate(c, ctx, band, max_gamma, choppy, cfg) for c in side_cands]
+    atm, step = chain_atm_step([c.strike for c in side_cands], ctx.spot)
+    scored = [score_candidate(c, ctx, band, max_gamma, choppy, cfg, atm, step) for c in side_cands]
+    if cfg.struct_mode == "enforce" and cfg.struct.delta_hard:
+        # pick the best IN-BAND strike rather than skipping the whole trade
+        scored = [r if r.status != "OK" or delta_in_band(r.delta, cfg.struct)
+                  else replace(r, status="REJECTED", reject_reasons=r.reject_reasons + ["delta_out_of_band"])
+                  for r in scored]
     # OK before REJECTED; within each, best score, then confidence, then nearer ATM.
     scored.sort(key=lambda r: (r.status != "OK", -r.strike_score, -r.confidence, abs(r.strike - ctx.spot)))
     ranked = [replace(r, rank=i + 1) for i, r in enumerate(scored)]
     top = [r for r in ranked if r.status == "OK"][: cfg.top_n]
 
     lower, upper = expected_range(ctx.spot, ctx.expected_move)
+    enforced, shadow = gate_checks(top[0] if top else None, ctx, cfg)
     return SIEResult(
-        status="OK" if top else "SKIP",
+        status="OK" if (top and not enforced) else "SKIP",
         symbol=ctx.symbol,
         side=ctx.side,
         spot=ctx.spot,
@@ -562,5 +709,31 @@ def rank_strikes(
         em_conflict=em_agrees_with_side(ctx.em_direction, ctx.side) is False,
         top=top,
         ranked=ranked,
-        reason="ok" if top else "all_strikes_rejected",
+        reason=("gate:" + "+".join(enforced)) if (top and enforced) else ("ok" if top else "all_strikes_rejected"),
+        gate_reasons=enforced,
+        gate_shadow=shadow,
     )
+
+
+def gate_checks(best: Optional[RankedStrike], ctx: SIEContext, cfg: SIEConfig) -> Tuple[List[str], List[str]]:
+    """(enforced failures, shadow failures) for the best strike. Codes: score_below_<min>,
+    structuring:<TRADE_STRUCTURING_REASON>."""
+    if best is None:
+        return [], []
+    enforced: List[str] = []
+    shadow: List[str] = []
+
+    def add(mode: str, codes: List[str]) -> None:
+        if mode == "enforce":
+            enforced.extend(codes)
+        elif mode == "shadow":
+            shadow.extend(codes)
+
+    if cfg.score_gate_mode in ("shadow", "enforce") and best.strike_score < cfg.min_top_score:
+        add(cfg.score_gate_mode, [f"score_below_{cfg.min_top_score:g}"])
+    if cfg.struct_mode in ("shadow", "enforce"):
+        rs, _flags = structuring_rejects(StructInputs(
+            side=ctx.side, confidence=ctx.em_confidence, move_pct=ctx.em_pct, delta=best.delta,
+            iv=best.iv, em_move_signed=ctx.em_move_signed), cfg.struct)
+        add(cfg.struct_mode, ["structuring:" + x for x in rs])
+    return enforced, shadow

@@ -76,7 +76,7 @@ from run_probability import FILTERS, build_inputs, build_payload, is_sideways, l
 from app.redis_store import load_json_dict
 from app.utils import safe_float
 
-REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+from app.config import REDIS_URL  # loads .env (password) like every other worker
 MODE = os.getenv("TSL_MODE", "shadow").strip().lower()
 LOOP_SEC = float(os.getenv("TSL_LOOP_SEC", "2"))
 HEARTBEAT_SEC = float(os.getenv("TSL_HEARTBEAT_SEC", "60"))

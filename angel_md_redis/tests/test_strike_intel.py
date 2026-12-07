@@ -11,6 +11,9 @@ import pandas as pd
 from app.option_pricing import bs_price_greeks
 from app.strike_intel import (
     DELTA_BANDS,
+    HISTORY_WEIGHT,
+    chain_atm_step,
+    history_score,
     WEIGHTS,
     SIEConfig,
     SIEContext,
@@ -67,15 +70,18 @@ def _chain(cp: str = "CE"):
 
 class WeightsTest(unittest.TestCase):
     def test_spec_weights(self):
-        self.assertEqual(WEIGHTS, {"liquidity": 0.25, "em_fit": 0.25, "delta": 0.20,
-                                   "theta": 0.15, "gamma": 0.10, "vega": 0.05})
-        self.assertAlmostEqual(sum(WEIGHTS.values()), 1.0)
+        # Brief: liquidity 25, EM fit 25, bid-ask 20, Greeks 15, history 15.
+        self.assertEqual(WEIGHTS, {"liquidity": 0.25, "em_fit": 0.25, "execution": 0.20,
+                                   "delta": 0.06, "theta": 0.045, "gamma": 0.03, "vega": 0.015})
+        greeks = sum(WEIGHTS[k] for k in ("delta", "theta", "gamma", "vega"))
+        self.assertAlmostEqual(greeks, 0.15)
+        self.assertAlmostEqual(sum(WEIGHTS.values()) + HISTORY_WEIGHT, 1.0)
 
     def test_missing_components_renormalized_and_completeness(self):
-        score, comp = weighted_score({"liquidity": 100, "em_fit": 50, "delta": None,
+        score, comp = weighted_score({"liquidity": 100, "em_fit": 50, "execution": None, "delta": None,
                                       "theta": None, "gamma": None, "vega": None})
         self.assertAlmostEqual(score, 75.0)
-        self.assertAlmostEqual(comp, 0.5)
+        self.assertAlmostEqual(comp, round(0.5 / 0.85, 4))
         self.assertEqual(weighted_score({k: None for k in WEIGHTS}), (0.0, 0.0))
 
 
@@ -310,6 +316,78 @@ class RunnerAdapterTest(unittest.TestCase):
         self.assertEqual(p["status"], "SKIP")
         self.assertEqual(p["tradingsymbol"], "")
         self.assertEqual(json.loads(p["top"]), [])
+
+
+class ExecutionWeightTest(unittest.TestCase):
+    def test_wider_spread_lowers_score(self):
+        tight = rank_strikes([_cand(24500, spread_pct=0.2)], _ctx()).best
+        wide = rank_strikes([_cand(24500, spread_pct=2.5)], _ctx()).best
+        self.assertIsNotNone(tight.components["execution"])
+        self.assertGreater(tight.strike_score, wide.strike_score)
+
+
+class HistoryTermTest(unittest.TestCase):
+    def _keys(self, **ctx_over):
+        best = rank_strikes(_chain(), _ctx(regime="BULLISH", **ctx_over)).best
+        return best, best.bucket_key, best.bucket_key_ext
+
+    def _same(self, best, **ctx_over):
+        res = rank_strikes(_chain(), _ctx(regime="BULLISH", **ctx_over))
+        return next(x for x in res.ranked if x.tradingsymbol == best.tradingsymbol)
+
+    def test_bucket_keys_published_without_stats(self):
+        best, bkey, ekey = self._keys()
+        self.assertTrue(bkey.startswith("BULLISH|EM_0.5-1|"))
+        self.assertTrue(ekey.startswith(bkey + "|IV_"))
+        self.assertIsNone(best.hist_score)
+
+    def test_atm_step(self):
+        self.assertEqual(chain_atm_step([24300, 24400, 24500, 24600], 24530), (24500, 100))
+        self.assertEqual(chain_atm_step([], 1.0), (None, None))
+
+    def test_history_blends_only_with_enough_trades(self):
+        base, bkey, _ = self._keys()
+        few = {bkey: {"n": 29, "hist_score": 100.0}}
+        enough = {bkey: {"n": 30, "hist_score": 100.0}}
+        b_few = self._same(base, learning_stats=few)
+        b_ok = self._same(base, learning_stats=enough)
+        plain = self._same(base)
+        self.assertIsNone(b_few.hist_score)
+        self.assertAlmostEqual(b_few.strike_score, plain.strike_score)
+        self.assertEqual(b_ok.hist_score, 100.0)
+        self.assertEqual(b_ok.learning_bucket, "base")
+        self.assertAlmostEqual(b_ok.strike_score, round(0.85 * plain.strike_score + 15.0, 4), places=3)
+
+    def test_bad_history_pulls_score_down(self):
+        base, bkey, _ = self._keys()
+        stats = {bkey: {"n": 200, "hist_score": 0.0}}
+        plain = self._same(base)
+        bad = self._same(base, learning_stats=stats)
+        self.assertAlmostEqual(bad.strike_score, round(0.85 * plain.strike_score, 4), places=3)
+
+    def test_extended_bucket_preferred(self):
+        self.assertEqual(history_score({"E": {"n": 60, "hist_score": 80}, "B": {"n": 900, "hist_score": 20}},
+                                       "E", "B", 50), (80.0, "ext"))
+        self.assertEqual(history_score({"E": {"n": 10, "hist_score": 80}, "B": {"n": 900, "hist_score": 20}},
+                                       "E", "B", 50), (20.0, "base"))
+        self.assertEqual(history_score(None, "E", "B", 50), (None, ""))
+        self.assertEqual(history_score({"B": {"n": "x"}}, "E", "B", 50), (None, ""))
+        self.assertEqual(history_score({"S": {"n": 40, "hist_score": 70}}, "E", "B", 30, "S"), (70.0, "simple"))
+
+    def test_simple_bucket_fallback_used_by_ranking(self):
+        best = rank_strikes(_chain(), _ctx(regime="BULLISH")).best
+        skey = "|".join(["SIMPLE", "CE"] + best.bucket_key.split("|")[2:4])
+        res = rank_strikes(_chain(), _ctx(regime="BULLISH", learning_stats={skey: {"n": 35, "hist_score": 90.0}}))
+        same = next(x for x in res.ranked if x.tradingsymbol == best.tradingsymbol)
+        self.assertEqual(same.learning_bucket, "simple")
+        self.assertEqual(same.hist_score, 90.0)
+
+    def test_payload_carries_bucket_keys(self):
+        res = rank_strikes(_chain(), _ctx(regime="BULLISH"))
+        p = build_payload(res, {"signal": "BUY_CALL"}, "2026-10-09", 1, {})
+        self.assertEqual(p["bucket_key"], res.best.bucket_key)
+        self.assertEqual(p["bucket_key_ext"], res.best.bucket_key_ext)
+        self.assertEqual(p["hist_score"], "")
 
 
 if __name__ == "__main__":

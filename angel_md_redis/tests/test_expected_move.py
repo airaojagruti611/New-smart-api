@@ -7,6 +7,7 @@ import unittest
 from app.expected_move import (
     as_annualized_decimal,
     calculate_confidence,
+    calculate_confidence_raw,
     calculate_direction_score,
     calculate_expected_move_pct,
     calculate_multiplier,
@@ -117,7 +118,8 @@ class MovePctTest(unittest.TestCase):
         self.assertEqual(r.target_price, 10200.0)
         self.assertEqual(r.final_expected_move, 200.0)
         self.assertEqual(r.direction, "STRONG_BULLISH")
-        self.assertEqual(r.confidence, 80)  # abs(7)*10 + volume_strong*10
+        self.assertEqual(r.confidence_raw, 80.0)  # abs(7)*10 + volume_strong*10
+        self.assertEqual(r.confidence, 89)        # 80 / 90 x 100, rescaled to 0..100
         self.assertEqual(r.move_quality, "strong")
 
     def test_bearish_is_one_sided_below_spot(self):
@@ -175,9 +177,21 @@ class MovePctTest(unittest.TestCase):
 
 class ConfidenceTest(unittest.TestCase):
     def test_spec_step_7_example_78(self):
-        # abs(5.8)*10 + gamma_up*10 + volume_strong*10 = 78
-        self.assertEqual(calculate_confidence(5.8, gamma_trend="up", volume_score=2.0), 78)
-        self.assertEqual(classify_move_quality(78), "strong")
+        # spec sum: abs(5.8)*10 + gamma_up*10 + volume_strong*10 = 78 (of a possible 90)
+        self.assertEqual(calculate_confidence_raw(5.8, gamma_trend="up", volume_score=2.0), 78.0)
+        # published confidence is rescaled to a real 0..100: 78 / 90 x 100 = 86.7
+        self.assertEqual(calculate_confidence(5.8, gamma_trend="up", volume_score=2.0), 87)
+        self.assertEqual(classify_move_quality(87), "strong")
+
+    def test_perfect_setup_reaches_100(self):
+        self.assertEqual(calculate_confidence(7.0, gamma_trend="up", volume_score=2.0), 100)
+        self.assertEqual(calculate_confidence(-7.0, gamma_trend="up", volume_score=-2.0), 100)
+        self.assertEqual(calculate_confidence(0.0), 0)
+
+    def test_sixty_bar_on_new_scale(self):
+        # 60 now needs a raw 54: e.g. |total| 4.4 + volume strong
+        self.assertEqual(calculate_confidence(4.4, volume_score=2.0), 60)
+        self.assertEqual(calculate_confidence(4.3, volume_score=2.0), 59)
 
     def test_clip_to_100(self):
         self.assertEqual(calculate_confidence(20.0, gamma_trend="up", volume_score=2.0), 100)
@@ -207,3 +221,63 @@ class AdapterTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ObstacleDirectionTest(unittest.TestCase):
+    """Spec Step 4: the wall that matters is the one in the move's direction."""
+
+    def test_bullish_uses_call_wall_above(self):
+        from app.expected_move import obstacle_is_nearby
+        self.assertTrue(obstacle_is_nearby(1000.0, 3.0, resistance=1004.0, support=960.0))
+        self.assertFalse(obstacle_is_nearby(1000.0, 3.0, resistance=1050.0, support=998.0))
+
+    def test_bearish_uses_put_wall_below(self):
+        from app.expected_move import obstacle_is_nearby
+        self.assertTrue(obstacle_is_nearby(1000.0, -3.0, resistance=1050.0, support=996.0))
+        # the old bug: a call wall just above used to damp a DOWN move
+        self.assertFalse(obstacle_is_nearby(1000.0, -3.0, resistance=1002.0, support=950.0))
+
+    def test_neutral_and_missing(self):
+        from app.expected_move import obstacle_is_nearby
+        self.assertFalse(obstacle_is_nearby(1000.0, 0.0, resistance=1001.0, support=999.0))
+        self.assertIsNone(obstacle_is_nearby(1000.0, -2.0, resistance=1001.0, support=None))
+
+
+class GreeksTrendTrackerTest(unittest.TestCase):
+    def test_needs_full_window(self):
+        from app.expected_move import GreeksTrendTracker
+        t = GreeksTrendTracker(window_sec=900)
+        t.observe("X:CE", "XCE", 0, 0.010, 20.0)
+        t.observe("X:CE", "XCE", 600, 0.011, 21.0)
+        self.assertEqual(t.window_pct("X:CE", 600), (None, None))
+
+    def test_pct_over_window(self):
+        from app.expected_move import GreeksTrendTracker
+        t = GreeksTrendTracker(window_sec=900)
+        t.observe("X:CE", "XCE", 0, 0.0100, 20.0)
+        t.observe("X:CE", "XCE", 450, 0.0101, 20.2)
+        t.observe("X:CE", "XCE", 900, 0.0103, 20.5)
+        g, iv = t.window_pct("X:CE", 900)
+        self.assertAlmostEqual(g, 3.0, places=4)
+        self.assertAlmostEqual(iv, 2.5, places=4)
+
+    def test_atm_roll_resets(self):
+        from app.expected_move import GreeksTrendTracker
+        t = GreeksTrendTracker(window_sec=900)
+        t.observe("X:CE", "X1000CE", 0, 0.010, 20.0)
+        t.observe("X:CE", "X1020CE", 900, 0.020, 25.0)   # new ATM strike: not a trend
+        self.assertEqual(t.window_pct("X:CE", 900), (None, None))
+
+    def test_stale_base_ignored(self):
+        from app.expected_move import GreeksTrendTracker
+        t = GreeksTrendTracker(window_sec=900)
+        t.observe("X:CE", "XCE", 0, 0.010, 20.0)
+        t.observe("X:CE", "XCE", 2000, 0.011, 20.0)       # only sample > 2x window old
+        self.assertEqual(t.window_pct("X:CE", 2000), (None, None))
+
+    def test_trend_thresholds(self):
+        from app.expected_move import GAMMA_WINDOW_UP_PCT, IV_WINDOW_UP_PCT
+        self.assertEqual(classify_pct_trend(2.5, GAMMA_WINDOW_UP_PCT), "up")
+        self.assertEqual(classify_pct_trend(2.4, GAMMA_WINDOW_UP_PCT), "flat")
+        self.assertEqual(classify_pct_trend(2.0, IV_WINDOW_UP_PCT), "up")
+        self.assertEqual(classify_pct_trend(-2.0, IV_WINDOW_UP_PCT), "down")

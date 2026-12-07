@@ -139,7 +139,13 @@ def _tf_direction(closed: List[Candle]) -> Tuple[str, float, float]:
     return _direction_from_closes(prev.c, last.c), float(last.c), float(prev.c)
 
 
-def htf_trend_bias(daily: List[Candle], today: Optional[dt.date] = None) -> HtfTrendResult:
+HTF_MODE_STRICT = "strict"        # daily + weekly + monthly must all agree
+HTF_MODE_DW_VETO = "dw_veto"      # daily + weekly agree; monthly only vetoes when strongly opposite
+MONTHLY_VETO_PCT = 3.0            # monthly close this % against the trade side = strong opposition
+
+
+def htf_trend_bias(daily: List[Candle], today: Optional[dt.date] = None,
+                   mode: str = HTF_MODE_STRICT, monthly_veto_pct: float = MONTHLY_VETO_PCT) -> HtfTrendResult:
     """
     Chartink-style higher-timeframe trend:
 
@@ -153,6 +159,12 @@ def htf_trend_bias(daily: List[Candle], today: Optional[dt.date] = None) -> HtfT
 
     Weekly/monthly use the last two *completed* periods: the last bucket is
     dropped only if it is the in-progress period containing ``today`` (IST).
+
+    mode="dw_veto": daily + weekly decide (both bullish -> CALL, both bearish
+    -> PUT). The monthly trend moves too slowly for intraday options, so it
+    only VETOES: a monthly close more than ``monthly_veto_pct`` % against the
+    side (e.g. PUT while the month is up 10 %) -> NEUTRAL. Monthly "na" or a
+    small opposite month does not block.
     """
     ordered = sorted(daily, key=lambda x: x.ts_ms)
 
@@ -170,7 +182,15 @@ def htf_trend_bias(daily: List[Candle], today: Optional[dt.date] = None) -> HtfT
     w_dir, w_close, w_prev = _tf_direction(weeks)
     m_dir, m_close, m_prev = _tf_direction(months)
 
-    if d_dir == "bullish" and w_dir == "bullish" and m_dir == "bullish":
+    if (mode or "").strip().lower() == HTF_MODE_DW_VETO:
+        m_pct = (m_close / m_prev - 1.0) * 100.0 if m_prev else 0.0
+        if d_dir == "bullish" and w_dir == "bullish":
+            bias = "NEUTRAL" if m_pct <= -monthly_veto_pct else "CALL"
+        elif d_dir == "bearish" and w_dir == "bearish":
+            bias = "NEUTRAL" if m_pct >= monthly_veto_pct else "PUT"
+        else:
+            bias = "NEUTRAL"
+    elif d_dir == "bullish" and w_dir == "bullish" and m_dir == "bullish":
         bias = "CALL"
     elif d_dir == "bearish" and w_dir == "bearish" and m_dir == "bearish":
         bias = "PUT"

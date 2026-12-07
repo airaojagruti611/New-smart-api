@@ -293,6 +293,21 @@ def max_pain(levels: List[OILevel]) -> Optional[float]:
 
 # ── Step 6: Market Positioning Signal ────────────────────────────────────
 
+# "Strong" put OI = the support put wall outweighs the resistance call wall
+# by this ratio (and vice versa). The brief only says "strong put OI"; a bare
+# "any put OI exists" test passed for every symbol and never filtered.
+OI_STRENGTH_RATIO = 1.2
+
+
+def oi_strength(concentration: "OIConcentration", ratio: float = OI_STRENGTH_RATIO) -> Tuple[bool, bool]:
+    """(strong_put, strong_call): one side's primary wall >= ratio x the other's."""
+    put_oi = concentration.primary_put_oi if concentration.primary_support is not None else 0.0
+    call_oi = concentration.primary_call_oi if concentration.primary_resistance is not None else 0.0
+    strong_put = put_oi > 0 and put_oi >= ratio * call_oi
+    strong_call = call_oi > 0 and call_oi >= ratio * put_oi
+    return strong_put, strong_call
+
+
 @dataclass(frozen=True)
 class PositioningResult:
     signal: str  # "BULLISH_POSITIONING" / "BEARISH_POSITIONING" / "NEUTRAL"
@@ -367,6 +382,7 @@ def positioning_signal(
     spot: Optional[float] = None,
     max_pain_strike: Optional[float] = None,
     volume_participation: bool = False,
+    strength_ratio: float = OI_STRENGTH_RATIO,
 ) -> PositioningResult:
     """
     Step 6: combine build-up type + OI concentration + max pain + volume,
@@ -375,16 +391,18 @@ def positioning_signal(
       Bearish Positioning = Short buildup (or long unwinding) + strong call OI
       Neutral = balanced / no buildup / max-pain conflict
 
-    "Strong put/call OI" = the spec's own S/R rule: a primary support
-    (highest put OI) or primary resistance (highest call OI) exists.
+    "Strong put OI" = the primary support's put OI is >= strength_ratio x
+    the primary resistance's call OI ("strong call OI" mirrors it). With
+    ratio 1.2 a roughly balanced chain (both within 20%) is neither.
     Max pain is an expiry magnet: spot below MP pulls up (bullish), spot
     above MP pulls down (bearish). A conflict keeps the signal Neutral.
     Volume participation is recorded in the reason; it does not gate the
     signal on its own (the spec examples do not require it).
     """
     b = (dominant_buildup or "").strip().upper()
-    strong_put = concentration.primary_support is not None and concentration.primary_put_oi > 0
-    strong_call = concentration.primary_resistance is not None and concentration.primary_call_oi > 0
+    strong_put, strong_call = oi_strength(concentration, strength_ratio)
+    has_put = concentration.primary_support is not None and concentration.primary_put_oi > 0
+    has_call = concentration.primary_resistance is not None and concentration.primary_call_oi > 0
 
     mp_bias = 0
     if spot is not None and max_pain_strike is not None:
@@ -407,7 +425,8 @@ def positioning_signal(
 
     if b in _BULLISH_BUILDUPS:
         if not strong_put:
-            return PositioningResult("NEUTRAL", b, f"buildup_bullish+no_put_oi+{mp_tag}+{vol_tag}")
+            tag = "put_oi_not_dominant" if has_put else "no_put_oi"
+            return PositioningResult("NEUTRAL", b, f"buildup_bullish+{tag}+{mp_tag}+{vol_tag}")
         if mp_bias < 0:
             return PositioningResult("NEUTRAL", b, f"buildup_bullish+put_oi_support+max_pain_conflict+{vol_tag}")
         return PositioningResult(
@@ -415,7 +434,8 @@ def positioning_signal(
         )
 
     if not strong_call:
-        return PositioningResult("NEUTRAL", b, f"buildup_bearish+no_call_oi+{mp_tag}+{vol_tag}")
+        tag = "call_oi_not_dominant" if has_call else "no_call_oi"
+        return PositioningResult("NEUTRAL", b, f"buildup_bearish+{tag}+{mp_tag}+{vol_tag}")
     if mp_bias > 0:
         return PositioningResult("NEUTRAL", b, f"buildup_bearish+call_oi_resistance+max_pain_conflict+{vol_tag}")
     return PositioningResult(

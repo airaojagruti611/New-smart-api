@@ -45,11 +45,13 @@ class MatrixTest(unittest.TestCase):
 
 class PhaseTest(unittest.TestCase):
     def test_accumulation_quiet_price_oi_up_gamma_up(self):
-        # Spec Phase 1: delta 0.40 -> 0.50 slowly, gamma rising, vega stable, OI up, price flat.
+        # Spec Phase 1: delta creeping (0.40 -> 0.50 over a session = ~0.005 per 5 min),
+        # gamma rising, vega stable, OI up, price flat. Sizes are realistic 5-minute
+        # moves (2026-12-04 calibration), not whole-session moves.
         f = compute_features(
-            snap(0, 1000.0, dict(BASE_CE, delta=0.46), dict(BASE_PE, delta=-0.47)),
-            snap(300_000, 1000.5, dict(BASE_CE, delta=0.50, gamma=0.013, iv=20.4, oi=108000),
-                 dict(BASE_PE, delta=-0.50, gamma=0.013, iv=20.4, oi=107000)),
+            snap(0, 1000.0, dict(BASE_CE, delta=0.495), dict(BASE_PE, delta=-0.497)),
+            snap(300_000, 1000.1, dict(BASE_CE, delta=0.50, gamma=0.0103, iv=20.05, oi=103000),
+                 dict(BASE_PE, delta=-0.50, gamma=0.0103, iv=20.05, oi=103000)),
         )
         r = classify(f)
         self.assertEqual(r.regime, "ACCUMULATION")
@@ -151,6 +153,36 @@ class TrackerTest(unittest.TestCase):
         t = GreeksRegimeTracker(lookback_ms=60_000, min_span_ms=30_000)
         t.update(snap(0, 1000.0, BASE_CE, BASE_PE))
         self.assertIsNone(t.update(snap(200_000, 1000.0, BASE_CE, BASE_PE)))
+
+
+class CalibrationTest(unittest.TestCase):
+    """2026-12-04 recalibration: calm is not accumulation; realistic moves classify."""
+
+    def test_nothing_changed_is_neutral_not_accumulation(self):
+        r = classify(feats())
+        self.assertEqual(r.regime, "NEUTRAL")          # used to be ACCUMULATION by default
+        self.assertNotIn("ACCUMULATION", r.reason)
+
+    def test_iv_drop_gamma_rise_is_not_accumulation(self):
+        # IV -1.5% lifts ATM gamma mechanically: repricing, not building.
+        r = classify(feats(ce=dict(gamma=0.0103, iv=19.7), pe=dict(gamma=0.0103, iv=19.7)))
+        self.assertNotEqual(r.regime, "ACCUMULATION")
+
+    def test_oi_build_with_flat_price_is_accumulation(self):
+        r = classify(feats(ce=dict(oi=103000), pe=dict(oi=103000)))
+        self.assertEqual(r.regime, "ACCUMULATION")
+
+    def test_realistic_5min_rally_is_markup(self):
+        r = classify(feats(ce=dict(delta=0.52, iv=20.2, oi=101500), pe=dict(delta=-0.48, iv=20.2, oi=99000),
+                           spot1=1002.5))   # +0.25% in 5 min, call delta +0.02
+        self.assertEqual(r.regime, "MARKUP")
+        self.assertGreater(r.gps_bullish, 60.0)
+        self.assertLess(r.gps_bearish, 50.0)
+
+    def test_realistic_5min_selloff_is_markdown(self):
+        r = classify(feats(ce=dict(delta=0.48, oi=99000), pe=dict(delta=-0.52, gamma=0.0103, oi=102000),
+                           spot1=997.5))
+        self.assertEqual(r.regime, "MARKDOWN")
 
 
 if __name__ == "__main__":

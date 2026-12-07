@@ -17,9 +17,20 @@ ONLY predict Direction, Magnitude, Confidence. No strike / SL / risk.
   expected_move_pct = normalized_score * multiplier * 0.02
   expected_move     = spot * expected_move_pct
   target_price      = spot + expected_move
-  confidence        = abs(total_score)*10
-                    + 10 if gamma_trend == "up"
-                    + 10 if volume_strong                 # 0 .. 100
+  confidence        = ( abs(total_score)*10
+                      + 10 if gamma_trend == "up"
+                      + 10 if volume_strong ) x 100/90    # 0 .. 100
+    (the spec's sum tops out at 7*10+10+10 = 90 although it says "0 -> 100";
+     it is rescaled so a perfect setup reads 100. `confidence_raw` keeps the
+     unscaled spec number.)
+
+gamma_trend / iv_trend are measured over TREND_WINDOW_SEC (15 min) on the
+same ATM contract. "up" = gamma +2.5% / IV +2% over the window, the top ~10%
+of real ATM moves (2026-12-04 archive: tick-to-tick changes almost never
+reach the old 10% / 5% bars, so gamma read "up" in 2 of 35,708 forecasts).
+
+The obstacle ("strong_resistance_nearby") is direction-aware: the OI call
+wall above spot for a bullish score, the OI put wall below for a bearish one.
 
 The spec writes "* 2" with comment "final range ≈ -3% to +3%" and example
 expected_move_pct=0.018. The 2 is 2 percentage points (0.02), not a 200%
@@ -54,9 +65,14 @@ DIRECTION_STRONG_ABS = 0.50
 # Spec "* 2" + "~-3% to +3%" + example 0.018 → 2 percentage points.
 MOVE_PCT_SCALE = 0.02
 
-# Momentum multiplier (spec Step 3). Thresholds match app/greeks_phase.py.
+# Momentum multiplier (spec Step 3).
+# Tick-to-tick thresholds (fallback only, match app/greeks_phase.py):
 GAMMA_TREND_UP_PCT = 10.0
 IV_TREND_UP_PCT = 5.0
+# Windowed trend (primary): % change over TREND_WINDOW_SEC on the same contract.
+TREND_WINDOW_SEC = 900.0
+GAMMA_WINDOW_UP_PCT = 2.5
+IV_WINDOW_UP_PCT = 2.0
 DELTA_BAND_MIN = 0.5
 DELTA_BAND_MAX = 0.8
 MULTIPLIER_GAMMA_UP = 0.4
@@ -69,6 +85,7 @@ MULTIPLIER_RESISTANCE = 0.4
 RESISTANCE_NEAR_PCT = 0.005
 
 # Confidence (spec Step 7).
+CONFIDENCE_RAW_MAX = 7.0 * 10.0 + 10.0 + 10.0   # 90: the spec formula's ceiling
 CONFIDENCE_GAMMA_UP = 10.0
 CONFIDENCE_VOLUME_STRONG = 10.0
 VOLUME_STRONG_ABS = 2.0
@@ -253,6 +270,79 @@ def resistance_is_nearby(
     return abs(spot - wall) / spot <= near_pct
 
 
+def obstacle_is_nearby(
+    spot_price: Optional[float],
+    total_score: float,
+    resistance: Optional[float],
+    support: Optional[float],
+    near_pct: float = RESISTANCE_NEAR_PCT,
+) -> Optional[bool]:
+    """
+    Spec Step 4 "strong resistance nearby", direction-aware: a bullish score
+    runs into the call wall (resistance) above; a bearish score into the put
+    wall (support) below. Neutral score -> False (no move to obstruct).
+    None when the relevant level or spot is missing.
+    """
+    if total_score > 0:
+        return resistance_is_nearby(spot_price, resistance, near_pct)
+    if total_score < 0:
+        return resistance_is_nearby(spot_price, support, near_pct)
+    return False
+
+
+class GreeksTrendTracker:
+    """
+    Gamma / IV history per (symbol, side) for the ATM contract, so the trend
+    is a % change over `window_sec` instead of tick-to-tick. History resets
+    when the ATM contract rolls to another strike (a different contract's
+    gamma is not a trend).
+    """
+
+    def __init__(self, window_sec: float = TREND_WINDOW_SEC):
+        self.window_sec = window_sec
+        self._hist: dict = {}   # key -> (tradingsymbol, deque[(ts, gamma, iv)])
+
+    def observe(self, key: str, tradingsymbol: str, ts_sec: float,
+                gamma: Optional[float], iv: Optional[float]) -> None:
+        from collections import deque
+        g, v = _finite_positive(gamma), _finite_positive(iv)
+        if not tradingsymbol or (g is None and v is None):
+            return
+        cur = self._hist.get(key)
+        if cur is None or cur[0] != tradingsymbol:
+            cur = (tradingsymbol, deque())
+            self._hist[key] = cur
+        q = cur[1]
+        if q and ts_sec <= q[-1][0]:
+            return
+        q.append((ts_sec, g, v))
+        cutoff = ts_sec - 2.0 * self.window_sec
+        while len(q) > 2 and q[1][0] <= cutoff:
+            q.popleft()
+
+    def window_pct(self, key: str, now_sec: float) -> Tuple[Optional[float], Optional[float]]:
+        """(gamma % change, iv % change) vs the newest sample at least window_sec old
+        (and at most 2x window old). None until that much history exists."""
+        cur = self._hist.get(key)
+        if not cur or not cur[1]:
+            return None, None
+        q = cur[1]
+        base = None
+        for ts, g, v in q:
+            if ts <= now_sec - self.window_sec:
+                base = (ts, g, v)
+            else:
+                break
+        if base is None or now_sec - base[0] > 2.0 * self.window_sec:
+            return None, None
+        last = q[-1]
+
+        def pct(a, b):
+            return None if a is None or b is None or b <= 0 else round((a / b - 1.0) * 100.0, 4)
+
+        return pct(last[1], base[1]), pct(last[2], base[2])
+
+
 # ── Spec contract ───────────────────────────────────────────────────────
 
 def validate_inputs(
@@ -415,14 +505,24 @@ def calculate_confidence(
     gamma_trend: Optional[str] = None,
     volume_score: Optional[float] = None,
 ) -> int:
-    """Spec Step 7. Clipped to 0–100."""
+    """Spec Step 7, rescaled from the formula's 0..90 to 0..100. Clipped."""
+    raw = calculate_confidence_raw(total_score, gamma_trend, volume_score)
+    return int(max(0, min(100, round(raw * 100.0 / CONFIDENCE_RAW_MAX))))
+
+
+def calculate_confidence_raw(
+    total_score: float,
+    gamma_trend: Optional[str] = None,
+    volume_score: Optional[float] = None,
+) -> float:
+    """The spec's unscaled sum: abs(total)*10 + 10 gamma up + 10 volume strong (0..90)."""
     conf = abs(float(total_score)) * 10.0
     if gamma_trend is not None and str(gamma_trend).strip().lower() == "up":
         conf += CONFIDENCE_GAMMA_UP
     vol = _finite(volume_score)
     if vol is not None and abs(vol) >= VOLUME_STRONG_ABS:
         conf += CONFIDENCE_VOLUME_STRONG
-    return int(max(0, min(100, round(conf))))
+    return round(conf, 4)
 
 
 def classify_move_quality(confidence: int) -> str:
@@ -515,6 +615,7 @@ class ExpectedMoveResult:
     expected_move: Optional[float]
     target_price: Optional[float]
     confidence: int
+    confidence_raw: float
     move_quality: str
     final_expected_move: Optional[float]
     lower_range: Optional[float]
@@ -632,6 +733,7 @@ def compute_expected_move(
         expected_move=expected_move,
         target_price=target_price,
         confidence=confidence,
+        confidence_raw=calculate_confidence_raw(total_score, gamma_trend, volume_score),
         move_quality=move_quality,
         final_expected_move=final_expected_move,
         lower_range=lower_range,

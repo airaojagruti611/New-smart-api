@@ -70,26 +70,35 @@ PHASE_WEIGHTS: Dict[str, Dict[str, float]] = {
     "MARKDOWN": {"delta": 35, "gamma": 35, "vega": 35, "theta": 15, "oi": 20},
 }
 
-# Feature spans (value at which evidence saturates at 1.0). Spec gives no
-# numbers; defaults match app/greeks_phase.py thresholds where one exists.
-DELTA_SPAN = env_float("GREEKS_REGIME_DELTA_SPAN", 0.15)          # delta points
-DELTA_SLOW_MAX = env_float("GREEKS_REGIME_DELTA_SLOW_MAX", 0.10)  # accumulation: |chg| below this is "slow"
-GAMMA_SPAN_PCT = env_float("GREEKS_REGIME_GAMMA_SPAN_PCT", 20.0)
-IV_SPAN_PCT = env_float("GREEKS_REGIME_IV_SPAN_PCT", 10.0)
-IV_STABLE_LO_PCT = env_float("GREEKS_REGIME_IV_STABLE_LO_PCT", -3.0)
-IV_STABLE_HI_PCT = env_float("GREEKS_REGIME_IV_STABLE_HI_PCT", 5.0)
-THETA_SPAN_PCT = env_float("GREEKS_REGIME_THETA_SPAN_PCT", 20.0)
-OI_SPAN_PCT = env_float("GREEKS_REGIME_OI_SPAN_PCT", 10.0)
-PRICE_QUIET_PCT = env_float("GREEKS_REGIME_PRICE_QUIET_PCT", 0.30)
-PRICE_TREND_PCT = env_float("GREEKS_REGIME_PRICE_TREND_PCT", 1.00)
+# Feature spans (value at which evidence saturates at 1.0) over the 5-minute
+# lookback. Calibrated on the 2026-12-04 session (44,752 snapshots): the old
+# spans (delta 0.15, gamma 20 %, IV 10 %, price 1 %, OI 10 %) were 6-15x the
+# 99th-percentile 5-minute change, so every "movement" leg read ~0 and the
+# "calm" legs won -> ACCUMULATION 89 % of the time, MARKUP 0 %. New spans sit
+# near the top ~1-2 % of real 5-minute moves (p99: delta 0.025, gamma 2.2 %,
+# IV 2.1 %, theta 2.2 %, OI 3.1 %, price 0.32 %).
+DELTA_SPAN = env_float("GREEKS_REGIME_DELTA_SPAN", 0.025)         # delta points
+DELTA_SLOW_MAX = env_float("GREEKS_REGIME_DELTA_SLOW_MAX", 0.02)  # accumulation: |chg| below this is "slow"
+GAMMA_SPAN_PCT = env_float("GREEKS_REGIME_GAMMA_SPAN_PCT", 2.0)
+IV_SPAN_PCT = env_float("GREEKS_REGIME_IV_SPAN_PCT", 2.0)
+IV_STABLE_LO_PCT = env_float("GREEKS_REGIME_IV_STABLE_LO_PCT", -0.5)
+IV_STABLE_HI_PCT = env_float("GREEKS_REGIME_IV_STABLE_HI_PCT", 1.0)
+THETA_SPAN_PCT = env_float("GREEKS_REGIME_THETA_SPAN_PCT", 2.0)
+OI_SPAN_PCT = env_float("GREEKS_REGIME_OI_SPAN_PCT", 3.0)
+PRICE_QUIET_PCT = env_float("GREEKS_REGIME_PRICE_QUIET_PCT", 0.10)
+PRICE_TREND_PCT = env_float("GREEKS_REGIME_PRICE_TREND_PCT", 0.30)
+# Accumulation must show actual BUILDING (gamma rising or OI rising with flat
+# price) — calm alone is not accumulation. Below this build evidence it cannot
+# be chosen as the regime (scores are still published).
+ACC_MIN_BUILD = env_float("GREEKS_REGIME_ACC_MIN_BUILD", 0.5)
 HIGH_DELTA_LO = env_float("GREEKS_REGIME_HIGH_DELTA_LO", 0.70)
 HIGH_DELTA_HI = env_float("GREEKS_REGIME_HIGH_DELTA_HI", 0.90)
 MIN_PHASE_SCORE = env_float("GREEKS_REGIME_MIN_SCORE", 40.0)
 
 # Explicit Markdown rule (spec Phase 4): all three legs required.
-MARKDOWN_PUT_DELTA_UP = env_float("GREEKS_REGIME_MD_PUT_DELTA_UP", 0.05)
-MARKDOWN_CALL_DELTA_DOWN = env_float("GREEKS_REGIME_MD_CALL_DELTA_DOWN", 0.05)
-MARKDOWN_PUT_OI_UP_PCT = env_float("GREEKS_REGIME_MD_PUT_OI_UP_PCT", 2.0)
+MARKDOWN_PUT_DELTA_UP = env_float("GREEKS_REGIME_MD_PUT_DELTA_UP", 0.015)
+MARKDOWN_CALL_DELTA_DOWN = env_float("GREEKS_REGIME_MD_CALL_DELTA_DOWN", 0.015)
+MARKDOWN_PUT_OI_UP_PCT = env_float("GREEKS_REGIME_MD_PUT_OI_UP_PCT", 1.5)
 
 # Greeks Participation Score.
 GPS_WEIGHTS: Dict[str, float] = {"delta": 0.30, "gamma": 0.20, "vega": 0.20, "theta": 0.15, "oi_iv": 0.15}
@@ -411,16 +420,28 @@ def classify(f: RegimeFeatures, min_score: float = MIN_PHASE_SCORE) -> RegimeRes
     probs = {p: (None if s is None else (round(s / total, 4) if total > 0 else 0.0)) for p, s in scores.items()}
     rule = markdown_rule(f)
 
+    acc_ev = ev["ACCUMULATION"]
+    # Gamma rises mechanically when IV falls (ATM gamma ~ 1/IV): that is repricing,
+    # not building. Spec: accumulation has vega "stable or slowly rising".
+    gamma_build = acc_ev.get("gamma") if (f.iv_pct is None or f.iv_pct >= IV_STABLE_LO_PCT) else None
+    builds = [v for v in (gamma_build, acc_ev.get("oi")) if v is not None]
+    acc_build = max(builds) if builds else None
+    eligible = dict(known)
+    if "ACCUMULATION" in eligible and (acc_build is None or acc_build < ACC_MIN_BUILD):
+        eligible.pop("ACCUMULATION")          # calm without building -> not accumulation
+
     if not known:
         regime, reason = "NO_DATA", "no_features"
     elif rule:
         regime, reason = "MARKDOWN", "markdown_rule:put_delta_up+call_delta_collapse+put_oi_up"
+    elif not eligible:
+        regime, reason = "NEUTRAL", "calm_without_building"
     else:
-        best = max(known, key=lambda p: (known[p], -PHASES.index(p)))
-        if known[best] < min_score:
-            regime, reason = "NEUTRAL", f"top_score_below_min({best}={known[best]})"
+        best = max(eligible, key=lambda p: (eligible[p], -PHASES.index(p)))
+        if eligible[best] < min_score:
+            regime, reason = "NEUTRAL", f"top_score_below_min({best}={eligible[best]})"
         else:
-            regime, reason = best, f"argmax({best}={known[best]})"
+            regime, reason = best, f"argmax({best}={eligible[best]})"
 
     acc, mk, di = ev["ACCUMULATION"], ev["MARKUP"], ev["DISTRIBUTION"]
     return RegimeResult(

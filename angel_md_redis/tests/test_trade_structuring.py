@@ -132,3 +132,21 @@ class TrailSizeTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DirectionMismatchTest(unittest.TestCase):
+    def test_ce_needs_bullish_forecast(self):
+        self.assertNotIn("DIRECTION_MISMATCH", structure_trade(inp(side="CE", em_move_signed=0.012)).reject_reasons)
+        d = structure_trade(inp(side="CE", em_move_signed=-0.012))
+        self.assertFalse(d.trade)
+        self.assertIn("DIRECTION_MISMATCH", d.reject_reasons)
+
+    def test_pe_needs_bearish_forecast(self):
+        self.assertNotIn("DIRECTION_MISMATCH", structure_trade(inp(side="PE", em_move_signed=-0.012)).reject_reasons)
+        self.assertIn("DIRECTION_MISMATCH", structure_trade(inp(side="PE", em_move_signed=0.012)).reject_reasons)
+
+    def test_zero_move_is_mismatch(self):
+        self.assertIn("DIRECTION_MISMATCH", structure_trade(inp(side="CE", em_move_signed=0.0)).reject_reasons)
+
+    def test_unsigned_callers_unchanged(self):
+        self.assertNotIn("DIRECTION_MISMATCH", structure_trade(inp(side="CE")).reject_reasons)

@@ -14,7 +14,8 @@ Reads live spot from md:ticks:eq plus already-published latest: keys:
   md:volume:latest                                  (run_volume_analyzer.py)
       -> volume_score (adapted from the string signal)
   md:oi:underlying:latest:{SYM}                      (run_oi_analysis.py)
-      -> oi_score + primary_resistance (strong_resistance_nearby)
+      -> oi_score + the OI wall in the move's direction (strong_resistance_nearby):
+         primary_resistance for a bullish score, primary_support for a bearish one
   md:indicator:score:latest:{SYM}                    (run_momentum_confirm.py)
       -> indicator_score (-2..+2 from Supertrend + EMA + pivot strength)
 
@@ -57,10 +58,14 @@ from app.expected_move import (
     iv_from_percent,
     GAMMA_TREND_UP_PCT,
     IV_TREND_UP_PCT,
+    GAMMA_WINDOW_UP_PCT,
+    IV_WINDOW_UP_PCT,
+    TREND_WINDOW_SEC,
+    GreeksTrendTracker,
+    obstacle_is_nearby,
     normalize_oi_signal,
     normalize_volume_signal,
     pick_atm_delta,
-    resistance_is_nearby,
 )
 from app.greeks_regime import adjust_confidence
 from app.logging_setup import setup_logger
@@ -157,6 +162,11 @@ def main() -> None:
         EQ_STREAM, OUT_STREAM, LATEST_KEY_PREFIX, EVAL_INTERVAL_SEC, len(symbols),
     )
 
+    trend_window_sec = float(os.getenv("EM_TREND_WINDOW_SEC", str(TREND_WINDOW_SEC)))
+    gamma_up_pct = float(os.getenv("EM_GAMMA_WINDOW_UP_PCT", str(GAMMA_WINDOW_UP_PCT)))
+    iv_up_pct = float(os.getenv("EM_IV_WINDOW_UP_PCT", str(IV_WINDOW_UP_PCT)))
+    trends = GreeksTrendTracker(window_sec=trend_window_sec)
+
     while True:
         resp = r.xreadgroup(
             groupname=GROUP,
@@ -200,14 +210,31 @@ def main() -> None:
             iv_vals = [v for v in (iv_ce, iv_pe) if v is not None]
             implied_volatility = round(sum(iv_vals) / len(iv_vals), 6) if iv_vals else None
 
+            # Windowed trend (15 min on the same ATM contract); tick-to-tick
+            # gamma_pct / iv_pct only as a fallback until the window fills.
+            win = {}
+            for cp, gp in (("CE", gp_ce), ("PE", gp_pe)):
+                key = f"{sym}:{cp}"
+                trends.observe(key, str(gp.get("tradingsymbol") or "").strip().upper(), now,
+                               safe_float(gp.get("gamma")), safe_float(gp.get("iv")))
+                win[cp] = trends.window_pct(key, now)
+
+            def _trend(cp: str, idx: int, field: str, win_up: float, tick_up: float):
+                w = win[cp][idx]
+                if w is not None:
+                    return classify_pct_trend(w, win_up)
+                gp = gp_ce if cp == "CE" else gp_pe
+                return classify_pct_trend(safe_float(gp.get(field)), tick_up)
+
             gamma_trend = combine_trend(
-                classify_pct_trend(safe_float(gp_ce.get("gamma_pct")), GAMMA_TREND_UP_PCT),
-                classify_pct_trend(safe_float(gp_pe.get("gamma_pct")), GAMMA_TREND_UP_PCT),
+                _trend("CE", 0, "gamma_pct", gamma_up_pct, GAMMA_TREND_UP_PCT),
+                _trend("PE", 0, "gamma_pct", gamma_up_pct, GAMMA_TREND_UP_PCT),
             )
             iv_trend = combine_trend(
-                classify_pct_trend(safe_float(gp_ce.get("iv_pct")), IV_TREND_UP_PCT),
-                classify_pct_trend(safe_float(gp_pe.get("iv_pct")), IV_TREND_UP_PCT),
+                _trend("CE", 1, "iv_pct", iv_up_pct, IV_TREND_UP_PCT),
+                _trend("PE", 1, "iv_pct", iv_up_pct, IV_TREND_UP_PCT),
             )
+            trend_source = "window" if any(v is not None for pair in win.values() for v in pair) else "tick"
             # gamma_pct/iv_pct of 0.0 is a real reading ("flat"), not missing.
             if gamma_trend is None and (gp_ce or gp_pe):
                 if safe_float(gp_ce.get("gamma_pct")) is not None or safe_float(gp_pe.get("gamma_pct")) is not None:
@@ -237,16 +264,25 @@ def main() -> None:
 
             oi_doc = load_json_or_none(r, f"{OI_UNDERLYING_LATEST_PREFIX}{sym}")
             oi_score = None
-            strong_resistance_nearby: Optional[bool] = None
             if oi_doc:
                 oi_positioning = oi_doc.get("positioning")
                 oi_score = normalize_oi_signal(oi_positioning) if oi_positioning is not None else None
-                resistance = safe_float(oi_doc.get("primary_resistance"))
-                nearby = resistance_is_nearby(spot, resistance, RESISTANCE_NEAR_PCT)
-                strong_resistance_nearby = False if nearby is None else nearby
 
             ind_doc = load_json_or_none(r, f"{INDICATOR_SCORE_LATEST_PREFIX}{sym}") or {}
             indicator_score = safe_float(ind_doc.get("score"))
+
+            # Obstacle in the move's direction: call wall above (bullish) /
+            # put wall below (bearish).
+            strong_resistance_nearby: Optional[bool] = None
+            if oi_doc:
+                pre_total = calculate_total_score(indicator_score, volume_score, bidask_score, oi_score)
+                nearby = obstacle_is_nearby(
+                    spot, pre_total,
+                    safe_float(oi_doc.get("primary_resistance")),
+                    safe_float(oi_doc.get("primary_support")),
+                    RESISTANCE_NEAR_PCT,
+                )
+                strong_resistance_nearby = False if nearby is None else nearby
             realized_volatility = None
             vac_doc = _fresh_doc(load_json_or_none(r, f"{VACUUM_LATEST_PREFIX}{sym}"), now_ms, VACUUM_MAX_AGE_MS)
             vacuum_zone = vacuum_for_direction(
@@ -285,6 +321,11 @@ def main() -> None:
             payload = _payload_to_dict(result)
             payload["ts_ms"] = str(now_ms)
             payload["symbol"] = sym
+            payload["trend_source"] = trend_source
+            payload["gamma_window_pct_ce"] = "" if win["CE"][0] is None else str(win["CE"][0])
+            payload["gamma_window_pct_pe"] = "" if win["PE"][0] is None else str(win["PE"][0])
+            payload["iv_window_pct_ce"] = "" if win["CE"][1] is None else str(win["CE"][1])
+            payload["iv_window_pct_pe"] = "" if win["PE"][1] is None else str(win["PE"][1])
             regime_doc = _fresh_doc(
                 load_json_or_none(r, f"{GREEKS_REGIME_LATEST_PREFIX}{sym}"), now_ms, GREEKS_REGIME_MAX_AGE_MS
             )

@@ -29,7 +29,7 @@ from run_icare import ACCOUNT_KEY, CFG, POSITION_OPEN_PREFIX, TOTAL_CAPITAL, loa
 from app.redis_store import load_json_dict
 from app.utils import safe_float
 
-REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+from app.config import REDIS_URL  # loads .env (password) like every other worker
 LATEST_KEY = os.getenv("PORTFOLIO_EXPOSURE_KEY", "md:portfolio:exposure")
 OUT_STREAM = os.getenv("STREAM_PORTFOLIO_EXPOSURE", "md:portfolio:exposure:stream")
 OUT_MAXLEN = int(os.getenv("STREAM_MAXLEN_PORTFOLIO_EXPOSURE", "50000"))

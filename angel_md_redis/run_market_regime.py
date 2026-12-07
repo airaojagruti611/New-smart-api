@@ -8,7 +8,7 @@ from app.market_regime_detector import MarketRegimeDetector
 from app.redis_store import ensure_group
 
 
-REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+from app.config import REDIS_URL  # loads .env (password) like every other worker
 EQ_STREAM = os.getenv("STREAM_EQ", "md:ticks:eq")
 OUT_STREAM = os.getenv("STREAM_REGIME", "md:regime")
 OUT_MAXLEN = int(os.getenv("STREAM_MAXLEN_REGIME", "20000"))
@@ -42,7 +42,12 @@ def main():
     r = redis.from_url(REDIS_URL, decode_responses=True)
     ensure_group(r, EQ_STREAM, GROUP)
 
-    detector = MarketRegimeDetector(neutral_eps=0.0)
+    # +/-0.1% of prev close counts as flat; drop symbols silent for 5 min.
+    detector = MarketRegimeDetector(
+        neutral_eps=0.0,
+        neutral_pct=float(os.getenv("REGIME_NEUTRAL_PCT", "0.1")),
+        stale_sec=float(os.getenv("REGIME_STALE_SEC", "300")),
+    )
 
     # Live publish throttle: emit at most once per second on tick-driven updates
     LIVE_THROTTLE_SEC = float(os.getenv("REGIME_LIVE_THROTTLE_SEC", "1.0"))

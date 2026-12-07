@@ -11,9 +11,16 @@ composite score per underlying symbol:
             + sr_proximity           x 0.10
             + option_flow_alignment  x 0.10
 
-  > +0.60  -> ENTRY
-  < -0.40  -> EXIT
-  else     -> NEUTRAL
+  Two-sided (CALL and PUT):
+    score > +0.60          -> ENTRY_CALL   (also: PE holders should exit)
+    score < -0.60          -> ENTRY_PUT    (also: CE holders should exit)
+    -0.60 <= score < -0.40 -> EXIT_CALL    (CE holders exit; too weak to enter PE)
+    +0.40 < score <= +0.60 -> EXIT_PUT     (PE holders exit; too weak to enter CE)
+    else                   -> NEUTRAL
+
+  `exit_side` (from exit_side_for_score) names which held side the score
+  says to exit: "CE" when score < -0.40, "PE" when score > +0.40, else "".
+  Entries are strict (|0.60|), exits quick (|0.40|), mirrored on both sides.
 
 The option-liquidity-exit module (Section 6) is NOT a weighted input — per
 the brief it "runs independently and overrides the composite: liquidity
@@ -22,12 +29,11 @@ using classify_composite()'s `override_exit` flag, since it requires
 knowing which contract(s) are relevant to the underlying — cross-referencing
 that is a Redis-lookup concern, not core logic.
 
-ASSUMPTION: the brief's thresholds (+0.60 entry / -0.40 exit) are
-asymmetric — this reads as a long-only system (buy calls on bullish
-composite, exit on deteriorating momentum), consistent with every prior
-module in this series being written in bullish/exit terms rather than
-symmetric long/short. No negative-side entry threshold is implemented;
-add one (e.g. < -0.60 -> ENTRY_PUT) if bidirectional entries are wanted.
+The brief gives only the CALL-side thresholds (+0.60 entry / -0.40 exit).
+The PUT side mirrors them, since the system buys PE options on bearish
+setups (the market regime detector can bias 70% of capital to PUTs).
+Downstream trading modules read the numeric `score` and sign it by side;
+the status label is for the dashboard / Excel / journal.
 
 No I/O here — pure functions. Redis wiring lives in run_composite.py.
 """
@@ -46,8 +52,8 @@ WEIGHTS = {
     "option_flow": 0.10,
 }
 
-ENTRY_THRESHOLD = 0.60
-EXIT_THRESHOLD = -0.40
+ENTRY_THRESHOLD = 0.60      # |score| above this -> ENTRY on that side
+EXIT_THRESHOLD = 0.40       # |score| above this against a held side -> EXIT it
 
 _SMART_MONEY_MAP = {
     "SMART_MONEY_BUY": 1.0,
@@ -129,7 +135,7 @@ def option_flow_component(strikeflow_status: Optional[str], strikeflow_bias: Opt
 class CompositeResult:
     components: Dict[str, float]
     score: float
-    status: str  # "ENTRY" / "EXIT" / "NEUTRAL" / "FORCE_EXIT"
+    status: str  # ENTRY_CALL / ENTRY_PUT / EXIT_CALL / EXIT_PUT / NEUTRAL / FORCE_EXIT
     override_reason: str
 
 
@@ -146,7 +152,20 @@ def classify_composite(
     if override_exit:
         return "FORCE_EXIT", override_reason or "option_liquidity_exit"
     if score > ENTRY_THRESHOLD:
-        return "ENTRY", "score_above_threshold"
-    if score < EXIT_THRESHOLD:
-        return "EXIT", "score_below_threshold"
+        return "ENTRY_CALL", "score_above_call_entry"
+    if score < -ENTRY_THRESHOLD:
+        return "ENTRY_PUT", "score_below_put_entry"
+    if score < -EXIT_THRESHOLD:
+        return "EXIT_CALL", "score_below_call_exit"
+    if score > EXIT_THRESHOLD:
+        return "EXIT_PUT", "score_above_put_exit"
     return "NEUTRAL", ""
+
+
+def exit_side_for_score(score: float) -> str:
+    """Which held option side the score says to exit: CE, PE or ''."""
+    if score < -EXIT_THRESHOLD:
+        return "CE"
+    if score > EXIT_THRESHOLD:
+        return "PE"
+    return ""

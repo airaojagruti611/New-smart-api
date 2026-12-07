@@ -45,6 +45,10 @@ CONSUMER = os.getenv("HTF_TREND_CONSUMER", "htf-trend-1")
 # Keep enough dailies to form prior weeks/months.
 WINDOW = int(os.getenv("HTF_DAILY_WINDOW", "120"))
 BOOTSTRAP_COUNT = int(os.getenv("HTF_BOOTSTRAP_COUNT", "50000"))
+# "dw_veto" (default): daily + weekly decide, monthly only vetoes when it is
+# more than HTF_MONTHLY_VETO_PCT % against the side. "strict": all three agree.
+HTF_MODE = os.getenv("HTF_MODE", "dw_veto").strip().lower()
+HTF_MONTHLY_VETO_PCT = float(os.getenv("HTF_MONTHLY_VETO_PCT", "3.0"))
 
 log = setup_logger("htf_trend")
 
@@ -127,7 +131,7 @@ def _bootstrap(r: redis.Redis, symbols: set, daily_by_sym: Dict[str, Deque[Candl
         if len(buf) < 2:
             log.debug("bootstrap skip short_history symbol=%s bars=%d", sym, len(buf))
             continue
-        result = htf_trend_bias(list(buf))
+        result = htf_trend_bias(list(buf), mode=HTF_MODE, monthly_veto_pct=HTF_MONTHLY_VETO_PCT)
         _publish(r, sym, result, now_ms)
         log.info(
             "BOOTSTRAP symbol=%s bias=%s D=%s W=%s M=%s bars=%d",
@@ -186,7 +190,7 @@ def main():
             for sym, buf in list(daily_by_sym.items()):
                 if len(buf) < 2:
                     continue
-                res = htf_trend_bias(list(buf), today=today)
+                res = htf_trend_bias(list(buf), today=today, mode=HTF_MODE, monthly_veto_pct=HTF_MONTHLY_VETO_PCT)
                 _publish(r, sym, res, roll_ms)
                 log.info(
                     "DATE_ROLL symbol=%s date=%s bias=%s D=%s W=%s M=%s",
@@ -227,7 +231,7 @@ def main():
                     continue
 
                 _append_daily(daily_by_sym[sym], candle)
-                result = htf_trend_bias(list(daily_by_sym[sym]))
+                result = htf_trend_bias(list(daily_by_sym[sym]), mode=HTF_MODE, monthly_veto_pct=HTF_MONTHLY_VETO_PCT)
                 _publish(r, sym, result, now_ms)
 
                 log.info(

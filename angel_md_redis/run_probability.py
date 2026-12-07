@@ -63,7 +63,7 @@ from app.probability_engine import (
     signed_to_score,
     volume_surge_flag,
 )
-from app.trade_journal import pick_bucket
+from app.trade_journal import calibrate_probability, pick_bucket
 from app.redis_store import ensure_group, load_json_dict
 from app.utils import safe_float
 
@@ -102,8 +102,14 @@ FORWARD_FIELDS = (
     "liquidity_score", "liquidity_band", "spread_pct", "lot_size", "projected_premium",
     "projected_premium_gain", "projected_premium_gain_iv_down", "projected_premium_change_adverse",
     "projected_delta", "reasons", "top", "entry_signal", "entry_strength", "entry_price",
-    "entry_bar_ts_ms",
+    "entry_bar_ts_ms", "regime", "bucket_key", "bucket_key_ext", "hist_score", "learning_bucket",
 )
+
+# Calibration (brief: "a real probability"): calibrated_probability = score shrunk toward the
+# journal win rate of its score band. RECORD-ONLY — `probability` / grade / decision are unchanged.
+# off | shadow (default)
+CALIBRATION_MODE = os.getenv("PROB_CALIBRATION_MODE", "shadow").strip().lower()
+CALIBRATION_PRIOR = float(os.getenv("PROB_CALIBRATION_PRIOR", "30"))
 
 log = setup_logger("probability")
 
@@ -197,7 +203,10 @@ def live_sie_fields(
         "entry_oi_positioning": str(oi_und.get("positioning") or ""),
         "em_direction": str(em.get("direction") or ""),
         "em_direction_score": str(em.get("direction_score") or ""),
-        "em_confidence": str(em.get("confidence") or ""),
+        # Greeks-adjusted (Module 9 GPS) when published, like run_strike_intel's em_confidence
+        "em_confidence": str((em.get("confidence_adjusted") if os.getenv("SIE_USE_GPS_CONFIDENCE", "1") == "1"
+                              and safe_float(em.get("confidence_adjusted")) is not None
+                              else em.get("confidence")) or ""),
         "liquidity_score": str(liq.get("liquidity_score") or ""),
         "liquidity_band": str(liq.get("liquidity_band") or ""),
         "spread_pct": str(bidask.get("spread_pct") or ""),
@@ -239,6 +248,16 @@ def build_payload(
     return payload
 
 
+def calibration_fields(stats: Optional[dict], probability, mode: Optional[str] = None) -> Dict[str, str]:
+    mode = CALIBRATION_MODE if mode is None else mode
+    if mode == "off":
+        return {}
+    cal, n, wr = calibrate_probability(stats, probability, CALIBRATION_PRIOR)
+    return {"calibrated_probability": "" if cal is None else str(cal),
+            "calibration_samples": str(n),
+            "calibration_band_win_rate": "" if wr is None else str(wr)}
+
+
 def handle_message(
     r, msg_id, fields: dict, symbols: set, regime: dict, stats: Optional[dict], now_ms: int,
     max_signal_age_ms: int = MAX_SIGNAL_AGE_MS,
@@ -269,6 +288,7 @@ def handle_message(
     log.debug("LOGIC_IN symbol=%s inputs=%s", sym, inp)
     res = compute_probability(inp, FILTERS)
     payload = build_payload(res, fields, bucket, summary, now_ms, signal_ts_ms=origin)
+    payload.update(calibration_fields(stats, res.probability))
 
     log.info(
         "LOGIC symbol=%s tsym=%s probability=%s grade=%s decision=%s rejects=%s flags=%s missing=%s",

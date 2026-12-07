@@ -12,7 +12,16 @@ C. Sweep                        — a single trade clears >=3 levels of the
                                    PRIOR ask/bid ladder in one tick, confirmed
                                    by a volume surge vs rolling avg tick volume
 D. Time-and-sales clustering    — >=2 round-lot prints at the same price
-                                   within 200ms (algorithmic accumulation signature)
+                                   within 200ms (algorithmic accumulation signature).
+                                   "Round" for an option = a multiple of
+                                   OPT_ROUND_BLOCK_LOTS x its lot size (every NFO
+                                   trade is already a lot multiple, so 1 lot would
+                                   flag everything); for a stock = a multiple of 500
+                                   shares (brief's 500/1000/2500).
+                                   NOTE: Angel sends no trade-by-trade tape; prints
+                                   are inferred from cumulative-volume deltas, so
+                                   this is approximate. It only ever yields WATCH
+                                   (weight 0 in the composite score).
 
 No I/O here — pure dataclasses + functions/classes, unit-testable in
 isolation. Redis wiring lives in run_smart_money.py.
@@ -41,7 +50,8 @@ ABSORPTION_TIMEOUT_TICKS = 100
 SWEEP_MIN_LEVELS = 3                  # trade must clear >= this many prior levels
 SWEEP_VOL_MULT = 2.0                  # tick volume vs rolling avg tick volume to "confirm"
 
-ROUND_LOTS = frozenset({500, 1000, 2500})
+ROUND_LOTS = frozenset({500, 1000, 2500})   # stocks (shares)
+OPT_ROUND_BLOCK_LOTS = 10                   # options: block of N lots = "round"
 CLUSTER_WINDOW_MS = 200
 CLUSTER_MIN_PRINTS = 2
 
@@ -252,10 +262,18 @@ def detect_sweep(
 
 # ── D. Time-and-sales clustering ────────────────────────────────────────
 
-def is_round_lot(qty: float) -> bool:
+def is_round_lot(qty: float, lot_size: Optional[float] = None,
+                 block_lots: int = OPT_ROUND_BLOCK_LOTS) -> bool:
+    """
+    lot_size given (an F&O contract): round = a whole multiple of
+    block_lots x lot_size. No lot_size (a stock): round = multiple of 500 shares.
+    """
     q = int(round(qty))
     if q <= 0:
         return False
+    if lot_size and lot_size > 0:
+        block = int(round(lot_size)) * max(1, int(block_lots))
+        return block > 0 and q % block == 0
     return q in ROUND_LOTS or (q % 500 == 0)
 
 
@@ -265,16 +283,19 @@ class TimeSalesCluster:
     each other -> algorithmic accumulation/distribution signature.
     """
 
-    def __init__(self, window_ms: int = CLUSTER_WINDOW_MS, min_prints: int = CLUSTER_MIN_PRINTS):
+    def __init__(self, window_ms: int = CLUSTER_WINDOW_MS, min_prints: int = CLUSTER_MIN_PRINTS,
+                 lot_size: Optional[float] = None, block_lots: int = OPT_ROUND_BLOCK_LOTS):
         self.window_ms = window_ms
         self.min_prints = min_prints
+        self.lot_size = lot_size
+        self.block_lots = block_lots
         self._recent: Deque[dict] = deque(maxlen=50)
 
     def update(self, ts_ms: int, price: float, qty: float) -> Optional[dict]:
         if price <= 0:
             return None
 
-        is_round = is_round_lot(qty)
+        is_round = is_round_lot(qty, self.lot_size, self.block_lots)
         self._recent.append({"ts_ms": ts_ms, "price": price, "qty": qty, "round": is_round})
 
         if not is_round:
@@ -312,10 +333,10 @@ class SmartMoneySignal:
 class SmartMoneyDetector:
     """Per-symbol (or per-contract) stateful composite detector, A+B+C+D."""
 
-    def __init__(self):
+    def __init__(self, lot_size: Optional[float] = None, block_lots: int = OPT_ROUND_BLOCK_LOTS):
         self.anomaly = SizeAnomalyDetector()
         self.absorption = AbsorptionTracker()
-        self.cluster = TimeSalesCluster()
+        self.cluster = TimeSalesCluster(lot_size=lot_size, block_lots=block_lots)
         self._avg_tick_vol = RollingStat(window=100)
         self._prev_ask_levels: List[DepthLevel] = []
         self._prev_bid_levels: List[DepthLevel] = []

@@ -53,7 +53,7 @@ from app import circuit_reconcile as R
 from app.logging_setup import setup_logger
 from app.option_pricing import IST
 
-REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+from app.config import REDIS_URL  # loads .env (password) like every other worker
 STATE_KEY = os.getenv("CB_STATE_KEY", "md:circuit:state")
 EVENTS_STREAM = os.getenv("STREAM_CIRCUIT_EVENTS", "md:circuit:events")
 COMMANDS_STREAM = os.getenv("STREAM_CIRCUIT_COMMANDS", "md:circuit:commands")

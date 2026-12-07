@@ -39,6 +39,31 @@ fi
 # start redis
 docker compose up -d
 
+# Never start workers against a Redis that is not answering on REDIS_URL
+# (a wrong port/password makes every worker fail and trips the circuit breaker).
+echo "Waiting for Redis on REDIS_URL ..."
+if ! python3 - <<'PY'
+import sys, time, redis
+from app.config import REDIS_URL
+deadline, err = time.time() + 30, None
+while time.time() < deadline:
+    try:
+        if redis.Redis.from_url(REDIS_URL, socket_connect_timeout=2).ping():
+            print("Redis OK"); sys.exit(0)
+    except Exception as e:
+        err = e
+    time.sleep(1)
+print(f"Redis not reachable on REDIS_URL after 30s: {err!r}"); sys.exit(1)
+PY
+then
+  echo "ABORT: Redis is not reachable — check REDIS_URL in .env and 'docker compose ps'. No workers started."
+  exit 1
+fi
+# Some workers read os.getenv("REDIS_URL") without loading .env: export the
+# resolved URL (with its password) so every worker connects the same way.
+REDIS_URL="$(python3 -c 'from app.config import REDIS_URL; print(REDIS_URL)')"
+export REDIS_URL
+
 DAY="$(date +%F)"
 LOGDIR="$LOG_DIR/$DAY"
 PIDDIR="$LOGDIR/pids"
@@ -169,6 +194,9 @@ start "journal_engine" python3 run_journal_engine.py
 start "adaptive_tsl" python3 run_adaptive_tsl.py
 # Exit Order Module (spec 16; EXIT_ENGINE_MODE=shadow by default: decides + records only)
 start "exit_engine" python3 run_exit_engine.py
+# Breaker alerts (md:alerts) -> desktop / Telegram; started first so it sees the breaker's startup alert
+start "alert_notify" python3 run_alert_notify.py
+sleep 1
 # Module 16 Circuit Breaker (trips md:control:kill_switch; emergency exits only with CB_EMERGENCY_EXIT=1)
 start "circuit_breaker" python3 run_circuit_breaker.py
 # Module 19 Slippage Estimator (advisory) + Module 21 Portfolio Exposure Monitor

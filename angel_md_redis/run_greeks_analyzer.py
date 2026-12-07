@@ -44,6 +44,10 @@ GROUP = os.getenv("GREEKS_PHASE_GROUP", "greeks-phase")
 CONSUMER = os.getenv("GREEKS_PHASE_CONSUMER", "greeks-phase-1")
 
 LATEST_TTL_SEC = int(os.getenv("GREEKS_PHASE_LATEST_TTL_SEC", "3600"))
+# Windowed gamma/IV trend for the MARKUP phase (see app/greeks_phase.py).
+GP_TREND_WINDOW_SEC = float(os.getenv("GP_TREND_WINDOW_SEC", "900"))
+GP_GAMMA_WINDOW_UP_PCT = float(os.getenv("GP_GAMMA_WINDOW_UP_PCT", "2.5"))
+GP_IV_WINDOW_UP_PCT = float(os.getenv("GP_IV_WINDOW_UP_PCT", "2.0"))
 
 
 def _load_pivots(r: redis.Redis, symbol: str):
@@ -143,11 +147,16 @@ def main() -> None:
                         breakout = spot < pivots.S1
 
                 if tsym not in trackers:
-                    trackers[tsym] = GreeksPhaseTracker()
+                    trackers[tsym] = GreeksPhaseTracker(
+                        window_sec=GP_TREND_WINDOW_SEC,
+                        gamma_window_up_pct=GP_GAMMA_WINDOW_UP_PCT,
+                        iv_window_up_pct=GP_IV_WINDOW_UP_PCT,
+                    )
 
                 res = trackers[tsym].analyze(
                     cp=cp, delta=delta, gamma=gamma, theta=theta, vega=vega, iv=iv,
                     price_change_pct=price_change_pct, breakout=breakout,
+                    ts_ms=now_ms,
                 )
 
                 log.debug(
@@ -188,6 +197,8 @@ def main() -> None:
                     "price_change_pct": _f(price_change_pct),
                     "breakout": breakout_s,
                     "reason": res.reason,
+                    "gamma_window_pct": _f(res.gamma_window_pct),
+                    "iv_window_pct": _f(res.iv_window_pct),
                 }
                 r.xadd(OUT_STREAM, payload, maxlen=OUT_MAXLEN, approximate=True)
                 r.set(

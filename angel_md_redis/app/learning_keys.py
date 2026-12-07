@@ -81,6 +81,20 @@ def bucket_key(regime: str, em_b: str, strike_b: str, delta_b: str) -> str:
     return "|".join([(regime or "NO_DATA").upper(), em_b, strike_b, delta_b])
 
 
+def simple_bucket_key(side: str, strike_b: str, delta_b: str) -> str:
+    """Coarse fallback bucket 'SIMPLE|SIDE|STRIKE_BUCKET|DELTA_BAND' (~40 buckets in all),
+    so learning can switch on long before the 4-/8-part buckets have enough trades."""
+    return "|".join(["SIMPLE", (side or "NA").upper(), strike_b or "NA", delta_b or "D_NA"])
+
+
+def simple_key_from_bucket(base_key: str, side: str) -> str:
+    """Simple key derived from a 4-part 'REGIME|EM|STRIKE|DELTA' key ('' if malformed)."""
+    parts = (base_key or "").split("|")
+    if len(parts) < 4 or not (side or "").strip():
+        return ""
+    return simple_bucket_key(side, parts[2], parts[3])
+
+
 def _num(v) -> Optional[float]:
     try:
         if v is None or v == "":

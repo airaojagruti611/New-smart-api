@@ -8,7 +8,10 @@ Expected Move Engine (prediction only), per the Word spec:
         move_pct > 1.5  -> ITM
         move_pct > 0.5  -> ATM
         else            -> NO TRADE
-     Delta filter 0.5 <= delta <= 0.7 (preference; see pick_tier_candidate)
+     Delta filter 0.5 <= delta <= 0.7: the in-band candidate of the tier is preferred
+     (pick_tier_candidate); with delta_hard (TRADE_STRUCT_DELTA_HARD=1, default) a
+     contract outside the band is REJECTED (DELTA_OUT_OF_BAND), as the spec's
+     "Delta Filter" reads.
   2. Stop loss
         Fixed SL  = 25% of premium
         Smart SL  = min(25% premium, below structure level)
@@ -24,6 +27,9 @@ Expected Move Engine (prediction only), per the Word spec:
         qty = risk / (premium x sl_pct)   (= risk / per-unit stop distance)
   4. Reject trade if
         confidence < 60  OR  expected_move < 0.5%  OR  delta > 0.85  OR  IV too high
+        OR the forecast points the other way (spec: the Expected Move direction
+        decides CE / PE -> a CE needs a positive expected move, a PE a negative
+        one; DIRECTION_MISMATCH). Checked only when the signed move is supplied.
 
 Units: move_pct and the IV cap are PERCENT / annualised DECIMAL as named;
 Module 8 publishes expected_move_pct as a decimal (0.018 = 1.8%) — the
@@ -43,6 +49,7 @@ No I/O here.
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import asdict, dataclass, field
 from typing import List, Optional, Sequence, Tuple
 from .utils import env_float
@@ -64,6 +71,7 @@ class StructConfig:
     trail_pct: float = 10.0
     trail_tight_pct: float = 5.0         # when gamma turns down
     risk_pct: float = 1.0                # % of capital per trade
+    delta_hard: bool = True              # reject |delta| outside delta_band (spec "Delta Filter")
 
     @staticmethod
     def from_env() -> "StructConfig":
@@ -83,6 +91,7 @@ class StructConfig:
             trail_pct=env_float("TRADE_STRUCT_TRAIL_PCT", d.trail_pct),
             trail_tight_pct=env_float("TRADE_STRUCT_TRAIL_TIGHT_PCT", d.trail_tight_pct),
             risk_pct=env_float("TRADE_STRUCT_RISK_PCT", d.risk_pct),
+            delta_hard=os.getenv("TRADE_STRUCT_DELTA_HARD", "1").strip() == "1",
         )
 
 
@@ -141,6 +150,13 @@ def pick_tier_candidate(
         if d is not None and lo <= abs(d) <= hi:
             return i
     return match[0]
+
+
+def delta_in_band(delta, cfg: StructConfig = StructConfig()) -> bool:
+    """|delta| inside the spec band (0.5..0.7). Unknown delta -> False."""
+    d = _finite(delta)
+    lo, hi = cfg.delta_band
+    return d is not None and lo <= abs(d) <= hi
 
 
 # ── 2. Stop loss ───────────────────────────────────────────────────────
@@ -236,6 +252,7 @@ class StructInputs:
     structure_level: Optional[float] = None    # support (CE) / resistance (PE)
     capital: Optional[float] = None
     lot_size: Optional[int] = None
+    em_move_signed: Optional[float] = None     # Module 8 expected_move_pct (signed decimal)
 
 
 @dataclass(frozen=True)
@@ -274,6 +291,8 @@ def reject_reasons(inp: StructInputs, cfg: StructConfig = StructConfig()) -> Tup
         out.append("MISSING_DELTA")
     elif abs(d) > cfg.max_delta:
         out.append("DELTA_TOO_HIGH")
+    elif cfg.delta_hard and not delta_in_band(d, cfg):
+        out.append("DELTA_OUT_OF_BAND")
     iv = _finite(inp.iv)
     if iv is None:
         flags.append("IV_UNCHECKED")
@@ -282,6 +301,11 @@ def reject_reasons(inp: StructInputs, cfg: StructConfig = StructConfig()) -> Tup
     rank = _finite(inp.iv_rank)
     if rank is not None and rank > cfg.max_iv_rank:
         out.append("IV_RANK_TOO_HIGH")
+    signed = _finite(inp.em_move_signed)
+    side = (inp.side or "").upper()
+    if signed is not None and side in ("CE", "PE"):
+        if (side == "CE" and signed <= 0) or (side == "PE" and signed >= 0):
+            out.append("DIRECTION_MISMATCH")
     return out, flags
 
 

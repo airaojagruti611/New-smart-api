@@ -43,6 +43,25 @@ Exit Order Module (spec 16, run_exit_engine.py -> md:exit:decision:{trade_id}):
                            triggers, warnings, TSL / Fib prices and the market + Greeks snapshot;
                            md:exec:exit_request carries primary_reason / urgency / execution_policy
 
+Liquidity Score scale-out (md:liquidity:score:latest:{TSYM}, scale_out_exit_pct 25/40/65):
+  SCALE_OUT_MODE=active  sells whole lots so that pct % of the ORIGINAL position is sold in
+                         total (cumulative), always leaving >= 1 lot to trail. Needs: no full
+                         exit this cycle, the tranche seen on 2 separate liquidity evals, a fresh
+                         doc, in profit at bid (SCALE_OUT_REQUIRE_PROFIT=1), band not RED (RED is
+                         the exit engine's full exit). paper: SELL request for the tranche only.
+                         live: never (real partial orders need sign-off) — logged only.
+                         Each tranche is a journal record (partial_exit=1, exit_reason
+                         SCALE_OUT_<pct>) counted in daily realized PnL but NOT in trade counts,
+                         bucket stats or learning (those see the final close of the remainder).
+  SCALE_OUT_MODE=shadow  (default) logs SCALE_OUT_SHADOW once per tranche, sells nothing.
+  SCALE_OUT_MODE=off     ignores the signal.
+
+Greeks regime at entry (Module 9, record only — never filters): every new position stores
+md:greeks:regime:latest:{SYMBOL} (fresh <= JOURNAL_GREEKS_REGIME_MAX_AGE_SEC) in its context as
+entry_greeks_regime, entry_gps (side-aware Greeks Participation Score), entry_breakout_readiness,
+entry_exit_readiness, entry_trend_strength — on the journal record and the learning row, so
+"do MARKUP-at-entry trades win more?" can be answered before it becomes a filter.
+
 Restart-safe: open positions live in Redis, not in process memory.
 """
 
@@ -69,9 +88,13 @@ from app.trade_journal import (
     PaperPosition,
     apply_charges,
     apply_exit_fill,
+    learning_outcome_row,
     close_position,
     exit_request,
     merge_fill,
+    move_fields,
+    scale_out_lots,
+    split_scale_out,
     with_forced,
     exit_reason,
     mark,
@@ -80,10 +103,11 @@ from app.trade_journal import (
     tsl_journal_fields,
     update_stats,
 )
+from app.learning_keys import STREAM_JOURNAL_OUTCOME
 from app.redis_store import ensure_group, load_json_dict
 from app.utils import safe_float
 
-REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+from app.config import REDIS_URL  # loads .env (password) like every other worker
 
 EXEC_MODE = os.getenv("EXEC_MODE", "shadow").strip().lower()
 IN_STREAM = (os.getenv("STREAM_EXEC_FILL", "md:exec:fill") if EXEC_MODE in ("paper", "live")
@@ -93,6 +117,7 @@ EXEC_ATTACH_MAX_MS = 60_000
 RATES = load_rates()
 OUT_STREAM = os.getenv("STREAM_JOURNAL", "md:journal")
 OUT_MAXLEN = int(os.getenv("STREAM_MAXLEN_JOURNAL", "200000"))
+LEARNING_OUTCOME_STREAM = os.getenv("STREAM_JOURNAL_OUTCOME", STREAM_JOURNAL_OUTCOME)
 POSITION_OPEN_PREFIX = os.getenv("POSITION_OPEN_PREFIX", "md:position:open:")
 BIDASK_PREFIX = os.getenv("BIDASK_LATEST_PREFIX", "md:bidask:latest:")
 STATS_KEY = os.getenv("JOURNAL_STATS_KEY", "md:journal:stats")
@@ -118,6 +143,15 @@ EXIT_ENGINE_MODE = os.getenv("EXIT_ENGINE_MODE", "shadow").strip().lower()
 EXIT_DECISION_PREFIX = os.getenv("EXIT_DECISION_PREFIX", "md:exit:decision:")
 EXIT_ENGINE_MAX_AGE_MS = env_ms("JOURNAL_EXIT_ENGINE_MAX_AGE_SEC", 15)
 
+LIQUIDITY_PREFIX = os.getenv("LIQUIDITY_SCORE_LATEST_PREFIX", "md:liquidity:score:latest:")
+SCALE_OUT_MODE = os.getenv("SCALE_OUT_MODE", "shadow").strip().lower()
+SCALE_OUT_EVAL_MAX_AGE_MS = env_ms("SCALE_OUT_EVAL_MAX_AGE_SEC", 15)
+SCALE_OUT_DATA_MAX_AGE_MS = env_ms("SCALE_OUT_DATA_MAX_AGE_SEC", 60)
+SCALE_OUT_REQUIRE_PROFIT = os.getenv("SCALE_OUT_REQUIRE_PROFIT", "1") == "1"
+SCALE_OUT_EVENT = "SCALE_OUT"
+GREEKS_REGIME_PREFIX = os.getenv("GREEKS_REGIME_LATEST_PREFIX", "md:greeks:regime:latest:")
+GREEKS_REGIME_MAX_AGE_MS = env_ms("JOURNAL_GREEKS_REGIME_MAX_AGE_SEC", 180)
+
 log = setup_logger("trade_journal")
 
 
@@ -126,12 +160,41 @@ def is_eod(now: dt.datetime, hhmm: str = EOD_HHMM) -> bool:
     return (now.hour, now.minute) >= (hh, mm)
 
 
+def entry_greeks_context(r: redis.Redis, symbol: str, side: str, now_ms: int) -> dict:
+    """Module 9 regime snapshot for a new position's context ({} values blank when missing / stale)."""
+    doc = load_json_dict(r, f"{GREEKS_REGIME_PREFIX}{str(symbol or '').upper()}")
+    if not doc or not is_fresh_ts(int(safe_float(doc.get("ts_ms")) or 0) or None, now_ms, GREEKS_REGIME_MAX_AGE_MS):
+        doc = {}
+    gps = doc.get("gps_bearish") if str(side or "").upper() == "PE" else doc.get("gps_bullish")
+    return {
+        "entry_greeks_regime": str(doc.get("regime") or ""),
+        "entry_gps": str(gps or ""),
+        "entry_breakout_readiness": str(doc.get("breakout_readiness") or ""),
+        "entry_exit_readiness": str(doc.get("exit_readiness") or ""),
+        "entry_trend_strength": str(doc.get("trend_strength") or ""),
+    }
+
+
+def with_greeks_context(r: redis.Redis, pos: PaperPosition, now_ms: int) -> PaperPosition:
+    return replace(pos, context=dict(pos.context, **entry_greeks_context(r, pos.symbol, pos.side, now_ms)))
+
+
 def save_position(r: redis.Redis, pos: PaperPosition) -> None:
     r.set(f"{POSITION_OPEN_PREFIX}{pos.tradingsymbol}", json.dumps(pos.to_dict(), separators=(",", ":")))
 
 
-def record_close(r: redis.Redis, rec: dict, today: str) -> None:
+def record_close(r: redis.Redis, rec: dict, today: str, partial: bool = False) -> None:
     r.xadd(OUT_STREAM, {k: "" if v is None else str(v) for k, v in rec.items()}, maxlen=OUT_MAXLEN, approximate=True)
+    if partial:
+        # scale-out tranche: realized PnL counts today; the trade itself is counted once, at its
+        # final close (md:journal:closed:{trade_id} is also what Module 18 treats as "closed")
+        daily = load_json_dict(r, f"{DAILY_PREFIX}{today}") or {"realized_pnl": 0.0, "trades": 0, "wins": 0}
+        daily["realized_pnl"] = round(float(daily.get("realized_pnl") or 0.0) + float(rec["pnl"]), 2)
+        daily["scale_outs"] = int(daily.get("scale_outs") or 0) + 1
+        r.set(f"{DAILY_PREFIX}{today}", json.dumps(daily, separators=(",", ":")), ex=7 * 86400)
+        return
+    # Adaptive Learning: every real (journal) trade also lands in the learning diary.
+    r.xadd(LEARNING_OUTCOME_STREAM, learning_outcome_row(rec), maxlen=OUT_MAXLEN, approximate=True)
     r.set(f"{CLOSED_PREFIX}{rec['trade_id']}", json.dumps(rec, separators=(",", ":"), default=str), ex=3 * 86400)
     stats = update_stats(load_json_dict(r, STATS_KEY), rec)
     r.set(STATS_KEY, json.dumps(stats, separators=(",", ":")))
@@ -155,6 +218,12 @@ def with_ranking(r: redis.Redis, fields: dict) -> dict:
     if not rk or rk.get("tradingsymbol") != fields.get("tradingsymbol"):
         return fields
     return dict(fields, **{k: str(rk.get(k) or "") for k in RANK_FIELDS})
+
+
+def exit_spot(r: redis.Redis, symbol: str, now_ms: int) -> Optional[float]:
+    """Underlying price at exit: fresh md:bidask:latest:{SYMBOL} mid (else ltp); None when stale."""
+    q = fresh_quote(r, str(symbol or "").upper(), now_ms)
+    return safe_float(q.get("mid")) or safe_float(q.get("ltp"))
 
 
 def fresh_quote(r: redis.Redis, tsym: str, now_ms: int) -> dict:
@@ -191,7 +260,7 @@ def handle_fill(r: redis.Redis, fields: dict, now_ms: int, msg_id: Optional[str]
         log.error("UNOPENABLE_FILL tsym=%s fill=%s lots=%s — check the fill message", tsym,
                   fields.get("fill_price"), fields.get("recommended_lots"))
         return None
-    pos = with_forced(pos, violations)
+    pos = with_greeks_context(r, with_forced(pos, violations), now_ms)
     key = f"{POSITION_OPEN_PREFIX}{tsym}"
     existing = load_json_dict(r, key)
     if existing and "trade_id" in existing:
@@ -234,6 +303,7 @@ def handle_approval(r: redis.Redis, fields: dict, now_ms: int, msg_id: Optional[
     if pos is None:
         log.info("SKIP cannot_open tsym=%s fill=%s lots=%s", tsym, fill, fields.get("recommended_lots"))
         return
+    pos = with_greeks_context(r, pos, now_ms)
     save_position(r, pos)
     log.info("PAPER_OPEN %s lots=%s qty=%s entry=%s sl=%s target=%s time_stop_ms=%s",
              tsym, pos.lots, pos.qty, pos.entry_premium, pos.sl_premium, pos.target_premium, pos.time_stop_ms)
@@ -268,13 +338,20 @@ def request_exit(r: redis.Redis, pos: PaperPosition, reason: str, now_ms: int, m
 
 
 def _close(r: redis.Redis, key: str, pos: PaperPosition, exit_px: float, now_ms: int, reason: str, tsl: dict,
-           exit_ch: float, entry_ch: float, mode: str, delete: bool = True, xd: Optional[dict] = None) -> dict:
+           exit_ch: float, entry_ch: float, mode: str, delete: bool = True, xd: Optional[dict] = None,
+           extra: Optional[dict] = None) -> dict:
     rec = close_position(pos, exit_px, now_ms, reason, mode="live" if mode == "live" else "paper")
     rec.update(tsl_journal_fields(tsl, pos))
     rec.update(exit_journal_fields(xd or {}, pos, reason))
     rec.update(shadow_exec_fields(r, pos, rec))
+    rec["scale_pct_done"] = pos.scale_pct_done
+    # expected vs actual underlying move (Strike Ranking brief Step 6)
+    rec.update(move_fields(pos.entry_spot, exit_spot(r, pos.symbol, now_ms), pos.side,
+                           safe_float(pos.context.get("expected_move"))))
+    rec.update(extra or {})
     rec = apply_charges(rec, entry_ch, exit_ch)
-    record_close(r, rec, dt.datetime.fromtimestamp(now_ms / 1000, IST).date().isoformat())
+    record_close(r, rec, dt.datetime.fromtimestamp(now_ms / 1000, IST).date().isoformat(),
+                 partial=bool((extra or {}).get("partial_exit")))
     if delete:
         r.delete(key)
     return rec
@@ -307,9 +384,68 @@ def mark_all(r: redis.Redis, now_ms: int, mode: Optional[str] = None) -> None:
         if reason is None and force == DATA_STALE:
             reason = force          # EXIT_STALE_EXIT_SEC policy: no fresh bid by definition
         if reason is None:
-            save_position(r, pos)
+            save_position(r, maybe_scale_out(r, key, pos, bid, now_ms, mode))
             continue
         execute_exit(r, key, pos, reason, bid, now_ms, mode, tsl, xd)
+
+
+def _clear_pending(pos: PaperPosition) -> PaperPosition:
+    if pos.scale_pending_pct or pos.scale_pending_eval_ms:
+        return replace(pos, scale_pending_pct=0, scale_pending_eval_ms=0)
+    return pos
+
+
+def maybe_scale_out(r: redis.Redis, key: str, pos: PaperPosition, bid: Optional[float], now_ms: int,
+                    mode: str, scale_mode: Optional[str] = None) -> PaperPosition:
+    """
+    Liquidity Score Module 2: sell a tranche when the liquidity worker's scale_out_exit_pct
+    (cumulative % of the original position) exceeds what was already sold. Returns the
+    position to save (smaller after a tranche). Never touches a position with an exit working.
+    """
+    scale_mode = (scale_mode or SCALE_OUT_MODE).lower()
+    if scale_mode not in ("active", "shadow") or pos.exit_pending:
+        return pos
+    liq = load_json_dict(r, f"{LIQUIDITY_PREFIX}{pos.tradingsymbol}")
+    eval_ms = int(safe_float(liq.get("eval_ts_ms")) or 0)
+    data_ms = int(safe_float(liq.get("ts_ms")) or 0)
+    if (not liq or not is_fresh_ts(eval_ms, now_ms, SCALE_OUT_EVAL_MAX_AGE_MS)
+            or not is_fresh_ts(data_ms, now_ms, SCALE_OUT_DATA_MAX_AGE_MS)
+            or str(liq.get("in_position") or "") != "1"
+            or str(liq.get("liquidity_band") or "").upper() == "RED"):
+        return _clear_pending(pos)
+    pct = int(safe_float(liq.get("scale_out_exit_pct")) or 0)
+    if pct <= pos.scale_pct_done or pct >= 100:
+        return _clear_pending(pos)
+    if SCALE_OUT_REQUIRE_PROFIT and not (bid and bid > pos.entry_premium):
+        return _clear_pending(pos)          # the brief scales out of WINNERS; losers go to SL / exit engine
+    if not pos.scale_pending_pct:
+        return replace(pos, scale_pending_pct=pct, scale_pending_eval_ms=eval_ms)
+    if eval_ms == pos.scale_pending_eval_ms:
+        return pos                          # same liquidity eval: wait for a second one
+    target = min(pct, pos.scale_pending_pct)
+    lots = scale_out_lots(pos, target)
+    detail = {"scale_out_pct": target, "scale_out_reason": str(liq.get("scale_out_reason") or ""),
+              "scale_out_conditions": str(liq.get("scale_out_conditions") or ""),
+              "liquidity_score_at_exit": str(liq.get("liquidity_score") or ""),
+              "liquidity_band_at_exit": str(liq.get("liquidity_band") or "")}
+    if scale_mode == "shadow" or mode == "live" or lots <= 0:
+        why = ("shadow" if scale_mode == "shadow" else "live_not_enabled" if mode == "live" else "too_few_lots")
+        log.info("SCALE_OUT_%s %s trade=%s target_pct=%s lots_now=%s would_sell=%s bid=%s reason=%s",
+                 "SHADOW" if why == "shadow" else "SKIP", pos.tradingsymbol, pos.trade_id, target, pos.lots,
+                 lots, bid, detail["scale_out_reason"] + ("" if why == "shadow" else f" ({why})"))
+        return replace(pos, scale_pct_done=target, scale_pending_pct=0, scale_pending_eval_ms=0)
+    sold, left = split_scale_out(pos, lots, target)
+    reason = f"{SCALE_OUT_EVENT}_{target}"
+    if mode == "paper":
+        request_exit(r, sold, reason, now_ms, mode, bid)          # executor simulates the tranche SELL
+    rec = _close(r, key, sold, bid, now_ms, reason, {}, charges("SELL", bid * sold.qty, 1, RATES)["total"],
+                 entry_charges(sold) if sold.context.get("entry_charges") else entry_charges(pos) * sold.qty / pos.qty,
+                 mode, delete=False,
+                 extra=dict(detail, partial_exit=1, scale_pct_done=target, remaining_lots=left.lots,
+                            remaining_qty=left.qty))
+    log.info("SCALE_OUT %s trade=%s pct=%s sold_lots=%s left_lots=%s exit=%s pnl=%s reason=%s",
+             pos.tradingsymbol, pos.trade_id, target, lots, left.lots, bid, rec["pnl"], detail["scale_out_reason"])
+    return left
 
 
 def execute_exit(r: redis.Redis, key: str, pos: PaperPosition, reason: str, bid: Optional[float], now_ms: int,

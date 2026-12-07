@@ -22,7 +22,7 @@ from app.trade_outcome import (
 )
 from app.redis_store import ensure_group
 
-REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+from app.config import REDIS_URL  # loads .env (password) like every other worker
 SEL_STREAM = os.getenv("STREAM_STRIKE_SELECT", "md:strike:select")
 TICK_STREAM = os.getenv("TICKS_STREAM_OPT", "md:ticks:opt")
 EQ_STREAM = os.getenv("TICKS_STREAM_EQ", "md:ticks:eq")

@@ -30,6 +30,11 @@ CONSUMER = os.getenv("SUPERTREND_BIAS_CONSUMER", "supertrend-bias-1")
 ST_ATR = int(os.getenv("ST_ATR", "7"))
 ST_MULT = float(os.getenv("ST_MULT", "1.0"))
 ST_MAJORITY = int(os.getenv("ST_MAJORITY", "3"))
+# Second (slower) Supertrend, published alongside the primary 7/1 one.
+# Informational only: no downstream gate reads it yet.
+ST2_ATR = int(os.getenv("ST2_ATR", "10"))
+ST2_MULT = float(os.getenv("ST2_MULT", "3.0"))
+ST2_TAG = os.getenv("ST2_TAG", f"{ST2_ATR}_{ST2_MULT:g}")  # field suffix, e.g. "10_3"
 WINDOW = int(os.getenv("ST_WINDOW_BARS", "250"))
 
 log = setup_logger("st_bias")
@@ -40,6 +45,42 @@ def _parse_candle(fields: dict) -> Candle | None:
     if parsed is None:
         return None
     return parsed[1]
+
+
+def build_payload(sym: str, candles_by_tf: dict, now_ms: int):
+    """Primary ST (ST_ATR/ST_MULT) keeps its legacy field names; the second
+    ST (ST2_ATR/ST2_MULT) is added under *_{ST2_TAG} fields."""
+    res = mtf_supertrend_bias(
+        candles_by_tf=candles_by_tf,
+        atr_period=ST_ATR,
+        multiplier=ST_MULT,
+        majority=ST_MAJORITY,
+    )
+    res2 = mtf_supertrend_bias(
+        candles_by_tf=candles_by_tf,
+        atr_period=ST2_ATR,
+        multiplier=ST2_MULT,
+        majority=ST_MAJORITY,
+    )
+    payload = {
+        "ts_ms": str(now_ms),
+        "symbol": sym,
+        "bias": res.bias,
+        "bullish": str(res.bullish),
+        "bearish": str(res.bearish),
+        "st_30m": res.per_tf.get("30m", "na"),
+        "st_10m": res.per_tf.get("10m", "na"),
+        "st_5m": res.per_tf.get("5m", "na"),
+        "st_1m": res.per_tf.get("1m", "na"),
+        f"bias_{ST2_TAG}": res2.bias,
+        f"bullish_{ST2_TAG}": str(res2.bullish),
+        f"bearish_{ST2_TAG}": str(res2.bearish),
+        f"st_{ST2_TAG}_30m": res2.per_tf.get("30m", "na"),
+        f"st_{ST2_TAG}_10m": res2.per_tf.get("10m", "na"),
+        f"st_{ST2_TAG}_5m": res2.per_tf.get("5m", "na"),
+        f"st_{ST2_TAG}_1m": res2.per_tf.get("1m", "na"),
+    }
+    return res, res2, payload
 
 
 def main():
@@ -61,14 +102,17 @@ def main():
         tf: defaultdict(lambda: deque(maxlen=WINDOW)) for tf in by_tf
     }
     last_bias: dict[str, str] = {}
+    last_bias2: dict[str, str] = {}
     warmup_done: set[str] = set()
 
     log.info(
         "START reading 1m/5m/10m/30m candles, writing %s "
-        "(atr=%s, mult=%s, majority=%s, window=%s symbols=%d)",
+        "(atr=%s, mult=%s, st2=%s/%s majority=%s, window=%s symbols=%d)",
         OUT_STREAM,
         ST_ATR,
         ST_MULT,
+        ST2_ATR,
+        ST2_MULT,
         ST_MAJORITY,
         WINDOW,
         len(symbols),
@@ -85,33 +129,20 @@ def main():
                 windows[tf][sym].extend(bars)
             bar_counts[tf] = len(windows[tf][sym])
         candles_by_tf = {tf: list(windows[tf][sym]) for tf in windows}
-        res = mtf_supertrend_bias(
-            candles_by_tf=candles_by_tf,
-            atr_period=ST_ATR,
-            multiplier=ST_MULT,
-            majority=ST_MAJORITY,
-        )
-        payload = {
-            "ts_ms": str(now_ms),
-            "symbol": sym,
-            "bias": res.bias,
-            "bullish": str(res.bullish),
-            "bearish": str(res.bearish),
-            "st_30m": res.per_tf.get("30m", "na"),
-            "st_10m": res.per_tf.get("10m", "na"),
-            "st_5m": res.per_tf.get("5m", "na"),
-            "st_1m": res.per_tf.get("1m", "na"),
-        }
+        res, res2, payload = build_payload(sym, candles_by_tf, now_ms)
         log.info(
-            "WARMUP symbol=%s bars=%s per_tf=%s bias=%s",
+            "WARMUP symbol=%s bars=%s per_tf=%s bias=%s bias_%s=%s",
             sym,
             bar_counts,
             res.per_tf,
             res.bias,
+            ST2_TAG,
+            res2.bias,
         )
         if all(v != "na" for v in res.per_tf.values()):
             warmup_done.add(sym)
         last_bias[sym] = res.bias
+        last_bias2[sym] = res2.bias
         r.xadd(OUT_STREAM, payload, maxlen=OUT_MAXLEN, approximate=True)
         r.set(f"{LATEST_KEY_PREFIX}{sym}", json.dumps(payload, separators=(",", ":")), ex=3600)
 
@@ -172,23 +203,7 @@ def main():
         now_ms = int(time.time() * 1000)
         for sym in touched:
             candles_by_tf = {tf: list(windows[tf][sym]) for tf in windows}
-            res = mtf_supertrend_bias(
-                candles_by_tf=candles_by_tf,
-                atr_period=ST_ATR,
-                multiplier=ST_MULT,
-                majority=ST_MAJORITY,
-            )
-            payload = {
-                "ts_ms": str(now_ms),
-                "symbol": sym,
-                "bias": res.bias,
-                "bullish": str(res.bullish),
-                "bearish": str(res.bearish),
-                "st_30m": res.per_tf.get("30m", "na"),
-                "st_10m": res.per_tf.get("10m", "na"),
-                "st_5m": res.per_tf.get("5m", "na"),
-                "st_1m": res.per_tf.get("1m", "na"),
-            }
+            res, res2, payload = build_payload(sym, candles_by_tf, now_ms)
 
             prev = last_bias.get(sym)
             if prev != res.bias:
@@ -214,6 +229,19 @@ def main():
                     res.bullish,
                     res.bearish,
                     res.per_tf,
+                )
+            prev2 = last_bias2.get(sym)
+            if prev2 != res2.bias:
+                last_bias2[sym] = res2.bias
+                log.info(
+                    "BIAS_CHANGE_%s symbol=%s %s -> %s bullish=%s bearish=%s per_tf=%s",
+                    ST2_TAG,
+                    sym,
+                    prev2,
+                    res2.bias,
+                    res2.bullish,
+                    res2.bearish,
+                    res2.per_tf,
                 )
             if sym not in warmup_done and all(v != "na" for v in res.per_tf.values()):
                 warmup_done.add(sym)

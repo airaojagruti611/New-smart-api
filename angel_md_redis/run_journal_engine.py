@@ -60,7 +60,7 @@ from app.logging_setup import setup_logger
 from app.order_executor.charges import charges, load_rates
 from app.redis_store import load_json_dict
 
-REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+from app.config import REDIS_URL  # loads .env (password) like every other worker
 GROUP = os.getenv("JE_GROUP", "journal_engine")
 CONSUMER = os.getenv("JE_CONSUMER", "journal-engine-1")
 LEARN_SEC = float(os.getenv("JE_LEARN_SEC", "900"))

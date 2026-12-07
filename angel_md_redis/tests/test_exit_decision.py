@@ -200,6 +200,24 @@ class SpreadTest(unittest.TestCase):
         self.assertIn("WIDE_AND_THIN", s.evidence)
         self.assertEqual(s.status, EXIT)
 
+    def test_liquidity_red_is_severe(self):
+        # first RED reading: flagged at once but never exits on a single tick
+        s, since, n = spread(self.p, self.st, inp(T0, bid=99.9, ask=100.1, liquidity_band="RED"), P)
+        self.assertEqual((s.status, s.detail["execution_policy"]), (WARNING, "EMERGENCY"))
+        self.assertIn("LIQUIDITY_RED", s.evidence)
+        # second RED reading -> exit, emergency execution
+        s, _since, _n = spread(self.p, replace(self.st, spread_since_ms=since, spread_n=n),
+                               inp(T0 + 1000, bid=99.9, ask=100.1, liquidity_band="red"), P)
+        self.assertEqual((s.status, s.detail["execution_policy"]), (EXIT, "EMERGENCY"))
+        self.assertEqual(s.detail["liquidity_band"], "RED")
+
+    def test_other_liquidity_bands_not_severe(self):
+        for band in ("GREEN", "YELLOW", "ORANGE", None):
+            s, _since, _n = spread(self.p, replace(self.st, spread_n=1, spread_since_ms=T0),
+                                   inp(T0 + 1000, bid=99.9, ask=100.1, liquidity_band=band), P)
+            self.assertEqual(s.status, NONE, band)
+            self.assertNotIn("LIQUIDITY_RED", s.evidence)
+
     def test_sharp_underlying_move_doubles_persistence(self):
         st = replace(self.st, spread_since_ms=T0, spread_n=1, last_spot=25000.0)
         s, _a, _b = spread(self.p, st, inp(T0 + 12_000, bid=96.0, ask=97.0, spot=25100.0), P)
@@ -280,6 +298,16 @@ class ExhaustionTest(unittest.TestCase):
         s = exhaustion(ce, st_for(ce), inp(bid=100.0, greeks_regime="NEUTRAL"), P, [], None)
         self.assertNotIn("greeks_regime_adverse", s.evidence)
         self.assertIn("volume_weakening", s.detail["missing"])
+
+    def test_accumulation_is_not_adverse_for_puts(self):
+        pe = pos(side="PE")
+        acc = exhaustion(pe, st_for(pe), inp(bid=100.0, greeks_regime="ACCUMULATION"), P, [], None)
+        self.assertNotIn("greeks_regime_adverse", acc.evidence)
+        mk = exhaustion(pe, st_for(pe), inp(bid=100.0, greeks_regime="MARKUP"), P, [], None)
+        self.assertIn("greeks_regime_adverse", mk.evidence)
+        ce = pos()
+        md = exhaustion(ce, st_for(ce), inp(bid=100.0, greeks_regime="MARKDOWN"), P, [], None)
+        self.assertIn("greeks_regime_adverse", md.evidence)
 
 
 class GreeksTest(unittest.TestCase):

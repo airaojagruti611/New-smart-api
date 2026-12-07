@@ -146,6 +146,9 @@ class ICAREConfig:
     max_sector_exposure_pct: float = 30.0
     min_sl_pct: float = 10.0
     max_sl_pct: float = 30.0
+    # Trade Structuring smart SL (25 % / below structure): ICARE keeps the TIGHTER of its own
+    # EM-based stop and this one, never tighter than min_sl_pct.
+    use_structure_sl: bool = True
     margin_buffer_pct: float = 1.0          # charges / slippage headroom on premium
     min_ev: float = 0.0
     min_history_samples: int = 30
@@ -161,6 +164,12 @@ class ICAREConfig:
     vol_sizing: VolSizingConfig = field(default_factory=VolSizingConfig)
     risk_lot: RiskLotConfig = field(default_factory=RiskLotConfig)
     correlation: CorrelationConfig = field(default_factory=CorrelationConfig)
+    # Lot-sizing brief: "expected holding time" and "market phase" as sizing inputs.
+    # CUT-ONLY risk multipliers (each clamped to 0..1); empty = neutral 1.0 (the default).
+    #   phase_risk_mult  {"BREAKOUT": 0.8, ...}     SIE market_phase -> factor
+    #   hold_risk_mult   ((120, 0.75), (240, 0.5))  planned hold >= minutes -> factor (largest match)
+    phase_risk_mult: Dict[str, float] = field(default_factory=dict)
+    hold_risk_mult: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -215,10 +224,16 @@ class ICAREInputs:
     pi_max_lots: Optional[float] = None          # recommender's lots for this contract
     # Momentum shortlist gate (run_momentum_scan.py; MOMENTUM_GATE_MODE=enforce only)
     momentum_block_reasons: List[str] = field(default_factory=list)
+    # Trade Structuring Engine smart SL (premium price) for THIS contract; None = not available
+    structure_stop: Optional[float] = None
+    structure_sl_source: str = ""                # fixed_pct / structure
     # spec §18.4 score-weighted share A_i (Rs) from run_capital_alloc; None + reason when unusable
     score_alloc_weight: Optional[float] = None   # W_i (0..1); None + reason when unusable
     score_alloc_min_lot: bool = False            # engine's low-capital "minimum affordable lot"
     score_alloc_reason: str = ""                 # "" | unavailable | side_mismatch
+    # SIE context for the phase / hold risk multipliers ("" / None = neutral)
+    market_phase: str = ""
+    hold_minutes: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -286,7 +301,9 @@ class ICAREResult:
     vol_multiplier: float = 1.0
     time_multiplier: float = 1.0
     time_detail: Dict[str, object] = field(default_factory=dict)
-    risk_factor: float = 1.0                    # vol_risk_factor x vol_multiplier x time_multiplier
+    risk_factor: float = 1.0                    # vol x regime x time x phase x hold multipliers
+    phase_multiplier: float = 1.0
+    hold_multiplier: float = 1.0
     trade_risk_budget: Optional[float] = None   # min(R_base x M, daily room, portfolio room)
     price_risk_per_lot: Optional[float] = None  # (E - SL) x Q only
     risk_charges_per_lot: Optional[float] = None
@@ -304,12 +321,28 @@ class ICAREResult:
     lots_by_deploy_budget: Optional[int] = None
     score_alloc_capital: Optional[float] = None  # A_i
     lots_by_score_alloc: Optional[int] = None
+    sl_source: str = ""                          # icare_em / structuring_fixed_pct / structuring_structure
+    icare_sl_points: Optional[float] = None      # ICARE's own EM-based stop distance (before the tighter pick)
 
     def to_dict(self) -> dict:
         return asdict(self)
 
 
 # ── Steps ───────────────────────────────────────────────────────────────
+
+def pick_stop_points(premium: float, icare_pts: float, structure_stop: Optional[float],
+                     structure_src: str, cfg: "ICAREConfig") -> tuple:
+    """(stop distance, source): the tighter of ICARE's EM stop and the structuring smart SL,
+    floored at min_sl_pct of premium (a stop inside normal premium noise is not a stop)."""
+    s = _finite(structure_stop)
+    if not cfg.use_structure_sl or s is None or s <= 0 or s >= premium:
+        return icare_pts, "icare_em"
+    s_pts = premium - s
+    if s_pts >= icare_pts:
+        return icare_pts, "icare_em"
+    floor = premium * cfg.min_sl_pct / 100.0
+    return round(max(s_pts, floor), 4), "structuring_" + (structure_src or "smart_sl")
+
 
 def _finite(v) -> Optional[float]:
     """float(v), or None when missing / unparseable / NaN / inf (NaN is missing, never 100)."""
@@ -465,6 +498,34 @@ def vol_risk_factor(expected_move_pct: Optional[float], cfg: ICAREConfig) -> flo
     return round(min(max(base / expected_move_pct, lo), hi), 4)
 
 
+def phase_multiplier(phase: str, cfg: ICAREConfig) -> float:
+    m = _finite((cfg.phase_risk_mult or {}).get((phase or "").strip().upper()))
+    return 1.0 if m is None else min(max(m, 0.0), 1.0)
+
+
+def hold_multiplier(hold_minutes: Optional[float], cfg: ICAREConfig) -> float:
+    h = _finite(hold_minutes)
+    if h is None:
+        return 1.0
+    hits = [m for mins, m in (cfg.hold_risk_mult or ()) if h >= mins]
+    return 1.0 if not hits else min(max(min(hits), 0.0), 1.0)
+
+
+def parse_mult_table(raw: str, numeric_keys: bool = False):
+    """'A:0.5,B:0.8' -> {A: 0.5, ...}; numeric_keys -> sorted ((120.0, 0.75), ...). Bad pairs skipped."""
+    out = {}
+    for part in (raw or "").split(","):
+        k, _, v = part.partition(":")
+        try:
+            val = float(v)
+            key = float(k) if numeric_keys else k.strip().upper()
+        except ValueError:
+            continue
+        if key != "" and math.isfinite(val):
+            out[key] = val
+    return tuple(sorted(out.items())) if numeric_keys else out
+
+
 def max_risk_allowed(capital: float, cfg: ICAREConfig, factor: float = 1.0) -> float:
     return round(min(cfg.max_risk_per_trade, max(capital, 0.0) * cfg.max_risk_pct / 100.0) * factor, 2)
 
@@ -541,7 +602,13 @@ def evaluate(inp: ICAREInputs, pf: PortfolioState, cfg: Optional[ICAREConfig] = 
         if pi_rm < m_vol:            # one volatility factor: the more conservative of the two
             m_vol = pi_rm
             flags.append("PI_RISK_MULTIPLIER")
-    risk_factor = round(vol_factor * m_vol * m_time, 4)
+    m_phase = phase_multiplier(inp.market_phase, cfg)
+    m_hold = hold_multiplier(inp.hold_minutes, cfg)
+    if m_phase != 1.0:
+        flags.append("PHASE_RISK_SCALED")
+    if m_hold != 1.0:
+        flags.append("HOLD_RISK_SCALED")
+    risk_factor = round(vol_factor * m_vol * m_time * m_phase * m_hold, 4)
     max_risk = max_risk_allowed(capital, cfg, risk_factor)
     reserved_cap = max(_finite(pf.reserved_capital) or 0.0, 0.0)
     reserved_risk = max(_finite(pf.reserved_risk) or 0.0, 0.0)
@@ -598,6 +665,7 @@ def evaluate(inp: ICAREInputs, pf: PortfolioState, cfg: Optional[ICAREConfig] = 
             reasons.append(code)
 
     sl_pts = stop = target = margin_lot = risk_per_lot = ev = p_win = None
+    icare_pts, sl_source = None, ""
     gross_ev = charges_total = charges_lot = None
     price_risk = risk_ch = risk_slip = cost_per_lot = lots_corr = shortfall = None
     ev_source = "none"
@@ -613,7 +681,8 @@ def evaluate(inp: ICAREInputs, pf: PortfolioState, cfg: Optional[ICAREConfig] = 
     risk_budget = trade_risk_budget(max_risk, 1.0, 1.0, day_room if capital > 0 else None, portfolio_room)
 
     if premium and premium > 0 and lot and lot > 0:
-        sl_pts = stop_loss_points(premium, _finite(inp.adverse_change), cfg)
+        icare_pts = stop_loss_points(premium, _finite(inp.adverse_change), cfg)
+        sl_pts, sl_source = pick_stop_points(premium, icare_pts, inp.structure_stop, inp.structure_sl_source, cfg)
         stop = round(premium - sl_pts, 4)
         entry_ch = (entry_exit_charges_per_lot(premium, stop, lot, cfg.charge_rates)[0]
                     if cfg.risk_lot.include_charges else 0.0)
@@ -747,6 +816,8 @@ def evaluate(inp: ICAREInputs, pf: PortfolioState, cfg: Optional[ICAREConfig] = 
         stop_loss_premium=stop,
         target_premium=target,
         sl_points=sl_pts,
+        sl_source=sl_source,
+        icare_sl_points=icare_pts,
         expected_value=ev,
         ev_source=ev_source,
         win_probability=p_win,
@@ -779,6 +850,8 @@ def evaluate(inp: ICAREInputs, pf: PortfolioState, cfg: Optional[ICAREConfig] = 
         time_multiplier=m_time,
         time_detail=time_detail,
         risk_factor=risk_factor,
+        phase_multiplier=m_phase,
+        hold_multiplier=m_hold,
         trade_risk_budget=risk_budget,
         price_risk_per_lot=price_risk,
         risk_charges_per_lot=risk_ch,

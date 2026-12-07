@@ -22,7 +22,8 @@ from __future__ import annotations
 
 import datetime as dt
 from dataclasses import dataclass, replace
-from typing import Dict, List, Optional, Tuple
+from collections import deque
+from typing import Deque, Dict, List, Optional, Tuple
 
 # ── Module 1: Entry Size ────────────────────────────────────────────────
 
@@ -102,6 +103,53 @@ def estimate_opening_ratio(ratio: Optional[float], price_moving_toward_strike: O
         base = min(1.0, base + 0.10)
 
     return round(base, 4)
+
+
+# "Price moving toward / away from the strike" is judged over this lookback, not
+# eval-to-eval (3 s of spot noise flips it every cycle). A distance change below
+# DIRECTION_TOL_PCT of the strike is "no clear direction" (None -> 50/50 baseline).
+DIRECTION_LOOKBACK_SEC = 60.0
+DIRECTION_TOL_PCT = 0.02
+
+
+class SpotHistory:
+    """Per-underlying (ts_sec, spot) samples, kept for a little over the lookback."""
+
+    def __init__(self, lookback_sec: float = DIRECTION_LOOKBACK_SEC):
+        self.lookback_sec = lookback_sec
+        self._q: Dict[str, Deque[Tuple[float, float]]] = {}
+
+    def observe(self, key: str, ts_sec: float, spot: float) -> None:
+        if not spot or spot <= 0:
+            return
+        q = self._q.setdefault(key, deque())
+        if q and ts_sec <= q[-1][0]:
+            return
+        q.append((ts_sec, float(spot)))
+        cutoff = ts_sec - 2.0 * self.lookback_sec
+        while len(q) > 1 and q[1][0] <= cutoff:
+            q.popleft()
+
+    def spot_ago(self, key: str, now_sec: float) -> Optional[float]:
+        """Latest spot at least lookback_sec old; None until that much history exists."""
+        val = None
+        for ts, sp in self._q.get(key) or ():
+            if ts <= now_sec - self.lookback_sec:
+                val = sp
+            else:
+                break
+        return val
+
+
+def price_moving_toward(spot_now: Optional[float], spot_then: Optional[float], strike: float,
+                        tol_pct: float = DIRECTION_TOL_PCT) -> Optional[bool]:
+    """True = distance to strike shrank, False = grew, None = unknown or inside tolerance."""
+    if not spot_now or not spot_then or strike <= 0:
+        return None
+    change = abs(spot_now - strike) - abs(spot_then - strike)
+    if abs(change) < strike * tol_pct / 100.0:
+        return None
+    return change < 0
 
 
 def expected_oi_change(current_oi: float, volume: float, opening_ratio: float) -> float:
@@ -333,8 +381,18 @@ GAMMA_JUMP_PCT = 20.0            # overnight OI jump -> "gamma building here"
 OI_WALL_MULT = 2.0               # next strike OI > 2x current -> "wall ahead"
 SPREAD_SCALE_TRIGGER = 1.4       # spread% > 1.4x session avg -> scale-out check
 PRICE_NEAR_STRIKE_PCT = 0.5      # price within 0.5% of a target strike -> "approaching"
-VOL_OI_DROP_PCT = 5.0            # Vol/OI must fall at least 5% vs prior eval
-DEGRADATION_SCALE_TRIGGER = 1.5  # Method C: modeled spread >= 1.5x entry
+VOL_OI_DROP_PCT = 5.0            # (legacy eval-to-eval check, see vol_oi_is_dropping)
+DEGRADATION_SCALE_TRIGGER = 1.5  # Method C: spread >= 1.5x entry spread
+
+# Condition 4 "Vol/OI dropping" = participation rate falling: volume traded in
+# the last VOL_RATE_WINDOW_SEC vs the window before it. Cumulative day Vol/OI
+# only ever rises intraday, so comparing it eval-to-eval never fired.
+VOL_RATE_WINDOW_SEC = 300.0
+VOL_RATE_DROP_PCT = 30.0
+
+# Condition 5 "net delta flattening" = bias was UP/DOWN within this many
+# seconds and is NEUTRAL now. Older than that is plain neutral, not fading.
+FLATTEN_WINDOW_SEC = 120.0
 
 # Liquidity degradation curve multipliers by underlying-move band (Method C)
 _DEGRADATION_BANDS = [
@@ -387,6 +445,20 @@ def degradation_multiplier(underlying_move_pct: float) -> float:
     return mult
 
 
+def spread_degradation_multiplier(current_spread_pct: Optional[float],
+                                  base_spread_pct: Optional[float]) -> float:
+    """
+    Method C on MEASURED spreads (brief: "begin exiting when the spread at your
+    current price level crosses 1.5x your entry spread"). The underlying-move
+    curve (degradation_multiplier) needs a 10-30% stock move, which Indian
+    stocks almost never make intraday, so it never fired; the live spread is
+    observed directly instead. 1.0 when either side is unknown.
+    """
+    if not current_spread_pct or current_spread_pct <= 0 or not base_spread_pct or base_spread_pct <= 0:
+        return 1.0
+    return round(current_spread_pct / base_spread_pct, 4)
+
+
 def degradation_exit_floor(deg_mult: float) -> int:
     """
     Spec Method C: begin exiting when modeled spread crosses 1.5x entry.
@@ -413,13 +485,78 @@ def vol_oi_is_dropping(
     return drop_pct >= min_drop_pct
 
 
-def net_delta_is_flattening(current_bias: str, previous_bias: Optional[str]) -> bool:
+class VolumeRateTracker:
+    """
+    Per-contract cumulative-volume samples -> volume traded in the last window
+    vs the window before it (spec condition 4, participants leaving).
+    """
+
+    def __init__(self, window_sec: float = VOL_RATE_WINDOW_SEC):
+        self.window_sec = window_sec
+        self._samples: Dict[str, Deque[Tuple[float, float]]] = {}
+
+    def observe(self, key: str, ts_sec: float, cum_vol: float) -> None:
+        q = self._samples.setdefault(key, deque())
+        cum_vol = max(float(cum_vol or 0.0), 0.0)
+        if q and cum_vol < q[-1][1]:
+            q.clear()  # new session (cumulative volume reset)
+        if q and ts_sec <= q[-1][0]:
+            return
+        q.append((ts_sec, cum_vol))
+        cutoff = ts_sec - 2.0 * self.window_sec - 60.0
+        while len(q) > 2 and q[1][0] <= cutoff:
+            q.popleft()
+
+    @staticmethod
+    def _cum_at(q: Deque[Tuple[float, float]], t: float) -> Optional[float]:
+        val = None
+        for ts, cv in q:
+            if ts <= t:
+                val = cv
+            else:
+                break
+        return val
+
+    def window_volumes(self, key: str, now_sec: float) -> Tuple[Optional[float], Optional[float]]:
+        """(recent_window_volume, prior_window_volume); None until 2 windows of history exist."""
+        q = self._samples.get(key)
+        if not q:
+            return None, None
+        now_cum = q[-1][1]
+        at_1w = self._cum_at(q, now_sec - self.window_sec)
+        at_2w = self._cum_at(q, now_sec - 2.0 * self.window_sec)
+        if at_1w is None or at_2w is None:
+            return None, None
+        return round(now_cum - at_1w, 4), round(at_1w - at_2w, 4)
+
+
+def participation_dropping(
+    recent_vol: Optional[float],
+    prior_vol: Optional[float],
+    min_drop_pct: float = VOL_RATE_DROP_PCT,
+) -> bool:
+    """Spec condition 4: volume pace (vs the same OI) fell >= min_drop_pct window-over-window."""
+    if recent_vol is None or prior_vol is None or prior_vol <= 0:
+        return False
+    return (prior_vol - recent_vol) / prior_vol * 100.0 >= min_drop_pct
+
+
+def net_delta_is_flattening(
+    current_bias: str,
+    previous_bias: Optional[str],
+    previous_age_sec: Optional[float] = None,
+    window_sec: float = FLATTEN_WINDOW_SEC,
+) -> bool:
     """
     Spec condition 5: net delta flattening = momentum was directional
-    and has now gone NEUTRAL. Always-NEUTRAL is not 'flattening'.
+    RECENTLY and has now gone NEUTRAL. Always-NEUTRAL is not 'flattening',
+    and neither is a directional reading older than window_sec (otherwise one
+    UP print in the morning flags every NEUTRAL reading for the rest of the day).
     """
     cur = (current_bias or "").upper()
     prev = (previous_bias or "").upper()
+    if previous_age_sec is not None and previous_age_sec > window_sec:
+        return False
     return cur == "NEUTRAL" and prev in ("UP", "DOWN")
 
 
@@ -442,11 +579,13 @@ def scale_out_decision(
     approaching_gamma_bump: bool = False,
     band: str = "GREEN",
     degradation_mult: float = 1.0,
+    red_confirmed: bool = True,
 ) -> ScaleOutCheck:
     """
     Decision matrix: 2-of-5 met -> 25%, 3-of-5 -> 40%, 4+/5 -> 65%.
     Method C independently floors the tranche when modeled spread >= 1.5x.
-    RED band: 100% immediate exit (spec: if already in, exit regardless of P&L).
+    RED band: 100% immediate exit (spec: if already in, exit regardless of P&L),
+    once red_confirmed (RED held for several evals); unconfirmed RED -> matrix as usual.
     YELLOW band: cap at 40% (2 tranches only).
 
     This is a signal layer, not an OMS: the recommended tranche is always
@@ -470,7 +609,7 @@ def scale_out_decision(
     n = sum(1 for v in five if v)
     advisory = not in_position
 
-    if (band or "").upper() == "RED":
+    if (band or "").upper() == "RED" and red_confirmed:
         return ScaleOutCheck(
             conditions=conditions, conditions_met=n, exit_pct=100,
             reason="red_force_exit", advisory=advisory,
@@ -491,6 +630,8 @@ def scale_out_decision(
         reason = f"method_c_degradation_{degradation_mult}x"
     else:
         reason = f"{n}_of_5_conditions_met"
+    if (band or "").upper() == "RED":
+        reason = f"red_unconfirmed_{reason}"
 
     if (band or "").upper() == "YELLOW" and exit_pct > YELLOW_EXIT_CAP:
         exit_pct = YELLOW_EXIT_CAP

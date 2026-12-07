@@ -1,0 +1,228 @@
+LIVE MARKET DECISION & SIGNAL VALIDATION ENGINE - DEVELOPER BRIEF
+=================================================================
+Project : smart-api / angel_md_redis (Supertrend options algo)
+Date    : 2026-12-04
+Source  : client strategy note + ChatGPT advisory chat, checked against current code
+
+
+0. ONE-LINE SUMMARY
+-------------------
+Separate the INDICATOR SIGNAL from the TRADING DECISION.
+Supertrend only says "trend". Before any order, the bot must also confirm the
+signal is STABLE, that real PARTICIPATION (volume/OI) supports it, and that the
+OPTION CONTRACT is tradeable right now (spread, liquidity, Greeks, premium
+response). Entry rules are strict; exit rules are protective and fast.
+
+
+1. CLIENT STRATEGY RULES  (HIGHEST PRIORITY - these override the chat)
+---------------------------------------------------------------------
+  - Supertrend (7,1)  on 1 min and 5 min  -> entry timing (fast)
+  - Supertrend (10,3) on 10 min           -> trend filter (slow)
+  - Entry : CALL when all three bullish, PUT when all three bearish
+  - Exit  : on Supertrend reversal (WHICH one - see open questions)
+  - "Max profit" : ride the trend / trail (or fixed target - see questions)
+  - NO MULTIPLE TRADES : one open position at a time
+  - NO RE-ENTRY        : after exit, do not re-enter
+
+  CONFLICT TO NOTE: the chat's state machine ends with
+  "COOLDOWN / RE-ENTRY VALIDATION". Client says NO RE-ENTRY. Follow the client:
+  after POSITION_CLOSED the symbol goes to a LOCKED state (no re-entry) until
+  the rule in open question Q4 says otherwise.
+
+
+2. THE PROBLEM THE CHAT IS SOLVING
+----------------------------------
+Live prices flicker. Supertrend computed on the still-forming candle can flip
+bullish -> bearish -> bullish within one minute. Entering on the first flip =
+false entries. Waiting for every candle close = late entries.
+Also: the stock can move but the option premium may not follow (IV crush, low
+delta, wide spread, theta, no buyers).
+
+NOTE ON OUR CODE: our Supertrend already runs ONLY on CLOSED candles
+(run_candles_publisher -> md:candles:1m, resampler for 5m/10m/30m), so the
+intra-candle flicker does not reach our signals today. The real trade-off for
+us is "closed-candle = safe but late" vs an optional EARLY signal. Measured on
+our own data (20 symbols, ~12 sessions): ST(7,1) on 1m flips ~43 times/day,
+ST(10,3) on 1m ~10/day, ST(7,1)&(10,3) agree only ~63% of bars.
+
+
+3. WHAT TO BUILD - MODULES (with status vs current code)
+--------------------------------------------------------
+Legend: [EXISTS] use as-is  [PARTIAL] extend  [NEW] build
+
+ 3.1 Signal Stability Engine                                         [NEW]
+     For each symbol/timeframe track:
+       - persistence   : how many consecutive updates/bars signal held
+       - price distance: |close - ST line| in ATR units
+       - slope         : ST line moving in trade direction?
+       - flip count    : crossings of the ST line in last N bars
+       - volume confirm: participation on the signal bar
+     HYSTERESIS (important):
+       - enter-confirm only when price is > ST + k_entry * ATR
+       - invalidate only when price is < ST - k_exit * ATR (separate value)
+       - k values are per-stock, calibrated from ATR and tick size,
+         NOT fixed rupees.
+     Two signal states: EARLY (developing, never auto-executes a full
+     position) and CONFIRMED (eligible for entry).
+     Builds on: app/supertrend.py, run_supertrend_mtf_bias.py
+                (ST 7,1 and 10,3 are both already computed & published).
+
+ 3.2 Multi-Timeframe Validator                                     [PARTIAL]
+     Exists: app/trend_filter.py (1m/5m/10m/30m, majority vote),
+             app/htf_trend_filter.py (daily/weekly/monthly).
+     Change to client mapping: 1m ST(7,1) + 5m ST(7,1) + 10m ST(10,3).
+     Chat suggests also 3m and 15m - NOT built today (no 3m/15m candle
+     streams). Only add if the backtest (3.9) shows benefit.
+     Do NOT require every timeframe forever; make the combination
+     configurable and backtest it.
+
+ 3.3 Volume / Participation Engine                                 [PARTIAL]
+     Exists: run_volume_analyzer.py, app/order_flow.py, app/oi_analysis.py,
+             app/bidask_imbalance.py, app/smart_money.py.
+     Missing: relative volume (RVOL) on the underlying for the signal bar
+             (only in momentum_scan today); option buy/sell volume tie-in.
+
+ 3.4 AMD Phase Detector                                            [EXISTS]
+     app/greeks_phase.py already classifies ACCUMULATION / MARKUP /
+     DISTRIBUTION per option contract; entry_trigger requires MARKUP.
+     Extend only if an underlying-price-based AMD is wanted too.
+
+ 3.5 Greeks Response Monitor                                       [PARTIAL]
+     Exists: app/greeks_change.py, greeks_regime, greeks_poller.
+     Add: compare expected premium change vs actual:
+        dP ~= Delta*dS + 0.5*Gamma*dS^2 + Vega*dIV + Theta*dt
+     (approximation; keep units consistent - IV in points or decimals,
+     theta per day vs per minute). Flag "stock moving, option not
+     responding" -> reject/reassess contract.
+
+ 3.6 Option Contract Validation                                    [EXISTS]
+     app/strike_select.py, app/liquidity_score.py, slippage estimator,
+     bid/ask analyzer already check spread, liquidity, slippage.
+     Keep as mandatory gate before order.
+
+ 3.7 Live Market Quality Score (LMQS)                              [PARTIAL]
+     Chat's proposal (UNTESTED weights - must be backtested):
+        Supertrend stability & slope   25
+        Stock volume participation     20
+        Option volume participation    15
+        AMD phase                      15
+        Multi-timeframe agreement      10
+        Greeks suitability             10
+        Liquidity & spread              5
+     Bands: <40 reject | 40-59 monitor | 60-74 candidate | 75+ strong
+     IMPORTANT: we already have app/indicator_score.py (-2..+2),
+     app/composite_score.py and app/trade_ranking/. Do NOT add a third
+     independent score - extend trade_ranking with the stability component.
+     MANDATORY REJECTS override any score (even 95):
+        stale data, invalid quote, excessive spread, low liquidity,
+        max daily loss hit, underlying signal invalidated.
+     (freshness / circuit_breaker / icare already implement most of these.)
+
+ 3.8 Exit Warning Engine (Green / Amber / Red)                     [PARTIAL]
+     Exists: app/exit_decision.py (exhaustion, supertrend_reversal, etc.),
+             run_adaptive_tsl.py (trailing SL).
+     Add explicit 3-level state:
+        GREEN  healthy        -> HOLD
+        AMBER  weakening      -> tighten trailing SL, no adding
+        RED    hard SL / trailing SL / confirmed reversal -> EXIT NOW
+     Entry needs many confirmations; exit must NOT wait for the same.
+     Hard SL and trailing SL execute immediately, no validation delay.
+
+ 3.9 Signal Stability Backtest                                        [NEW]
+     Use backtest/replay_market.py. For every historical ST signal record:
+       first-signal time, confirm time, flips before confirm,
+       move missed before confirm, move after confirm,
+       option premium at first signal and at confirm,
+       MFE / MAE for both entries, exit difference.
+     Compare:
+       A) enter immediately on ST change
+       B) enter on candle close   (= current behaviour)
+       C) enter on stability + participation + contract validation
+     Judge on NET P&L after costs/slippage, not on "fewer false signals".
+     Also sweep: confirmation duration, ATR buffers (k_entry/k_exit),
+     timeframe combinations, per volatility/expiry regime.
+
+ 3.10 Execution Safety Engine                                      [EXISTS]
+     run_order_executor.py (shadow/paper/live, partial fills, exit state
+     machine persisted), app/circuit_reconcile.py (broker reconciliation),
+     app/freshness.py (stale data). Keep; verify:
+       - event timestamps + sequence numbers on stock AND option ticks
+         so late/out-of-order ticks cannot trigger decisions
+       - reconcile broker positions/orders after every fill, reconnect,
+         data gap. Never assume an exit filled because it was sent.
+
+
+4. PER-SYMBOL STATE MACHINE (replace BUY=TRUE/FALSE)
+----------------------------------------------------
+  NO_TRADE
+   -> TREND_DETECTED            (10m ST 10,3 direction)
+   -> SIGNAL_VALIDATION         (1m+5m ST 7,1, stability, hysteresis)
+        unstable -> WAIT
+   -> PARTICIPATION_CONFIRMED   (volume / OI)
+        weak -> WAIT
+   -> AMD_CONFIRMED             (MARKUP)
+   -> OPTION_CONTRACT_VALIDATION (spread, liquidity, Greeks, premium response)
+        poor -> REJECT
+   -> ENTRY_APPROVED            (only if no other position open - client rule)
+   -> POSITION_OPEN
+        healthy           -> HOLD (GREEN)
+        exhaustion        -> TIGHTEN TRAIL (AMBER)
+        trailing SL hit   -> EXIT (RED)
+        ST reversal       -> EXIT (RED)
+        hard SL hit       -> EXIT (RED)
+   -> POSITION_CLOSED
+   -> TRADE EVALUATION (journal)
+   -> LOCKED (client: no re-entry)
+
+State must be persisted in Redis (restart-safe) and every transition logged
+with reason + timestamp.
+
+
+5. CHANGES NEEDED IN EXISTING CONFIG FOR CLIENT RULES
+-----------------------------------------------------
+  - max_open_trades: currently 5 (app/trade_ranking/candidate.py:103) -> 1
+  - re-entry: currently supported (TSL re-entry, reentry_no chains in
+    journal, md:tsl:reentry) -> disable for this strategy
+  - entry_trigger currently also requires EMA9/26, pivot break, HTF,
+    volume, OI, Greeks MARKUP, breadth -> decide which stay (question Q5)
+  Build the client strategy as a SEPARATE STRATEGY MODE (config flag) so
+  the current pipeline keeps working unchanged.
+
+
+6. BUILD ORDER
+--------------
+  1. Client strategy mode: 1m/5m ST(7,1) + 10m ST(10,3), 1 trade, no re-entry
+  2. Signal Stability Engine + hysteresis
+  3. Signal Stability Backtest (A vs B vs C) on replay data
+  4. Exit Warning (Green/Amber/Red) on top of exit_decision + adaptive TSL
+  5. Greeks Response Monitor
+  6. LMQS inside trade_ranking (weights from backtest, not guessed)
+  7. Paper/shadow run for at least 2 weeks before live
+  Every module: unit tests + historical replay BEFORE live execution.
+
+
+7. OPEN QUESTIONS FOR CLIENT (answers needed before step 1)
+-----------------------------------------------------------
+  Q1 Exit trigger: 1m ST(7,1) flip, 5m ST(7,1) flip, or 10m ST(10,3) flip?
+  Q2 "Max profit": fixed target (points / % / Rs?) or trail on ST line?
+  Q3 One trade OVERALL, or one PER SYMBOL?
+  Q4 No re-entry: for the rest of the DAY, or until 10m trend flips?
+  Q5 Keep EMA / pivots / OI / Greeks / breadth gates, or ST-only?
+  Q6 Hard stop-loss value, or ST line is the only stop?
+  Q7 Broker: code uses Angel One SmartAPI directly. The chat mentions
+     OpenAlgo - is a move to OpenAlgo actually planned? (Nothing in the
+     code uses OpenAlgo today.)
+  Q8 Should an EARLY (pre-candle-close) entry ever be allowed, e.g. with
+     a reduced size, or closed-candle only?
+
+
+8. CAUTIONS
+-----------
+  - All weights, score bands, buffers and timeframe combos in the chat are
+    suggestions, NOT proven. Backtest before trusting them.
+  - More filters = fewer, later trades. Measure whether waiting improves
+    NET P&L, not just signal count.
+  - The Greeks premium formula is an approximation; large moves / near
+    expiry (high gamma) break it.
+  - ~2 weeks of local candle history exists today; collect more before
+    tuning parameters, or tuning will overfit.

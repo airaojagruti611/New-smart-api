@@ -27,7 +27,7 @@ from app.redis_store import ensure_group
 from app.utils import safe_float, safe_int
 
 
-REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+from app.config import REDIS_URL  # loads .env (password) like every other worker
 IN_1M_STREAM = os.getenv("STREAM_CANDLES_1M", "md:candles:1m")
 
 OUT_5M_STREAM = os.getenv("STREAM_CANDLES_5M", "md:candles:5m")

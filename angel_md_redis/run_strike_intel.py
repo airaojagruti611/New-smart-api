@@ -10,7 +10,23 @@ ATM ± SIE_STRIKES_AROUND using already-published latest: keys:
   md:greeks:phase:latest:{TSYM}      delta/gamma/theta/vega/iv (+ greeks_source)
   md:bidask:latest:{TSYM}            mid premium, spread_pct, depth
   md:liquidity:score:latest:{TSYM}   liquidity_score, liquidity_band, lot_size
-  md:expected_move:latest:{SYMBOL}   final_expected_move, direction, iv_trend
+  md:expected_move:latest:{SYMBOL}   final_expected_move, direction, iv_trend, confidence(_adjusted),
+                                     expected_move_pct (signed) -> structuring gate
+  md:oi:latest:{TSYM}                buildup_type (fresh <= SIE_OI_MAX_AGE_SEC) -> OI trend bonus
+
+Greeks Participation Score (Module 9 refinement): with SIE_USE_GPS_CONFIDENCE=1 (default) the
+published `em_confidence` is Module 8's `confidence_adjusted` (raw confidence scaled +/-20 % by
+the Greeks Participation Score), so Probability and ICARE see the Greeks-adjusted number.
+`em_confidence_raw`, `greeks_participation_score`, `greeks_regime` are published alongside.
+
+Holding time (theta risk + Greeks projection + the journal's time stop via ICARE) is per trade:
+SIE_HOLD_MINUTES_<PHASE> (STRONG_TREND / NORMAL_TREND / HIGH_VOLATILITY / EXPIRY_DAY, each
+defaulting to SIE_HOLD_MINUTES = 60), capped at the minutes left before JOURNAL_EOD_HHMM (15:20).
+
+Gates on the best strike (app/strike_intel.gate_checks), off | shadow | enforce:
+  SIE_SCORE_GATE_MODE (default shadow) + SIE_MIN_TOP_SCORE (default 90, the brief's bar)
+  SIE_STRUCT_MODE     (default shadow) Trade Structuring filters (TRADE_STRUCT_* thresholds)
+  shadow -> payload gate_shadow lists what WOULD block; enforce -> status SKIP reason gate:...
 
 Chain membership + expiry come from ScripMaster (same as strike_select).
 
@@ -28,6 +44,7 @@ import datetime as dt
 import json
 import os
 import time
+from dataclasses import replace
 from typing import Dict, Optional
 
 import redis
@@ -39,7 +56,10 @@ from app.logging_setup import setup_logger
 from app.option_pricing import IST, time_to_expiry_years
 from app.probability_engine import normalize_side
 from app.scripmaster import build_atm_option_tokens, load_scripmaster
-from app.strike_intel import SIEConfig, SIEContext, SIEResult, StrikeCandidate, rank_strikes, select_window
+from app.strike_intel import (DELTA_BANDS, SIEConfig, SIEContext, SIEResult, StrikeCandidate, classify_market_phase,
+                              plan_hold_minutes, rank_strikes, select_window)
+from app.trade_structuring import StructConfig
+from app.learning_keys import LEARNING_STATS_KEY
 from app.redis_store import ensure_group, load_json_dict
 from app.utils import safe_float
 
@@ -55,12 +75,21 @@ GREEKS_PREFIX = os.getenv("GREEKS_PHASE_LATEST_PREFIX", "md:greeks:phase:latest:
 BIDASK_PREFIX = os.getenv("BIDASK_LATEST_PREFIX", "md:bidask:latest:")
 LIQUIDITY_PREFIX = os.getenv("LIQUIDITY_SCORE_LATEST_PREFIX", "md:liquidity:score:latest:")
 EXPECTED_MOVE_PREFIX = os.getenv("EXPECTED_MOVE_LATEST_PREFIX", "md:expected_move:latest:")
+OI_PREFIX = os.getenv("OI_LATEST_PREFIX", "md:oi:latest:")
+OI_MAX_AGE_MS = env_ms("SIE_OI_MAX_AGE_SEC", 300)
+OI_TREND_BONUS = float(os.getenv("SIE_OI_TREND_BONUS", "5"))
+MIN_TOP_SCORE = float(os.getenv("SIE_MIN_TOP_SCORE", "90"))
+SCORE_GATE_MODE = os.getenv("SIE_SCORE_GATE_MODE", "shadow").strip().lower()
+STRUCT_MODE = os.getenv("SIE_STRUCT_MODE", "shadow").strip().lower()
+USE_GPS_CONFIDENCE = os.getenv("SIE_USE_GPS_CONFIDENCE", "1") == "1"
 
 GROUP = os.getenv("STRIKE_INTEL_GROUP", "strike-intel")
 CONSUMER = os.getenv("STRIKE_INTEL_CONSUMER", "strike-intel-1")
 
 STRIKES_AROUND = int(os.getenv("SIE_STRIKES_AROUND", "5"))
 HOLD_MINUTES = float(os.getenv("SIE_HOLD_MINUTES", "60"))
+HOLD_BY_PHASE = {ph: float(os.getenv(f"SIE_HOLD_MINUTES_{ph}", str(HOLD_MINUTES))) for ph in DELTA_BANDS}
+EOD_HHMM = os.getenv("JOURNAL_EOD_HHMM", "15:20")
 MIN_LIQUIDITY = float(os.getenv("SIE_MIN_LIQUIDITY", "70"))
 MAX_SPREAD_PCT = float(os.getenv("SIE_MAX_SPREAD_PCT", "3.0"))
 TOP_N = int(os.getenv("SIE_TOP_N", "3"))
@@ -68,6 +97,12 @@ COOLDOWN_MS = int(os.getenv("STRIKE_INTEL_COOLDOWN_MS", "60000"))
 # The group starts at "0": a backlog of md:entry:trigger must not become new
 # strike picks. Same limit as entry_trigger (ENTRY_MAX_SIGNAL_AGE_SEC).
 MAX_SIGNAL_AGE_MS = env_ms("STRIKE_INTEL_MAX_SIGNAL_AGE_SEC", 120)
+
+# Adaptive Learning (15% history term, only for buckets with >= LEARN_MIN_SAMPLES trades).
+REGIME_LATEST_KEY = os.getenv("REGIME_LATEST_KEY", "md:regime:latest")
+SIE_USE_LEARNING = os.getenv("SIE_USE_LEARNING", "1") == "1"
+LEARN_MIN_SAMPLES = int(os.getenv("SIE_LEARN_MIN_SAMPLES", "30"))
+LEARN_CACHE_SEC = float(os.getenv("SIE_LEARN_CACHE_SEC", "30"))
 
 # Entry-trigger fields echoed downstream for the Probability runner.
 ECHO_FIELDS = (
@@ -119,13 +154,49 @@ def trend_aligned(fields: dict, side: str) -> Optional[bool]:
     return htf == want and st == want
 
 
-def load_candidate(r: redis.Redis, contract: dict, lot_sizes: Dict[str, float]) -> StrikeCandidate:
+def oi_buildup(r: redis.Redis, tsym: str, now_ms: Optional[int] = None) -> str:
+    """buildup_type of the contract from run_oi_analysis, "" when missing or stale."""
+    doc = load_json_dict(r, f"{OI_PREFIX}{tsym}")
+    now_ms = int(time.time() * 1000) if now_ms is None else now_ms
+    if not doc or not is_fresh_ts(int(safe_float(doc.get("ts_ms")) or 0) or None, now_ms, OI_MAX_AGE_MS):
+        return ""
+    return str(doc.get("buildup_type") or "").upper()
+
+
+def minutes_to_eod(now: dt.datetime, eod_hhmm: str = EOD_HHMM) -> float:
+    hh, mm = (int(x) for x in eod_hhmm.split(":"))
+    return (now.replace(hour=hh, minute=mm, second=0, microsecond=0) - now).total_seconds() / 60.0
+
+
+def with_planned_hold(ctx: SIEContext, now: dt.datetime) -> SIEContext:
+    phase, _band = classify_market_phase(ctx)
+    return replace(ctx, hold_minutes=plan_hold_minutes(phase, HOLD_BY_PHASE, HOLD_MINUTES, minutes_to_eod(now)))
+
+
+def em_confidence(em: dict, use_gps: Optional[bool] = None) -> Optional[float]:
+    """Greeks-adjusted EM confidence when published (and enabled), else the raw one."""
+    use_gps = USE_GPS_CONFIDENCE if use_gps is None else use_gps
+    c = safe_float(em.get("confidence_adjusted")) if use_gps else None
+    return c if c is not None else safe_float(em.get("confidence"))
+
+
+def sie_config() -> SIEConfig:
+    return SIEConfig(min_liquidity=MIN_LIQUIDITY, max_spread_pct=MAX_SPREAD_PCT, top_n=TOP_N,
+                     oi_trend_bonus=OI_TREND_BONUS, min_top_score=MIN_TOP_SCORE,
+                     score_gate_mode=SCORE_GATE_MODE, struct_mode=STRUCT_MODE, struct=StructConfig.from_env())
+
+
+def load_candidate(r: redis.Redis, contract: dict, lot_sizes: Dict[str, float],
+                   now_ms: Optional[int] = None) -> StrikeCandidate:
     tsym = str(contract.get("tradingsymbol") or "")
     g = load_json_dict(r, f"{GREEKS_PREFIX}{tsym}")
     b = load_json_dict(r, f"{BIDASK_PREFIX}{tsym}")
     lq = load_json_dict(r, f"{LIQUIDITY_PREFIX}{tsym}")
 
     mid = safe_float(b.get("mid"))
+    oi = safe_float(lq.get("oi"))
+    vol_oi = safe_float(lq.get("vol_oi"))
+    volume = vol_oi * oi if vol_oi is not None and oi else None
     return StrikeCandidate(
         tradingsymbol=tsym,
         strike=float(contract.get("strike") or 0.0),
@@ -145,6 +216,9 @@ def load_candidate(r: redis.Redis, contract: dict, lot_sizes: Dict[str, float]) 
         liquidity_score=safe_float(lq.get("liquidity_score")),
         liquidity_band=str(lq.get("liquidity_band") or ""),
         lot_size=safe_float(lq.get("lot_size")) or lot_sizes.get(tsym),
+        oi=oi,
+        volume=volume,
+        oi_buildup=oi_buildup(r, tsym, now_ms),
     )
 
 
@@ -165,7 +239,12 @@ def build_payload(res: SIEResult, fields: dict, expiry: str, now_ms: int, em_doc
         "expected_move": _s(res.expected_move),
         "em_direction": str(em_doc.get("direction") or ""),
         "em_direction_score": str(em_doc.get("direction_score") or ""),
-        "em_confidence": str(em_doc.get("confidence") or ""),
+        "em_confidence": str((em_doc.get("confidence_adjusted")
+                              if USE_GPS_CONFIDENCE and safe_float(em_doc.get("confidence_adjusted")) is not None
+                              else em_doc.get("confidence")) or ""),
+        "em_confidence_raw": str(em_doc.get("confidence") or ""),
+        "greeks_participation_score": str(em_doc.get("greeks_participation_score") or ""),
+        "greeks_regime": str(em_doc.get("greeks_regime") or ""),
         "em_conflict": "1" if res.em_conflict else "0",
         "lower_range": _s(res.lower_range),
         "upper_range": _s(res.upper_range),
@@ -193,17 +272,28 @@ def build_payload(res: SIEResult, fields: dict, expiry: str, now_ms: int, em_doc
         "liquidity_band": best.liquidity_band if best else "",
         "spread_pct": _s(best.spread_pct if best else ""),
         "lot_size": _s(best.lot_size if best else ""),
+        # Adaptive Learning: the bucket this trade will be filed under when it closes.
+        "regime": "",
+        "bucket_key": best.bucket_key if best else "",
+        "bucket_key_ext": best.bucket_key_ext if best else "",
+        "hist_score": _s(best.hist_score if best else None),
+        "learning_bucket": best.learning_bucket if best else "",
         "projected_premium": _s(proj.premium if proj else ""),
         "projected_premium_gain": _s(proj.premium_gain if proj else ""),
         "projected_premium_gain_iv_down": _s(proj.premium_gain_iv_down if proj else ""),
         "projected_delta": _s(proj.delta if proj else ""),
         "projected_premium_change_adverse": _s(proj.premium_change_adverse if proj else ""),
         "reasons": json.dumps(best.reasons if best else [], ensure_ascii=False),
+        "oi_buildup": best.oi_buildup if best else "",
+        "oi_trend_adj": _s(best.oi_trend_adj if best else ""),
+        "gate_reasons": json.dumps(res.gate_reasons),
+        "gate_shadow": json.dumps(res.gate_shadow),
+        "min_top_score": _s(MIN_TOP_SCORE),
         "top": json.dumps([x.to_dict() for x in res.top], separators=(",", ":"), ensure_ascii=False),
         "ranked": json.dumps(
             [
                 {"rank": x.rank, "tsym": x.tradingsymbol, "strike": x.strike, "status": x.status,
-                 "score": x.strike_score, "reject": x.reject_reasons}
+                 "score": x.strike_score, "reject": x.reject_reasons, "oi_adj": x.oi_trend_adj}
                 for x in res.ranked
             ],
             separators=(",", ":"),
@@ -222,13 +312,14 @@ def main():
     log.info("loading ScripMaster ...")
     df = load_scripmaster()
     lot_sizes = build_lot_sizes(df)
-    cfg = SIEConfig(min_liquidity=MIN_LIQUIDITY, max_spread_pct=MAX_SPREAD_PCT, top_n=TOP_N)
+    cfg = sie_config()
     log.info(
         "START reading %s, writing %s (around=%s hold_min=%s min_liq=%s max_spread=%s top_n=%s symbols=%d)",
         IN_STREAM, OUT_STREAM, STRIKES_AROUND, HOLD_MINUTES, MIN_LIQUIDITY, MAX_SPREAD_PCT, TOP_N, len(symbols),
     )
 
     last_emit_ms: dict[str, int] = {}
+    learn_cache = {"ts": 0.0, "stats": None}
 
     while True:
         resp = r.xreadgroup(
@@ -280,6 +371,10 @@ def main():
                     continue
 
                 em = load_json_dict(r, f"{EXPECTED_MOVE_PREFIX}{sym}")
+                regime = str((load_json_dict(r, REGIME_LATEST_KEY) or {}).get("regime") or "").upper()
+                if SIE_USE_LEARNING and time.time() - learn_cache["ts"] > LEARN_CACHE_SEC:
+                    learn_cache["stats"] = load_json_dict(r, LEARNING_STATS_KEY) or None
+                    learn_cache["ts"] = time.time()
                 em_pct = safe_float(em.get("expected_move_pct"))
                 ctx = SIEContext(
                     symbol=sym,
@@ -296,22 +391,29 @@ def main():
                     hold_minutes=HOLD_MINUTES,
                     risk_free_rate=RISK_FREE_RATE,
                     dividend_or_carry=GREEKS_DIVIDEND_YIELD,
+                    regime=regime,
+                    learning_stats=learn_cache["stats"] if SIE_USE_LEARNING else None,
+                    learn_min_samples=LEARN_MIN_SAMPLES,
+                    em_confidence=em_confidence(em),
+                    em_move_signed=em_pct,
                 )
-                cands = [load_candidate(r, c, lot_sizes) for c in contracts]
+                ctx = with_planned_hold(ctx, dt.datetime.now(IST))
+                cands = [load_candidate(r, c, lot_sizes, now_ms) for c in contracts]
                 window = select_window(cands, side, spot, STRIKES_AROUND)
                 log.debug("LOGIC_IN symbol=%s ctx=%s candidates=%d", sym, ctx, len(window))
 
                 res = rank_strikes(window, ctx, cfg)
                 payload = build_payload(res, fields, str(expiry), now_ms, em)
+                payload["regime"] = regime
                 origin = trigger_origin_ms(msg_id, fields)
                 payload["signal_ts_ms"] = "" if origin is None else str(origin)
 
                 log.info(
                     "LOGIC symbol=%s status=%s side=%s phase=%s band=%s em=%s best=%s score=%s conf=%s "
-                    "rejected=%s/%s reason=%s",
+                    "rejected=%s/%s reason=%s gate_shadow=%s",
                     sym, res.status, side, res.market_phase, payload["delta_band"], res.expected_move,
                     payload["tradingsymbol"], payload["strike_score"], payload["confidence"],
-                    payload["rejected"], payload["candidates"], res.reason,
+                    payload["rejected"], payload["candidates"], res.reason, res.gate_shadow,
                 )
 
                 r.xadd(OUT_STREAM, payload, maxlen=OUT_MAXLEN, approximate=True)

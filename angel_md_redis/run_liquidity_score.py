@@ -35,6 +35,8 @@ from app.liquidity_score import (
     GAMMA_JUMP_PCT,
     OI_WALL_MULT,
     ContractDayHist,
+    SpotHistory,
+    VolumeRateTracker,
     approaching_strike,
     cluster_top_n_for_band,
     compute_liquidity_score,
@@ -43,9 +45,11 @@ from app.liquidity_score import (
     gamma_speed_bump_strikes,
     net_delta_is_flattening,
     oi_cluster_targets,
+    participation_dropping,
+    price_moving_toward,
     qty_to_lots,
     scale_out_decision,
-    vol_oi_is_dropping,
+    spread_degradation_multiplier,
 )
 from app.freshness import env_ms
 from app.logging_setup import setup_logger
@@ -75,6 +79,8 @@ CONSUMER = os.getenv("LIQUIDITY_SCORE_CONSUMER", "liquidity-score-1")
 EVAL_INTERVAL_SEC = float(os.getenv("LIQUIDITY_SCORE_EVAL_INTERVAL_SEC", "3.0"))
 LATEST_TTL_SEC = int(os.getenv("LIQUIDITY_SCORE_LATEST_TTL_SEC", "3600"))
 HIST_TTL_SEC = int(os.getenv("LIQUIDITY_HIST_TTL_SEC", str(14 * 24 * 3600)))
+# Consecutive RED evals before RED means "exit now" (scale_out 100% / exit engine severe).
+RED_CONFIRM_EVALS = max(int(os.getenv("LIQUIDITY_RED_CONFIRM_EVALS", "2")), 1)
 HIST_FLUSH_EVERY_EVALS = int(os.getenv("LIQUIDITY_HIST_FLUSH_EVERY", "10"))
 # Contracts / spot not updated within this window are pruned from the
 # in-memory chain instead of being republished with a fresh ts_ms.
@@ -215,11 +221,14 @@ def main() -> None:
 
     spot_by_sym: Dict[str, float] = {}
     spot_ts_by_sym: Dict[str, int] = {}
-    prev_spot_by_sym: Dict[str, float] = {}
+    spot_hist = SpotHistory(float(os.getenv("LIQUIDITY_DIRECTION_LOOKBACK_SEC", "60")))
+    red_streak: Dict[str, int] = {}
     session_spot_by_sym: Dict[str, Tuple[str, float]] = {}
-    last_of_bias: Dict[str, str] = {}
+    last_of_bias: Dict[str, Tuple[str, float]] = {}   # und -> (last UP/DOWN bias, when seen)
     book_by_underlying: Dict[str, Dict[str, ContractState]] = {}
-    last_vol_oi: Dict[str, float] = {}
+    vol_rate = VolumeRateTracker()
+    # Spread% of the held contract when we first saw the position (Method C base).
+    position_entry_spread: Dict[str, float] = {}
     # First time we observed an open position for this tsym this session:
     # (entry_spot, qty). Used for Method C when the position doc has no spot.
     position_entry_spot: Dict[str, Tuple[float, float]] = {}
@@ -317,14 +326,17 @@ def main() -> None:
             if not spot or not book:
                 continue
 
-            prev_spot = prev_spot_by_sym.get(und)
-            prev_spot_by_sym[und] = spot
+            spot_hist.observe(und, now, spot)
+            spot_then = spot_hist.spot_ago(und, now)
 
             of_doc = load_json_or_none(r, f"{ORDERFLOW_LATEST_PREFIX}{und}") or {}
             of_bias = str(of_doc.get("bias") or "").upper()
-            net_delta_flattening = net_delta_is_flattening(of_bias, last_of_bias.get(und))
+            prev_bias, prev_seen = last_of_bias.get(und, ("", 0.0))
+            net_delta_flattening = net_delta_is_flattening(
+                of_bias, prev_bias, previous_age_sec=now - prev_seen if prev_seen else None,
+            )
             if of_bias in ("UP", "DOWN"):
-                last_of_bias[und] = of_bias
+                last_of_bias[und] = (of_bias, now)
 
             # Rank only strikes with live OI — zero-OI contracts must not dilute the chain.
             ce_rows = sorted(
@@ -358,6 +370,7 @@ def main() -> None:
 
                 bidask_doc = load_json_or_none(r, f"{BIDASK_LATEST_PREFIX}{tsym}") or {}
                 spread_ratio = safe_float(bidask_doc.get("spread_ratio"))
+                spread_pct_now = safe_float(bidask_doc.get("spread_pct"))
 
                 pos_doc = _open_position(r, tsym)
                 in_position = pos_doc is not None
@@ -372,8 +385,11 @@ def main() -> None:
                         position_entry_spot[tsym] = (entry_spot or spot, qty)
                     elif entry_spot:
                         position_entry_spot[tsym] = (entry_spot, position_entry_spot[tsym][1])
+                    if tsym not in position_entry_spread and spread_pct_now and spread_pct_now > 0:
+                        position_entry_spread[tsym] = spread_pct_now
                 else:
                     position_entry_spot.pop(tsym, None)
+                    position_entry_spread.pop(tsym, None)
 
                 if in_position and tsym in position_entry_spot and position_entry_spot[tsym][0] > 0:
                     base_spot = position_entry_spot[tsym][0]
@@ -386,11 +402,8 @@ def main() -> None:
                     underlying_move_pct = 0.0
 
                 # Spec: "price moving toward/away from strike" = distance shrinking,
-                # not ITM/OTM level.
-                if prev_spot and st.strike > 0:
-                    price_moving_toward = abs(spot - st.strike) < abs(prev_spot - st.strike)
-                else:
-                    price_moving_toward = None
+                # not ITM/OTM level — over the lookback, not one 3 s eval.
+                moving_toward = price_moving_toward(spot, spot_then, st.strike)
 
                 adv_shares = hist.adv(tsym)
                 adv_lots = qty_to_lots(adv_shares, st.lot_size) if adv_shares else None
@@ -402,7 +415,7 @@ def main() -> None:
                     today_volume=st.cum_vol,
                     bid_top3_size=bid_top3,
                     spread_ratio=spread_ratio,
-                    price_moving_toward_strike=price_moving_toward,
+                    price_moving_toward_strike=moving_toward,
                 )
 
                 rank = (ce_rank_by_strike if st.cp == "CE" else pe_rank_by_strike).get(st.strike)
@@ -421,6 +434,8 @@ def main() -> None:
                     entry=ent,
                 )
                 ent = score_result.entry_size
+                streak = red_streak.get(tsym, 0) + 1 if score_result.band == "RED" else 0
+                red_streak[tsym] = streak
 
                 same_side_rows = ce_rows if st.cp == "CE" else pe_rows
                 above_entry = [
@@ -445,10 +460,9 @@ def main() -> None:
                     and next_strike_oi > OI_WALL_MULT * st.oi
                 )
 
-                prev_ratio = last_vol_oi.get(tsym)
-                vol_oi_dropping = vol_oi_is_dropping(ent.vol_oi, prev_ratio)
-                if ent.vol_oi is not None:
-                    last_vol_oi[tsym] = ent.vol_oi
+                vol_rate.observe(tsym, now, st.cum_vol)
+                recent_vol, prior_vol = vol_rate.window_volumes(tsym, now)
+                vol_oi_dropping = participation_dropping(recent_vol, prior_vol)
 
                 bumps = ce_bumps if st.cp == "CE" else pe_bumps
                 jump_pct, jump_src = hist.overnight_jump_pct(tsym, st.oi_shares)
@@ -461,7 +475,17 @@ def main() -> None:
                     approaching_strike(spot, b) for b in profitable_bumps
                 )
 
-                deg_mult = degradation_multiplier(underlying_move_pct)
+                # Method C on measured spreads: held -> vs our entry spread;
+                # otherwise -> vs the contract's own average (bid-ask module).
+                entry_sp = position_entry_spread.get(tsym)
+                if in_position and entry_sp:
+                    deg_mult = spread_degradation_multiplier(spread_pct_now, entry_sp)
+                    deg_basis = "entry_spread"
+                elif spread_ratio is not None and spread_ratio > 0:
+                    deg_mult = round(spread_ratio, 4)
+                    deg_basis = "avg_spread"
+                else:
+                    deg_mult, deg_basis = 1.0, "none"
                 scale_out = scale_out_decision(
                     price_near_top_oi_strike=near_top_oi,
                     spread_ratio_vs_avg=spread_ratio,
@@ -472,6 +496,7 @@ def main() -> None:
                     approaching_gamma_bump=approaching_gamma,
                     band=score_result.band,
                     degradation_mult=deg_mult,
+                    red_confirmed=streak >= RED_CONFIRM_EVALS,
                 )
 
                 payload = {
@@ -503,6 +528,9 @@ def main() -> None:
                     "adv_source": "prior_days" if adv_lots else "today_volume",
                     "liquidity_score": str(score_result.score),
                     "liquidity_band": score_result.band,
+                    "red_streak": str(streak),
+                    "price_direction": ("" if moving_toward is None
+                                        else ("toward" if moving_toward else "away")),
                     "component_vol_oi": str(score_result.components["vol_oi"]),
                     "component_spread": str(score_result.components["spread"]),
                     "component_oi_rank": str(score_result.components["oi_rank"]),
@@ -520,6 +548,10 @@ def main() -> None:
                     "session_oi_jump_pct": "" if jump_pct is None else str(jump_pct),
                     "oi_jump_source": jump_src,
                     "degradation_multiplier": str(deg_mult),
+                    "degradation_basis": deg_basis,
+                    "underlying_move_degradation": str(degradation_multiplier(underlying_move_pct)),
+                    "vol_recent_window": "" if recent_vol is None else str(recent_vol),
+                    "vol_prior_window": "" if prior_vol is None else str(prior_vol),
                     "underlying_move_pct": str(round(underlying_move_pct, 4)),
                     "scale_out_conditions_met": str(scale_out.conditions_met),
                     "scale_out_exit_pct": str(scale_out.exit_pct),

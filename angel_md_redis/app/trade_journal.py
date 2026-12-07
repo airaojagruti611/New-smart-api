@@ -38,6 +38,8 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field, replace
 from typing import Dict, Optional, Tuple
 
+from .learning_keys import simple_key_from_bucket
+
 ENTRY_CONTEXT_FIELDS = (
     "market_phase", "expected_move", "em_direction", "delta", "theta_per_day", "gamma",
     "iv", "liquidity_score", "spread_pct", "strike_score", "probability", "grade",
@@ -51,6 +53,8 @@ ENTRY_CONTEXT_FIELDS = (
     "exec_average_fill_price", "exec_reference_price", "exec_arrival_mid", "exec_slippage", "exec_slippage_pct",
     "exec_slippage_vs_mid", "exec_signal_decay", "exec_implementation_shortfall", "exec_total_execution_cost",
     "exec_orders_used", "exec_execution_duration_ms", "exec_cancel_reason", "exec_mode", "exec_charges",
+    # Adaptive Learning bucket (Strike Intelligence) -> md:journal:outcome
+    "regime", "bucket_key", "bucket_key_ext", "hist_score", "learning_bucket",
 )
 
 
@@ -92,6 +96,11 @@ class PaperPosition:
     # Module 20 journal engine: when the highest / lowest mark was seen (0 = unknown)
     max_premium_ts_ms: int = 0
     min_premium_ts_ms: int = 0
+    # Liquidity Score scale-out (sell in tranches): cumulative % of the ORIGINAL position
+    # already sold, and a not-yet-confirmed tranche (needs a 2nd liquidity eval).
+    scale_pct_done: int = 0
+    scale_pending_pct: int = 0
+    scale_pending_eval_ms: int = 0
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -264,6 +273,28 @@ def close_position(pos: PaperPosition, exit_premium: float, now_ms: int, reason:
     return rec
 
 
+def move_fields(entry_spot: Optional[float], exit_spot: Optional[float], side: str,
+                expected_move: Optional[float]) -> Dict[str, Optional[float]]:
+    """
+    Expected vs actual underlying move (Strike Ranking brief Step 6):
+      actual_move_pts / _pct  signed spot change entry -> exit
+      favorable_move_pts      the same in the trade's direction (CE up, PE down = positive)
+      em_capture              favorable_move_pts / expected_move (1.0 = moved exactly one EM)
+    """
+    out: Dict[str, Optional[float]] = {"exit_spot": exit_spot, "actual_move_pts": None,
+                                       "actual_move_pct": None, "favorable_move_pts": None, "em_capture": None}
+    e, x = _f(entry_spot), _f(exit_spot)
+    if not e or e <= 0 or not x or x <= 0:
+        return out
+    pts = x - e
+    fav = -pts if (side or "").upper() == "PE" else pts
+    em = _f(expected_move)
+    out.update(actual_move_pts=round(pts, 4), actual_move_pct=round(pts / e * 100.0, 4),
+               favorable_move_pts=round(fav, 4),
+               em_capture=round(fav / abs(em), 4) if em else None)
+    return out
+
+
 def exit_request(pos: PaperPosition, reason: str, now_ms: int, mode: str, bid: Optional[float] = None,
                  limit_floor: Optional[float] = None) -> Dict[str, str]:
     """md:exec:exit_request payload (E17). limit_floor empty = the executor's slippage floor."""
@@ -294,6 +325,82 @@ def apply_exit_fill(pos: PaperPosition, fill: dict) -> Tuple[Optional[PaperPosit
     remaining = replace(pos, qty=left, lots=int(round(left / pos.lot_size)) if pos.lot_size else 0,
                         exit_requested_ms=0)
     return closed, remaining, px
+
+
+def scale_out_lots(pos: PaperPosition, target_pct: int) -> int:
+    """
+    Whole lots to sell now so that `target_pct` % of the ORIGINAL position is sold in total
+    (25 / 40 / 65 are cumulative, as in the brief's 30-40-30 example). Always leaves at least
+    one lot running (the "trail the remainder" part); 0 when nothing can be sold.
+    """
+    if not pos.lot_size or pos.lot_size <= 0 or pos.lots <= 1 or target_pct <= 0:
+        return 0
+    orig_lots = int(round((pos.orig_qty or pos.qty) / pos.lot_size))
+    already = max(orig_lots - pos.lots, 0)
+    want = int(orig_lots * min(target_pct, 100) / 100.0 + 1e-9) - already
+    return max(min(want, pos.lots - 1), 0)
+
+
+def split_scale_out(pos: PaperPosition, lots: int, target_pct: int) -> Tuple[PaperPosition, PaperPosition]:
+    """(part sold now, part still open). Reported entry charges are split pro rata."""
+    sold_qty = lots * pos.lot_size
+    sold = replace(pos, qty=sold_qty, lots=lots)
+    ctx = dict(pos.context)
+    ec = _f(pos.context.get("entry_charges"))
+    if ec is not None and pos.qty > 0:
+        share = sold_qty / pos.qty
+        sold = replace(sold, context=dict(ctx, entry_charges=str(round(ec * share, 2))))
+        ctx["entry_charges"] = str(round(ec * (1.0 - share), 2))
+    left = replace(pos, qty=pos.qty - sold_qty, lots=pos.lots - lots, context=ctx,
+                   scale_pct_done=max(pos.scale_pct_done, target_pct),
+                   scale_pending_pct=0, scale_pending_eval_ms=0)
+    return sold, left
+
+
+def learning_outcome_row(rec: dict) -> Dict[str, str]:
+    """
+    md:journal:outcome row for a closed journal trade, so Adaptive Learning
+    (run_strike_learning) learns from the trades the system actually took.
+    pnl_pct is NET of charges (apply_charges); mfe/mae are % of entry premium.
+    A trade without a learning bucket (opened before buckets were published,
+    or a strike with no bucket) is written but marked excluded_from_stats.
+    """
+    entry = _f(rec.get("entry_premium"))
+    hi, lo = _f(rec.get("max_premium")), _f(rec.get("min_premium"))
+    pnl_pct = _f(rec.get("pnl_pct"))
+    ok = bool(entry and entry > 0 and pnl_pct is not None and rec.get("bucket_key"))
+
+    def pct(v: Optional[float], sign: float) -> str:
+        if not entry or v is None:
+            return ""
+        return f"{max(0.0, sign * (v - entry)) / entry * 100.0:.3f}"
+
+    row = {
+        "source": "journal",
+        "mode": str(rec.get("mode") or ""),
+        "trade_id": str(rec.get("trade_id") or ""),
+        "symbol": str(rec.get("symbol") or ""),
+        "tradingsymbol": str(rec.get("tradingsymbol") or ""),
+        "side": str(rec.get("side") or ""),
+        "entry_ts_ms": str(rec.get("entry_ts_ms") or ""),
+        "exit_ts_ms": str(rec.get("exit_ts_ms") or ""),
+        "exit_reason": str(rec.get("exit_reason") or ""),
+        "entry_premium": "" if entry is None else str(entry),
+        "exit_premium": str(rec.get("exit_premium") or ""),
+        "pnl_pct": "" if pnl_pct is None else str(pnl_pct),
+        "pnl": str(rec.get("pnl") or ""),
+        "win": str(rec.get("win") or "0"),
+        "mfe_pct": pct(hi, 1.0),
+        "mae_pct": pct(lo, -1.0),
+        "excluded_from_stats": "false" if ok else "true",
+    }
+    for k in ("regime", "bucket_key", "bucket_key_ext", "hist_score", "learning_bucket",
+              "delta", "iv", "spread_pct", "expected_move", "market_phase", "strike_score",
+              "entry_spot", "exit_spot", "actual_move_pct", "em_capture",
+              "entry_greeks_regime", "entry_gps", "entry_breakout_readiness", "entry_exit_readiness"):
+        row[k] = str(rec.get(k) or "")
+    row["bucket_key_simple"] = simple_key_from_bucket(row["bucket_key"], row["side"])
+    return row
 
 
 def apply_charges(rec: dict, entry_charges: float, exit_charges: float) -> dict:
@@ -370,11 +477,50 @@ def bucket_keys(symbol: str, phase: str) -> Tuple[str, ...]:
     return tuple(keys)
 
 
+# Probability score bands (same edges as learn_weights.py prob_bucket) for calibration.
+PROB_BAND_EDGES = (0.0, 50.0, 65.0, 75.0, 85.0, 101.0)
+
+
+def prob_band_key(probability) -> Optional[str]:
+    try:
+        p = float(probability)
+    except (TypeError, ValueError):
+        return None
+    if p != p:
+        return None
+    for lo, hi in zip(PROB_BAND_EDGES, PROB_BAND_EDGES[1:]):
+        if lo <= p < hi:
+            return f"PROB_BAND:{int(lo)}-{int(hi)}"
+    return None
+
+
+def calibrate_probability(stats: Optional[Dict[str, dict]], probability, prior: float = 30.0) -> Tuple[Optional[float], int, Optional[float]]:
+    """
+    Brief: "probability should be a real probability". Shrink the score toward the
+    journal's observed win rate for its band: w = n / (n + prior).
+    Returns (calibrated 0..100, band samples, band win rate %); n = 0 -> the raw score.
+    """
+    key = prob_band_key(probability)
+    if key is None:
+        return None, 0, None
+    s = summarize((stats or {}).get(key))
+    n, wr = s["samples"], s["win_rate"]
+    p = float(probability)
+    if not n or wr is None:
+        return round(p, 2), 0, None
+    w = n / (n + max(prior, 0.0)) if (n + max(prior, 0.0)) > 0 else 1.0
+    return round(w * wr * 100.0 + (1.0 - w) * p, 2), n, round(wr * 100.0, 2)
+
+
 def update_stats(stats: Dict[str, dict], rec: dict) -> Dict[str, dict]:
     out = {k: dict(v) for k, v in (stats or {}).items()}
     pnl_pct = float(rec.get("pnl_pct") or 0.0)
     win = pnl_pct > 0
-    for key in bucket_keys(str(rec.get("symbol") or ""), str(rec.get("market_phase") or "")):
+    keys = bucket_keys(str(rec.get("symbol") or ""), str(rec.get("market_phase") or ""))
+    band = prob_band_key(rec.get("probability"))
+    if band:
+        keys = keys + (band,)
+    for key in keys:
         b = out.setdefault(key, {"samples": 0, "wins": 0, "sum_win_pct": 0.0, "sum_loss_pct": 0.0, "pnl": 0.0})
         b["samples"] += 1
         b["pnl"] = round(b["pnl"] + float(rec.get("pnl") or 0.0), 2)

@@ -20,7 +20,8 @@ Seven independent detectors, all evaluated on every tick:
                       exit once it persists spread_persist_sec (doubled while
                       the underlying moves sharply). Severe (bids vanished,
                       >= spread_emergency_pct, md:optexit EXIT_NOW /
-                      ALREADY_TRAPPED, wide + bid qty < held qty) -> flagged at
+                      ALREADY_TRAPPED, liquidity score band RED, wide + bid
+                      qty < held qty) -> flagged at
                       once, exit on the 2nd tick with execution_policy EMERGENCY
   5 flow_oi()         persistent adverse order flow + price weakness + OI
                       evidence. Strike OI (option premium down with OI up /
@@ -132,6 +133,8 @@ class ExitPolicy:
     cost_pct: float = 0.5                # round-trip costs, % of premium (theta vs move check)
     overnight_hold_days: float = 1.0
     stale_exit_sec: float = 0.0          # 0 = alert only
+    liquidity_red_confirm: int = 2       # consecutive RED liquidity evals before RED is severe
+    greeks_exit_readiness: float = 70.0  # Module 9 exit_readiness (0-100) that counts as a regime vote (CE); 0 = off
 
     @staticmethod
     def from_env(env: Optional[Mapping[str, str]] = None) -> "ExitPolicy":
@@ -167,6 +170,8 @@ class ExitPolicy:
             cost_pct=f("EXIT_COST_PCT", d.cost_pct),
             overnight_hold_days=f("EXIT_OVERNIGHT_HOLD_DAYS", d.overnight_hold_days),
             stale_exit_sec=f("EXIT_STALE_EXIT_SEC", d.stale_exit_sec),
+            liquidity_red_confirm=int(f("EXIT_LIQUIDITY_RED_CONFIRM", d.liquidity_red_confirm)),
+            greeks_exit_readiness=f("EXIT_GREEKS_EXIT_READINESS", d.greeks_exit_readiness),
         )
 
     def to_dict(self) -> dict:
@@ -185,6 +190,8 @@ class ExitInputs:
     bid_qty: Optional[float] = None
     bids_vanished: bool = False                  # ask quoted, no bid (fresh)
     optexit_status: Optional[str] = None         # md:optexit NONE/WATCH/WARNING/EXIT_NOW/ALREADY_TRAPPED
+    liquidity_band: Optional[str] = None         # md:liquidity:score GREEN/YELLOW/ORANGE/RED (held contract)
+    liquidity_red_streak: Optional[int] = None   # consecutive RED evals (None = older worker: RED counts at once)
     spot: Optional[float] = None
     # Module 18 (None when md:tsl:state is missing / stale)
     tsl_stop: Optional[float] = None
@@ -215,6 +222,7 @@ class ExitInputs:
     volume_weak_ce: Optional[bool] = None        # md:exit:volume_weakening exit_ce / exit_pe
     volume_weak_pe: Optional[bool] = None
     greeks_regime: Optional[str] = None          # md:greeks:regime ACCUMULATION / MARKUP / DISTRIBUTION / MARKDOWN
+    greeks_exit_readiness: Optional[float] = None  # md:greeks:regime exit_readiness 0-100 (calls rolling over)
     und_swing_highs: Tuple[float, ...] = ()      # confirmed swings since entry, oldest first
     und_swing_lows: Tuple[float, ...] = ()
     # Greeks of the HELD contract (None when stale -> Greeks rule disabled)
@@ -448,8 +456,10 @@ def spread(pos, st: ExitState, inp: ExitInputs, policy: ExitPolicy) -> Tuple[Sig
     sp = spread_pct(inp.bid, inp.ask)
     opt = _up(inp.optexit_status)
     entry_sp = st.entry_spread_pct
+    liq = _up(inp.liquidity_band)
     detail: Dict[str, object] = {"spread_pct": sp, "entry_spread_pct": entry_sp, "bid_qty": inp.bid_qty,
-                                 "optexit_status": opt or None, "execution_policy": "NORMAL"}
+                                 "optexit_status": opt or None, "liquidity_band": liq or None,
+                                 "execution_policy": "NORMAL"}
     if sp is None and not inp.bids_vanished:
         return Signal(SPREAD, DISABLED, None, ("QUOTE_STALE",), detail), None, 0
     ev: List[str] = []
@@ -467,6 +477,18 @@ def spread(pos, st: ExitState, inp: ExitInputs, policy: ExitPolicy) -> Tuple[Sig
         severe_ev.append("SPREAD_EMERGENCY")
     if opt in ("EXIT_NOW", "ALREADY_TRAPPED"):
         severe_ev.append(f"OPTEXIT_{opt}")
+    red_unconfirmed = False
+    if liq == "RED":
+        # Liquidity Score brief: "Red -> if already in, exit immediately regardless of P&L".
+        # Only once RED held for liquidity_red_confirm separate liquidity evals (~3 s each):
+        # one bad refresh must not dump the position.
+        streak = inp.liquidity_red_streak
+        detail["liquidity_red_streak"] = streak
+        if streak is None or streak >= max(policy.liquidity_red_confirm, 1):
+            severe_ev.append("LIQUIDITY_RED")
+        else:
+            red_unconfirmed = True
+            ev.append("LIQUIDITY_RED_UNCONFIRMED")
     if wide and thin:
         severe_ev.append("WIDE_AND_THIN")
     severe = bool(severe_ev)
@@ -474,7 +496,7 @@ def spread(pos, st: ExitState, inp: ExitInputs, policy: ExitPolicy) -> Tuple[Sig
     if opt == "WARNING":
         ev.append("OPTEXIT_WARNING")
     if not (wide or severe):
-        status = WARNING if opt == "WARNING" else NONE
+        status = WARNING if (opt == "WARNING" or red_unconfirmed) else NONE
         return Signal(SPREAD, status, None, tuple(ev), detail), None, 0
     since = st.spread_since_ms if st.spread_since_ms is not None else inp.now_ms
     n = st.spread_n + 1
@@ -594,8 +616,20 @@ def exhaustion(pos, st: ExitState, inp: ExitInputs, policy: ExitPolicy,
     vw = inp.volume_weak_pe if pe else inp.volume_weak_ce
     sig["volume_weakening"] = vw
     gr = _up(inp.greeks_regime)
-    # long CE fades in DISTRIBUTION / MARKDOWN; long PE fades in ACCUMULATION / MARKUP
-    sig["greeks_regime_adverse"] = (gr in (("ACCUMULATION", "MARKUP") if pe else ("DISTRIBUTION", "MARKDOWN"))) if gr else None
+    # long CE fades in DISTRIBUTION / MARKDOWN; long PE fades only in MARKUP.
+    # ACCUMULATION is direction-less "quiet building" (spec), not a bullish regime,
+    # so it is no longer a vote against puts (it was ~89 % of the day before the
+    # 2026-12-04 recalibration -> PE positions carried a near-permanent exit vote).
+    regime_adv = (gr in (("MARKUP",) if pe else ("DISTRIBUTION", "MARKDOWN"))) if gr else None
+    # Module 9 exit_readiness (delta rolling over + IV crush + theta acceleration, measured on
+    # the ATM CALL) joins the SAME vote for a long CE — never a vote of its own, so it cannot
+    # double-count with a DISTRIBUTION label or exit alone.
+    er = _f(inp.greeks_exit_readiness)
+    ready = (not pe and policy.greeks_exit_readiness > 0 and er is not None
+             and er >= policy.greeks_exit_readiness)
+    if ready:
+        regime_adv = True
+    sig["greeks_regime_adverse"] = regime_adv
     if inp.greeks_fresh and inp.delta is not None and st.peak_delta:
         sig["delta_declining"] = abs(inp.delta) <= st.peak_delta * (1.0 - policy.delta_decline_pct / 100.0)
     else:
@@ -604,7 +638,8 @@ def exhaustion(pos, st: ExitState, inp: ExitInputs, policy: ExitPolicy,
     hits = tuple(k for k, v in sig.items() if v)
     need = max(policy.exhaustion_signals, 1)
     detail = {"count": len(hits), "required": need, "intensity": intensity, "peak_intensity": st.peak_intensity,
-              "missing": [k for k, v in sig.items() if v is None]}
+              "missing": [k for k, v in sig.items() if v is None],
+              "greeks_exit_readiness": er, "exit_readiness_vote": bool(ready)}
     if len(hits) >= need:
         return Signal(EXHAUSTION, EXIT, None, hits, detail)
     if hits and len(hits) >= max(need - 1, 1):

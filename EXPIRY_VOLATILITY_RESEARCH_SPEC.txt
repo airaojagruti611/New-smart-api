@@ -1,0 +1,257 @@
+EXPIRY + VOLATILITY RESEARCH & SUPERTREND-PER-EXPIRY - DEVELOPER / TRAINER BRIEF
+================================================================================
+Project : smart-api / angel_md_redis (Option Rider - Supertrend option buying)
+Date    : 2026-12-04
+Source  : client expiry table + ChatGPT advisory chat #2, checked against code
+Related : LIVE_SIGNAL_VALIDATION_SPEC.txt (chat #1)
+
+
+0. ONE-LINE SUMMARY
+-------------------
+Stop-loss, trailing SL, profit target, strike/premium and even Supertrend
+settings should depend on (a) how many weeks remain to expiry and
+(b) the current volatility regime - and every number must come from
+historical backtesting on real (including expired) option data, after costs,
+validated on unseen periods. The client's table is a STARTING HYPOTHESIS.
+
+
+1. CLIENT TABLE (input - to be tested, not hard-coded as truth)
+---------------------------------------------------------------
+  Weeks left | Initial SL | Trailing SL | Momentum | Lot premium budget
+  4 weeks    |  7-10%     |  5%         |  4-7%    |  Rs 16-20k
+  3 weeks    | 12-15%     |  7-9%       |  6-8%    |  Rs 13-15k
+  2 weeks    | 18-22%     | 12-15%      |  8-12%   |  Rs  8-12k
+  1 week     | 22-30%     | 18-25%      | 11-15%   |  Rs   3-6k
+
+  Context: Indian STOCK options are MONTHLY only (no weekly stock expiries),
+  so "weeks left" = position inside the monthly cycle. Same contract gets
+  cheaper, higher-gamma and faster-decaying as the month progresses -
+  which is why SL/T-SL widen and the lot budget falls. The logic is sound.
+
+
+2. FINANCIAL CHECK OF THE CLIENT TABLE  (must be clarified - see Q1)
+--------------------------------------------------------------------
+  If "Momentum" = profit TARGET, the reward is SMALLER than the risk in
+  every row. Break-even win rate = SL / (SL + Target), BEFORE costs:
+
+    4 weeks : SL ~8.5%  vs target ~5.5%  -> need ~61% winners
+    3 weeks : SL ~13.5% vs target ~7%    -> need ~66% winners
+    2 weeks : SL ~20%   vs target ~10%   -> need ~67% winners
+    1 week  : SL ~26%   vs target ~13%   -> need ~67% winners
+
+  Then add costs: stock-option bid-ask spread (often 0.5-2% of premium),
+  slippage, brokerage, STT, exchange charges, GST, stamp duty. On a 4-7%
+  target, a 1% round-trip spread alone eats ~15-25% of the gain.
+  -> A 4-week trade with a 4% target is very hard to make profitable.
+
+  If instead "Momentum" = the premium gain at which TRAILING STARTS (and
+  the trail then rides the move for "max profit"), the table makes much
+  more sense: SL protects the entry, at +Momentum% the trailing SL
+  activates, and there is no fixed cap on profit.
+  This interpretation matches the client's earlier words "trail max
+  profit". CONFIRM WITH CLIENT before building.
+
+  "Lot price": assumed = total premium cost per lot (premium x lot size).
+  Use it as a STRIKE-SELECTION filter (pick the strike whose lot cost
+  falls in the band), not as a position-size rule. Confirm (Q2).
+
+
+3. WHAT ALREADY EXISTS vs WHAT IS NEW
+-------------------------------------
+Legend: [EXISTS] [PARTIAL] [NEW]
+
+  Expiry / DTE handling                                         [PARTIAL]
+    app/adaptive_tsl.py already varies trailing % by volatility + DTE
+    (ranges 4-25%), BUT dte_hi = 7 days -> it only differentiates the
+    LAST WEEK. 4w/3w/2w all look identical to it. Needs the 4 expiry
+    buckets from the client table.
+    app/strike_select.py, app/risk_management.py, app/icare.py read DTE.
+
+  Volatility                                                     [PARTIAL]
+    Exists: ATR %, expected move (app/expected_move.py, includes realized
+    vol), IV change, gamma (adaptive_tsl volatility_score), IV percentile
+    (app/portfolio_intel/volatility.py, trade_structuring),
+    vol regime (risk_management / icare / portfolio_intel).
+    Missing: RV 5/10/20/30-day set, IV rank, IV-RV spread with FORWARD
+    realized vol over matching horizon, IV term structure (near vs next
+    month), IV skew (CE vs PE at same delta), 5-regime classifier
+    (very low / normal / expanding / high / extreme) used consistently.
+
+  Greeks premium-response model                                 [PARTIAL]
+    app/greeks_change.py, app/option_pricing.py. Add:
+      dP ~= Delta*dS + 0.5*Gamma*dS^2 + Vega*dIV + Theta*dt
+    and "premium move per 0.20% underlying move" by expiry & IV bucket.
+
+  Trade outcome metrics (MFE / MAE)                             [EXISTS]
+    app/trade_journal.py, app/trade_outcome.py, journal_engine.
+    Walk-forward logic exists only for slippage calibration / journal
+    learning - not for strategy parameters.
+
+  Costs                                                         [EXISTS]
+    brokerage/charges in capital_alloc, icare, order_executor/engine;
+    slippage_estimator + slippage_calibration. Reuse in backtests.
+
+  Backtest / replay                                             [PARTIAL]
+    ../backtest/replay_market.py replays recorded streams. There is NO
+    parameter-optimisation / walk-forward strategy backtester yet.
+
+  3m / 15m candles, ADX, VWAP filter                                [NEW]
+    Not present (candles exist for 1m/5m/10m/30m/1d only).
+
+  HISTORICAL OPTION DATA                                   [BLOCKER - NEW]
+    data_lake today holds ~2 weeks of candles and only the current
+    session's option ticks/greeks (1.8 GB, one dt= partition).
+    The research in this chat needs MONTHS-YEARS of 1-minute option data
+    INCLUDING EXPIRED CONTRACTS, historical lot sizes and expiry calendar.
+    Angel SmartAPI does not provide this for expired contracts as far as
+    we know -> a historical data vendor is required (decision Q5).
+    Until then: keep archiving every day (data_lake) - it becomes the
+    dataset - and do not tune parameters on 2 weeks of data (overfit).
+
+
+4. SUPERTREND PER EXPIRY (from chat - TEST GRID, NOT RULES)
+-----------------------------------------------------------
+  Chat proposes (ATR period / multiplier):
+    Expiry | 1-min  | 5-min  | 10-min | 15-min | 30-min
+    4w     | 7/2    | 10/2.5 | 10/3   | 14/3   | 14/3.5
+    3w     | 7/2    | 10/2.5 | 10/3   | 14/3   | 14/3.5
+    2w     | 5/1.8  | 7/2    | 10/2.5 | 10/3   | 14/3
+    1w     | 5/1.5  | 7/2    | 7/2.5  | 10/2.5 | 10/3
+
+  CONFLICT: the client specified ST 7/1 on 1m & 5m and 10/3 on 10m.
+  -> Client settings = BASELINE (build first).
+  -> Chat table = candidates in the optimisation grid, compared
+     against the baseline on the same data.
+
+  Roles (agreed by both chats):
+    1m  = entry trigger (closed candle only)
+    5m  = momentum confirmation
+    10m = trend confirmation
+    15m / 30m = context / noise filter (optional, test benefit)
+  Do NOT require all timeframes to flip on the same bar (late entries).
+
+  Exit sensitivity by expiry (chat proposal, to test):
+    Expiry | 1m reverses | 5m reverses  | 10m reverses   | 15m reverses
+    4w/3w  | ignore      | warning      | tighten trail  | trend exit
+    2w     | warning     | tighten trail| exit confirm   | strong exit
+    1w     | warning     | tighten trail| strong exit    | exit confirm
+    Premium trailing SL hit -> EXIT ALWAYS, regardless of trend.
+    Hard SL hit             -> EXIT ALWAYS.
+
+  Optimisation grid:
+    1m  ATR 5,7,10   x mult 1, 1.5, 2, 2.5     (1 added = client value)
+    5m  ATR 7,10,14  x mult 1, 2, 2.5, 3
+    10m ATR 7,10,14  x mult 2, 2.5, 3
+    15m ATR 10,14,20 x mult 2.5, 3, 3.5
+    30m ATR 10,14,20 x mult 3, 3.5, 4
+  Run per expiry bucket x CE/PE x volatility regime x stock.
+
+  Already done in code: ST(7,1) and ST(10,3) both computed on 1m/5m/10m/30m
+  and published in md:supertrend:bias (fields bias, st_*, bias_10_3,
+  st_10_3_*). Verified identical to TradingView ta.supertrend.
+  Make (period, multiplier) per timeframe configurable per expiry bucket.
+
+
+5. TRAILING: RECOMMENDED = DUAL
+-------------------------------
+  A. Underlying Supertrend  -> is the trend still intact? (warn/tighten/exit)
+  B. Option premium SL/T-SL -> protects actual money (IV crush, theta,
+                               spread are only visible in the premium)
+  Neither replaces the other. Premium T-SL always wins.
+  Builds on run_adaptive_tsl.py + app/exit_decision.py.
+
+
+6. RESEARCH / BACKTEST REQUIREMENTS
+-----------------------------------
+  Metrics per configuration:
+    trades, win rate, avg win, avg loss, expectancy
+      E = (P_win x AvgWin) - (P_loss x AvgLoss)   (net of ALL costs)
+    profit factor, max drawdown, MFE, MAE, % of MFE captured,
+    % profit given back by trailing, holding time,
+    SL / T-SL / target exit frequency, IV-crush losses, theta losses,
+    return on premium deployed, return on capital.
+
+  Ranking score (chat proposal, itself to be sensitivity-tested):
+    net expectancy 30 | profit factor 20 | MFE capture 20 |
+    max drawdown 15  | stability across periods 15
+  Never pick by win rate alone.
+
+  Rules (non-negotiable):
+    - chronological train / validation / out-of-sample split
+    - walk-forward optimisation, never fit on the full dataset
+    - include brokerage, taxes, spread, slippage
+    - realistic intrabar SL/T-SL fills (use tick/1m, exit at bid)
+    - closed candles only for signals; execute on NEXT tick/bar
+    - correct candle alignment (10m/15m from session start)
+    - no survivorship bias (stocks entering/leaving F&O)
+    - no look-ahead (only data available at entry time)
+    - historical lot sizes and contract specs, never today's chain
+    - IV must be timestamp-aligned with the price it was computed from
+
+  Key research questions:
+    - per expiry bucket: avg IV, theta, gamma, IV-expansion frequency,
+      SL-hit %, target-hit %, holding time, net expectancy
+    - underlying x IV x RV direction combinations (rising/falling/
+      sideways) for CE and PE separately -> find no-trade conditions
+    - premium response to a 0.20% underlying move by expiry and IV
+    - which Delta range gives best net return after costs (test 0.30-0.85)
+    - does the expected premium move cover SL + costs? if not -> reject
+
+
+7. DELIVERABLE (what the live algo consumes)
+--------------------------------------------
+  A config table, generated by the backtest, keyed by
+    expiry bucket x volatility regime x CE/PE (x stock if data allows):
+      Supertrend (period, mult) per timeframe
+      initial SL %, trailing SL %, trail-activation (momentum) %
+      delta range / lot-cost band
+      max holding time
+      expected net expectancy + profit factor + #trades (confidence)
+  Live system reads the row matching current expiry + regime.
+  Start with FIXED SETTINGS PER EXPIRY BUCKET (simplest, needs least data);
+  move to expiry + volatility dynamic selection only after enough data.
+
+  Dashboard (for trainer): filters by symbol, expiry bucket, CE/PE,
+  IV percentile, RV regime, delta, SL/T-SL combo, target, time of day,
+  market regime; charts of expectancy by expiry and by vol regime.
+
+
+8. BUILD ORDER
+--------------
+  1. Client clarifications (section 9) - decides the exit model
+  2. Expiry-bucket config (4w/3w/2w/1w) wired into strike_select +
+     adaptive_tsl using the client table as defaults (fixes dte_hi=7 gap)
+  3. Historical data: choose vendor / keep archiving; build loader for
+     expired contracts + expiry calendar + lot-size history
+  4. Volatility calculator (RV set, IV rank/percentile, IV-RV, term, skew,
+     5-regime classifier)
+  5. Walk-forward backtester with costs + intrabar fills
+  6. Parameter optimiser (SL / T-SL / activation / ST grid / delta)
+  7. Report + dashboard; export validated config to live
+  8. Paper/shadow run before live
+
+
+9. OPEN QUESTIONS FOR CLIENT
+----------------------------
+  Q1 "Momentum" column = fixed profit TARGET (exit there) or the gain at
+     which TRAILING STARTS (then ride for max profit)? (see section 2)
+  Q2 "Lot price" = total premium per lot (premium x lot size)? Used to
+     choose the strike?
+  Q3 Are all % values on the OPTION PREMIUM (not the stock price)?
+  Q4 Which trailing: underlying Supertrend only, premium only, or DUAL
+     (recommended)?
+  Q5 Historical expired-option 1-minute data: budget/vendor approved?
+     Without it the optimisation in this brief cannot be done reliably.
+  Q6 Supertrend in live: fixed per expiry bucket (recommended first),
+     dynamic by expiry + volatility, or several configs in parallel?
+  Q7 Expiry week itself (last few days): trade or skip? (theta/gamma risk)
+  Plus the open questions in LIVE_SIGNAL_VALIDATION_SPEC.txt section 7.
+
+
+10. TRAINER - 5 PRINCIPLES FOR THE TEAM
+---------------------------------------
+  1. High volatility is not automatically a good time to BUY options.
+  2. Right direction does not guarantee profit (IV crush, theta, spread).
+  3. Gamma near expiry speeds premium moves both ways - more risk too.
+  4. Theta must be judged against the expected move, not alone.
+  5. Every optimised number must hold on unseen data, after costs.

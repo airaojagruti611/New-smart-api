@@ -8,7 +8,7 @@ from app.candle_types import Candle
 from app.trend_filter import mtf_supertrend_bias
 
 
-REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+from app.config import REDIS_URL  # loads .env (password) like every other worker
 
 STREAM_1M = os.getenv("STREAM_CANDLES_1M", "md:candles:1m")
 STREAM_5M = os.getenv("STREAM_CANDLES_5M", "md:candles:5m")

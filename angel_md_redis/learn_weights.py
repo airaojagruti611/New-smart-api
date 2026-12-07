@@ -273,6 +273,10 @@ def main() -> int:
     section("Probability calibration (score band vs observed win rate)", summarize(df, "prob_bucket"))
     section("Trade quality band", summarize(df, "quality_bucket"))
     section("Risk class (allocation size)", summarize(df, "risk_class"))
+    section("Risk class by market phase (should some phases get smaller bets despite high quality?)",
+            summarize(df, ["market_phase", "risk_class"]))
+    section("Holding time by market phase (ICARE_HOLD_RISK_MULT / ICARE_PHASE_RISK_MULT evidence)",
+            summarize(df, ["market_phase", "hold_bucket"]))
     section("Exit reason", summarize(df, "exit_reason"))
     section("Module 18 exit policy: fixed vs adaptive trailing stop (by TSL rule)", exit_policy(df))
     if "reentry_no" in df:

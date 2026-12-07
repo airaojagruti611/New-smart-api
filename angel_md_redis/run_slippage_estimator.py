@@ -62,7 +62,7 @@ from app.slippage_exit import ESTIMATED, ExitSlippageConfig, build_exit_estimate
 from app.redis_store import ensure_group, load_json_dict
 from app.utils import safe_float
 
-REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+from app.config import REDIS_URL  # loads .env (password) like every other worker
 IN_STREAM = os.getenv("STREAM_ICARE", "md:icare")
 EXEC_STREAM = os.getenv("STREAM_EXEC", "md:exec")
 OUT_STREAM = os.getenv("STREAM_SLIPPAGE", "md:slippage:estimate")

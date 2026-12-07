@@ -27,7 +27,7 @@ import redis
 from app.config import load_symbols
 from app.logging_setup import setup_logger
 from app.order_flow import CumVolTradeQty, tick_ts_ms
-from app.smart_money import DepthLevel, SmartMoneyDetector, SmartMoneySignal
+from app.smart_money import OPT_ROUND_BLOCK_LOTS, DepthLevel, SmartMoneyDetector, SmartMoneySignal
 from app.redis_store import ensure_group
 from app.utils import safe_float
 
@@ -81,8 +81,26 @@ def _to_payload(key: str, kind: str, sig: SmartMoneySignal, now_ms: int) -> Dict
     }
 
 
+ROUND_BLOCK_LOTS = int(os.getenv("SMARTMONEY_OPT_ROUND_BLOCK_LOTS", str(OPT_ROUND_BLOCK_LOTS)))
+
+
+def load_option_lot_sizes(symbols) -> Dict[str, float]:
+    """tradingsymbol -> lot size for NFO options of `symbols` (empty on failure:
+    clustering then falls back to share-based round lots)."""
+    try:
+        from app.scripmaster import load_scripmaster, option_specs
+        specs = option_specs(load_scripmaster(), sorted(symbols))
+    except Exception as e:  # noqa: BLE001 - never stop the worker over this
+        log.warning("lot sizes unavailable (%s) - option clusters use share round lots", e)
+        return {}
+    out = {t: float(v["lot_size"]) for t, v in specs.items() if v.get("lot_size")}
+    log.info("loaded %d option lot sizes (round block = %d lots)", len(out), ROUND_BLOCK_LOTS)
+    return out
+
+
 def main() -> None:
     symbols = set(load_symbols())
+    lot_by_tsym = load_option_lot_sizes(symbols)
     r = redis.from_url(REDIS_URL, decode_responses=True)
 
     ensure_group(r, EQ_STREAM, GROUP)
@@ -155,7 +173,8 @@ def main() -> None:
                 ask_levels = _build_levels(ask_prices, ask_sizes)
 
                 if key not in detectors:
-                    detectors[key] = SmartMoneyDetector()
+                    lot = lot_by_tsym.get(key) if kind == "opt" else None
+                    detectors[key] = SmartMoneyDetector(lot_size=lot, block_lots=ROUND_BLOCK_LOTS)
 
                 sig = detectors[key].analyze(
                     ts_ms=tick_ms,
